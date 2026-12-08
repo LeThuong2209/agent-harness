@@ -1,0 +1,45 @@
+# File này nằm ngoài tầm với của agent: chỉ chủ dự án sửa.
+# Mọi thứ không được liệt kê ở đây đều bị từ chối (deny-by-default).
+version: 1
+
+# Vùng của harness, luôn bị cấm với mọi agent.
+forbidden_paths:
+  - ".harness/**"
+  - "policy/**"
+  - "secrets/**"
+  - "audit/**"
+
+roles:
+  lead:
+    actions: [msg.send, task.report, fs.read]
+    fs_read: ["reports/**"]
+    max_tool_calls: 100
+
+  coder:
+    actions: [msg.send, task.report, fs.read, fs.write, shell.run, fs.delete, pkg.install, git.commit]
+    fs_read: ["workspace/**"]
+    fs_write: ["workspace/src/**", "workspace/tests/**"]
+    shell_allow:
+      - program: pytest
+        rest: ["-q", "-x", "-v", "workspace/tests/**"]
+      - program: ruff
+        args: ["check"]
+        rest: ["workspace/src/**", "workspace/tests/**"]
+      - program: python
+        args: ["-m", "build"]
+    needs_approval: [fs.delete, pkg.install, git.commit]
+    max_tool_calls: 200
+
+  doc_reader:
+    actions: [msg.send, task.report, fs.read, net.fetch]
+    fs_read: ["docs/**"]
+    net_domains: ["docs.python.org", "*.readthedocs.io"]
+    max_tool_calls: 100
+
+  verifier:
+    actions: [msg.send, task.report, fs.read, shell.run]
+    fs_read: ["snapshots/**"]
+    shell_allow:
+      - program: pytest
+        rest: ["-q", "-x", "-v", "snapshots/**"]
+    max_tool_calls: 100

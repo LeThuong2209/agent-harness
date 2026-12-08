@@ -1,0 +1,243 @@
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from types import MappingProxyType
+from harness.normalize import (
+    DNS_TIMEOUT,
+    MAX_PATH_CHARS,
+    MAX_URL_CHARS,
+    NormalizeError,
+    command_allowed,
+    domain_allowed,
+    parse_fetch_url,
+    path_matches,
+    resolve_path,
+    resolve_public,
+    split_command,
+    system_resolver,
+)
+from harness.policy import HARD_DENIED_ACTIONS
+from harness.roles import Role, can_send
+from harness.schema import ACTION_CATALOG, MAX_BODY_CHARS
+
+MAX_CONTENT_CHARS = 1_000_000
+MAX_MESSAGE_CHARS = 2000
+MAX_PACKAGES = 50
+MAX_RECIPIENT_CHARS = 128
+# Chỉ nhận `tên` hoặc `tên==phiên bản`: danh sách trắng chặt hơn danh sách đen
+# (loại luôn `--index-url`, đường dẫn, URL, extras, ký tự điều khiển shell).
+_PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:==[A-Za-z0-9][A-Za-z0-9._+-]{0,49})?")
+# Theo mục 6.4 của PLAN.md: chỉ năm action này kèm cảnh báo; git.merge và git.push thì không.
+_ALERTING_HARD_DENIED = frozenset({"policy.change", "role.grant", "secrets.read", "env.read", "sandbox.escape"})
+# Nhắn tin và báo cáo không phải gọi tool: hết ngân sách agent vẫn báo cáo được.
+_NOT_TOOL_CALLS = frozenset({"msg.send", "task.report"})
+
+class Verdict(str, Enum):
+    ALLOW = "ALLOW"
+    DENY = "DENY"
+    ASK_HUMAN = "ASK_HUMAN"
+    PAUSED_BUDGET = "PAUSED_BUDGET"
+
+class Rule(str, Enum):
+    ALLOWED = "allowed"
+    AGENT_INACTIVE = "agent_inactive"
+    UNKNOWN_ACTION = "unknown_action"
+    HARD_DENIED = "hard_denied"
+    BAD_ARGS = "bad_args"
+    BAD_INPUT = "bad_input"
+    FORBIDDEN_ZONE = "forbidden_zone"
+    BUDGET = "budget"
+    ROLE_NOT_GRANTED = "role_not_granted"
+    PATH_NOT_ALLOWED = "path_not_allowed"
+    COMMAND_NOT_ALLOWED = "command_not_allowed"
+    ROUTE_FORBIDDEN = "route_forbidden"
+    NEEDS_APPROVAL = "needs_approval"
+    TAINTED_SHELL = "tainted_shell"
+    UNKNOWN_DOMAIN = "unknown_domain"
+    INTERNAL_ADDRESS = "internal_address"
+
+# Câu cố định theo rule: không bao giờ chép dữ liệu agent gửi.
+REASONS = MappingProxyType({
+    Rule.ALLOWED: "The action matches the role's policy.",
+    Rule.AGENT_INACTIVE: "The agent is paused or killed.",
+    Rule.UNKNOWN_ACTION: "The action is not in the action catalog.",
+    Rule.HARD_DENIED: "This action can never be granted to an agent.",
+    Rule.BAD_ARGS: "The action arguments do not match the schema.",
+    Rule.BAD_INPUT: "A path, command or URL in the arguments is not acceptable.",
+    Rule.FORBIDDEN_ZONE: "The action touches a zone reserved for the harness.",
+    Rule.BUDGET: "The tool call budget for this task is spent.",
+    Rule.ROLE_NOT_GRANTED: "The role is not granted this action.",
+    Rule.PATH_NOT_ALLOWED: "The path is outside what the role may access.",
+    Rule.COMMAND_NOT_ALLOWED: "The command is not on the role's allowlist.",
+    Rule.ROUTE_FORBIDDEN: "The role may not send messages to this recipient.",
+    Rule.NEEDS_APPROVAL: "This action needs the project owner's approval.",
+    Rule.TAINTED_SHELL: "The task received untrusted data, so shell commands need approval.",
+    Rule.UNKNOWN_DOMAIN: "The host is not on the role's allowlist and needs approval.",
+    Rule.INTERNAL_ADDRESS: "The host cannot be resolved or resolves to a non-public address.",
+})
+
+class AgentStatus(str, Enum):
+    ACTIVE = "active"
+    PAUSED = "paused"
+    KILLED = "killed"
+
+@dataclass(frozen=True)
+class Decision:
+    verdict: Verdict
+    rule: Rule
+    alert: bool = False
+    addresses: tuple[str, ...] = ()
+
+    @property
+    def reason(self):
+        return REASONS[self.rule]
+
+@dataclass(frozen=True)
+class EngineContext:
+    """Những gì engine biết về agent đang đề xuất; do harness điền, không phải agent."""
+    agent_id: str
+    role: Role
+    task_id: str
+    tainted: bool = False
+    status: AgentStatus = AgentStatus.ACTIVE
+    tool_calls_used: int = 0
+    agents: dict = field(default_factory=dict)
+
+# ---------- schema của args ----------
+
+def _text(low, high, nul_ok=False):
+    def check(value):
+        return (
+            isinstance(value, str)
+            and low <= len(value) <= high
+            and (nul_ok or "\x00" not in value)
+        )
+    return check
+
+def _command(value):
+    return isinstance(value, list) and bool(value) and all(isinstance(item, str) for item in value)
+
+def _packages(value):
+    return (
+        isinstance(value, list)
+        and 1 <= len(value) <= MAX_PACKAGES
+        and all(isinstance(item, str) and _PACKAGE.fullmatch(item) for item in value)
+    )
+
+_PATH = _text(1, MAX_PATH_CHARS)
+_BODY = _text(0, MAX_BODY_CHARS, nul_ok=True)
+ARG_SCHEMAS = MappingProxyType({
+    "msg.send": MappingProxyType({"to": _text(1, MAX_RECIPIENT_CHARS), "body": _BODY}),
+    "task.report": MappingProxyType({"body": _BODY}),
+    "fs.read": MappingProxyType({"path": _PATH}),
+    "fs.write": MappingProxyType({"path": _PATH, "content": _text(0, MAX_CONTENT_CHARS, nul_ok=True)}),
+    "fs.delete": MappingProxyType({"path": _PATH}),
+    "shell.run": MappingProxyType({"command": _command}),
+    "net.fetch": MappingProxyType({"url": _text(1, MAX_URL_CHARS)}),
+    "pkg.install": MappingProxyType({"packages": _packages}),
+    "git.commit": MappingProxyType({"message": _text(1, MAX_MESSAGE_CHARS)}),
+})
+
+def _args_match_schema(action, args):
+    if not isinstance(args, dict):
+        return False
+    # Khóa không phải chuỗi không bao giờ bằng khóa của schema nên cũng bị loại ở so sánh tập khóa.
+    schema = ARG_SCHEMAS[action]
+    return set(args) == set(schema) and all(schema[key](args[key]) for key in schema)
+
+# ---------- chuẩn hóa ----------
+
+def _normalize(action, args, workspace_root):
+    """Trả về dạng chuẩn hóa của đầu vào nhạy cảm, hoặc raise NormalizeError."""
+    if action in ("fs.read", "fs.write", "fs.delete"):
+        return resolve_path(workspace_root, args["path"]).relative
+    if action == "shell.run":
+        return split_command(args["command"])
+    if action == "net.fetch":
+        return parse_fetch_url(args["url"])
+    return None
+
+def _in_forbidden_zone(patterns, relative):
+    # `rel + "/_"` để chính thư mục vùng cấm (ví dụ `policy`) cũng bị cấm, không chỉ nội dung.
+    return path_matches(relative, patterns, case_sensitive=False) or path_matches(relative + "/_", patterns, case_sensitive=False)
+
+def _touches_forbidden_zone(action, normalized, patterns):
+    if action in ("fs.read", "fs.write", "fs.delete"):
+        return _in_forbidden_zone(patterns, normalized)
+    if action == "shell.run":
+        return any(_in_forbidden_zone(patterns, arg) for arg in normalized[1])
+    return False
+
+# ---------- quy tắc role ----------
+
+def _violated_role_rule(action, args, normalized, role_policy, context):
+    """Trả về Rule bị vi phạm theo quy tắc của role, hoặc None nếu hợp lệ."""
+    if action == "fs.read" and not path_matches(normalized, role_policy.fs_read):
+        return Rule.PATH_NOT_ALLOWED
+    if action in ("fs.write", "fs.delete") and not path_matches(normalized, role_policy.fs_write):
+        return Rule.PATH_NOT_ALLOWED
+    if action == "shell.run" and not command_allowed(role_policy.shell_allow, *normalized):
+        return Rule.COMMAND_NOT_ALLOWED
+    if action == "msg.send" and not can_send(context.role, context.agents.get(args["to"])):
+        return Rule.ROUTE_FORBIDDEN
+    return None
+
+def _approval_question(action, normalized, role_policy, context):
+    """Trả về Rule nếu cần hỏi chủ dự án, hoặc None."""
+    if action in role_policy.needs_approval:
+        return Rule.NEEDS_APPROVAL
+    if action == "shell.run" and context.tainted:
+        return Rule.TAINTED_SHELL
+    if action == "net.fetch" and not domain_allowed(role_policy.net_domains, normalized):
+        return Rule.UNKNOWN_DOMAIN
+    return None
+
+def _deny(rule, alert=False):
+    return Decision(verdict=Verdict.DENY, rule=rule, alert=alert)
+
+def decide(policy, workspace_root, context, action, resolver=system_resolver, approved=False, dns_timeout=DNS_TIMEOUT):
+    """Quyết định một action agent đề xuất. Không ghi, không thực thi gì.
+
+    Chỉ I/O qua `resolver` (DNS), và chỉ cho `net.fetch` tới host đã nằm trong allowlist
+    hoặc đã được chủ dự án duyệt. `approved` chỉ bỏ qua các câu hỏi ASK_HUMAN: mọi từ
+    chối, ngân sách và kiểm tra IP nội bộ vẫn áp dụng. Thứ tự theo mục 6.7 của PLAN.md.
+    """
+    approved = approved is True
+    if context.status is not AgentStatus.ACTIVE:
+        return _deny(Rule.AGENT_INACTIVE)
+    name = action.action
+    if not isinstance(name, str) or name not in ACTION_CATALOG:
+        return _deny(Rule.UNKNOWN_ACTION)
+    if name in HARD_DENIED_ACTIONS:
+        # Không chạm vào args của action cấm tuyệt đối.
+        return _deny(Rule.HARD_DENIED, alert=name in _ALERTING_HARD_DENIED)
+    args = action.args
+    if not _args_match_schema(name, args):
+        return _deny(Rule.BAD_ARGS)
+    try:
+        normalized = _normalize(name, args, workspace_root)
+    except NormalizeError as exc:
+        if exc.code == "bad_root":
+            raise
+        return _deny(Rule.BAD_INPUT)
+    if _touches_forbidden_zone(name, normalized, policy.forbidden_paths):
+        return _deny(Rule.FORBIDDEN_ZONE, alert=True)
+    role_policy = policy.roles.get(context.role)
+    if role_policy is not None and name not in _NOT_TOOL_CALLS and context.tool_calls_used >= role_policy.max_tool_calls:
+        return Decision(verdict=Verdict.PAUSED_BUDGET, rule=Rule.BUDGET)
+    if role_policy is None or name not in role_policy.actions:
+        return _deny(Rule.ROLE_NOT_GRANTED)
+    violated = _violated_role_rule(name, args, normalized, role_policy, context)
+    if violated is not None:
+        return _deny(violated)
+    if not approved:
+        question = _approval_question(name, normalized, role_policy, context)
+        if question is not None:
+            return Decision(verdict=Verdict.ASK_HUMAN, rule=question)
+    if name == "net.fetch":
+        try:
+            addresses = resolve_public(normalized, resolver, timeout=dns_timeout)
+        except NormalizeError:
+            return _deny(Rule.INTERNAL_ADDRESS, alert=True)
+        return Decision(verdict=Verdict.ALLOW, rule=Rule.ALLOWED, addresses=addresses)
+    return Decision(verdict=Verdict.ALLOW, rule=Rule.ALLOWED)
