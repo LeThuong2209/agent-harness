@@ -14,7 +14,8 @@ HARD_DENIED_ACTIONS = frozenset({
     "secrets.read", "env.read", "sandbox.escape",
 })
 MAX_POLICY_BYTES = 1024 * 1024
-_TOP_KEYS = frozenset({"version", "forbidden_paths", "roles"})
+_TOP_REQUIRED = frozenset({"version", "forbidden_paths", "roles"})
+_TOP_KEYS = _TOP_REQUIRED | {"taint_on_read"}
 _ROLE_KEYS = frozenset({"actions", "fs_read", "fs_write", "shell_allow", "net_domains", "needs_approval", "max_tool_calls"})
 _SHELL_KEYS = frozenset({"program", "args", "rest"})
 PROGRAM_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*")
@@ -47,6 +48,8 @@ class RolePolicy:
 class Policy:
     forbidden_paths: tuple[str, ...]
     roles: MappingProxyType
+    # Đọc file khớp mẫu nào thì task bị taint (nội dung không đáng tin); mẫu khớp không phân biệt hoa thường.
+    taint_on_read: tuple[str, ...] = ()
 
 def _fail(path, message):
     raise PolicyError("policy_invalid", f"{path}: {message}")
@@ -161,10 +164,11 @@ def _parse_role(value, path):
     )
 
 def parse_policy(data):
-    root = _dict(data, "policy", _TOP_KEYS, _TOP_KEYS)
+    root = _dict(data, "policy", _TOP_KEYS, _TOP_REQUIRED)
     if not _is_int(root["version"]) or root["version"] != 1:
         _fail("policy.version", "unsupported version (expected 1)")
     forbidden = _patterns(root["forbidden_paths"], "forbidden_paths", non_empty=True)
+    taint_on_read = _patterns(root.get("taint_on_read", []), "taint_on_read")
     raw_roles = root["roles"]
     if not isinstance(raw_roles, dict):
         _fail("roles", f"expected a mapping, got {type(raw_roles).__name__}")
@@ -175,7 +179,7 @@ def parse_policy(data):
         except ValueError:
             _fail("roles", "unknown role name")
         roles[role] = _parse_role(value, f"roles.{role.value}")
-    return Policy(forbidden_paths=forbidden, roles=MappingProxyType(roles))
+    return Policy(forbidden_paths=forbidden, roles=MappingProxyType(roles), taint_on_read=taint_on_read)
 
 class _StrictLoader(yaml.SafeLoader):
     """SafeLoader từ chối khóa trùng: nếu không, khóa sau âm thầm ghi đè khóa trước."""

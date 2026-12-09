@@ -9,6 +9,12 @@ forbidden_paths:
   - "secrets/**"
   - "audit/**"
 
+# Đọc file khớp các mẫu này thì task bị taint (shell.run phải xin duyệt, grant bị thu hồi).
+# Không gồm workspace/**: đó là code của chính các agent.
+taint_on_read:
+  - "docs/**"
+  - "snapshots/**"
+
 roles:
   lead:
     actions: [msg.send, task.report, fs.read]

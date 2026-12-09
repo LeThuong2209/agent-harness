@@ -203,6 +203,49 @@ def test_pattern_list_must_be_a_list(key, value):
         coder(data)[key] = value
     rejected(data)
 
+# ---------- taint_on_read ----------
+
+def test_taint_on_read_is_optional_and_defaults_to_empty():
+    assert parse_policy(valid()).taint_on_read == ()
+
+def test_taint_on_read_is_parsed_as_a_tuple():
+    data = valid()
+    data["taint_on_read"] = ["docs/**", "snapshots/**"]
+    assert parse_policy(data).taint_on_read == ("docs/**", "snapshots/**")
+
+def test_empty_taint_on_read_is_allowed():
+    data = valid()
+    data["taint_on_read"] = []
+    assert parse_policy(data).taint_on_read == ()
+
+@pytest.mark.parametrize("pattern", BAD_PATTERNS)
+def test_bad_taint_on_read_pattern_is_rejected(pattern):
+    data = valid()
+    data["taint_on_read"] = [pattern]
+    rejected(data)
+
+@pytest.mark.parametrize("value", ["docs/**", {"a": 1}, 5, None])
+def test_taint_on_read_must_be_a_list(value):
+    data = valid()
+    data["taint_on_read"] = value
+    rejected(data)
+
+def test_taint_on_read_keeps_the_version_rule():
+    data = valid()
+    data["taint_on_read"] = ["docs/**"]
+    data["version"] = 2
+    rejected(data)
+
+def test_policy_built_by_hand_has_no_taint_on_read():
+    assert Policy(forbidden_paths=(), roles={}).taint_on_read == ()
+
+def test_taint_on_read_is_loaded_from_yaml(tmp_path):
+    path = write_policy(tmp_path, VALID_YAML + 'taint_on_read: ["docs/**"]\n')
+    assert load_policy(path).taint_on_read == ("docs/**",)
+
+def test_example_policy_taints_docs_and_snapshots_but_not_the_workspace():
+    assert load_policy(EXAMPLE).taint_on_read == ("docs/**", "snapshots/**")
+
 # ---------- role ----------
 
 @pytest.mark.parametrize("name", ["admin", "Coder", "", " coder", 1, None])
