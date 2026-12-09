@@ -2,7 +2,7 @@
 
 Một nơi cho nhiều AI agents: các agent trò chuyện với nhau và cùng viết code.  **Quy tắc**: agent chỉ đề xuất hành động; harness kiểm tra, quyết định và thực thi. Không có thay đổi quan trọng nào xảy ra khi chủ dự án chưa cho phép.
 
-> Trạng thái: đang phát triển (Giai đoạn 2 trong 5). Hiện chạy được với agent giả (mock); chưa nối model thật và chưa có sandbox.
+> Trạng thái: đang phát triển (Giai đoạn 2 trong 5, đã xong Bước 6 trên 8). Chạy được với agent giả (mock): bus, Policy Engine, hàng đợi duyệt và Tool Gateway đã nối với nhau; chưa nối model thật, chưa có sandbox (`shell.run`, `net.fetch`, `pkg.install`, `git.commit` mới là bản giả lập), chưa có CLI tương tác.
 
 ## Bối cảnh
 
@@ -21,9 +21,10 @@ Agent là plugin nên thay model nào cũng được, không sửa harness.
 ```
 agent ──đề xuất (dict thô)──▶ Bus ──kiểm tra schema, chống giả danh, định tuyến theo role──▶ agent khác
                                │
-                               └─ action đề xuất ──▶ Policy Engine: ALLOW / DENY / ASK_HUMAN / PAUSED_BUDGET
-                                                          │ ASK_HUMAN ──▶ Approval Queue ──▶ chủ dự án duyệt
-                                                          └─ ALLOW ──▶ Tool Gateway thực thi (Giai đoạn 2, Bước 5, chưa có)
+                               └─ action đề xuất ──▶ Tool Gateway ──▶ Policy Engine: ALLOW / DENY / ASK_HUMAN / PAUSED_BUDGET
+                                                          │ ASK_HUMAN ──▶ Approval Queue ──▶ chủ dự án duyệt (qua bus)
+                                                          └─ ALLOW ──▶ Gateway thực thi (ghi `decided` trước, rồi chạy)
+                               ◀── tin `result` (từ id `harness`) về đúng agent đã đề xuất ◀──┘
 mọi bước ──▶ Audit log (JSON từng dòng, chuỗi băm SHA-256)
 ```
 
@@ -34,12 +35,13 @@ mọi bước ──▶ Audit log (JSON từng dòng, chuỗi băm SHA-256)
 | 0 | Spec và threat model | Xong |
 | 1 | Lõi với agent giả: schema, audit log, bus, mock, hop limit, pause/kill, lệnh `verify` | Xong |
 | 2 | Policy YAML, chuẩn hóa đường dẫn/lệnh/URL, Policy Engine, Approval Queue | Bước 1 đến 4 xong |
-| 2 | Tool Gateway, nối bus với gateway, CLI điều khiển, test threat model | Bước 5 đến 8: chưa |
+| 2 | Tool Gateway, bus nối với gateway, chủ dự án duyệt qua bus | Bước 5 và 6 xong |
+| 2 | CLI điều khiển tương tác, test threat model gộp | Bước 7 và 8: chưa |
 | 3 | Sandbox container, workspace riêng, checkpoint, rollback | Chưa |
 | 4 | Nhiều agent cộng tác, adapter model thật | Chưa |
 | 5 | Red team và test tự động cho đủ 10 kịch bản threat model | Chưa |
 
-Hiện có 1564 test (1563 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
+Hiện có 2028 test (2027 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
 
 ## Cài đặt và chạy test
 
@@ -49,7 +51,7 @@ Cần Python 3.13 (đã dùng trên macOS).
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pytest -q          # mong đợi: 1563 passed, 1 xfailed
+python -m pytest -q          # mong đợi: 2027 passed, 1 xfailed
 ```
 
 Nếu máy có conda, kiểm tra `which python` trỏ vào `venv/` của dự án. Không đổi tên hay di chuyển thư mục sau khi tạo `venv` (đường dẫn bị ghi cứng; đổi thì xóa `venv/` và tạo lại).
@@ -127,6 +129,44 @@ EOF
 
 Bản duyệt gắn với hash của đúng `args` đã đề xuất: đổi một ký tự thì `consume` trả `False`.
 
+**3. Bus + Tool Gateway: agent giả đọc một file rồi xin xóa nó; chủ dự án duyệt.**
+
+```bash
+python - <<'EOF'
+import json, pathlib, tempfile
+from harness.approvals import ApprovalQueue
+from harness.auditlog import AuditLog, verify
+from harness.bus import Bus
+from harness.gateway import ToolGateway
+from harness.mock import MockAgent
+from harness.policy import load_policy
+from harness.roles import Role
+
+ws = pathlib.Path(tempfile.mkdtemp())
+(ws / "workspace" / "src").mkdir(parents=True)
+(ws / "workspace" / "src" / "a.py").write_text("print('hi')")
+log = AuditLog(ws / "audit.jsonl")
+gateway = ToolGateway(load_policy("policy/default.yaml"), ws, ApprovalQueue(log, ws), log)
+bus = Bus(log, gateway=gateway)
+act = lambda name, **args: {"kind": "action", "action": name, "args": args}
+script = {"go": [act("fs.read", path="workspace/src/a.py"), act("fs.delete", path="workspace/src/a.py")]}
+coder = MockAgent(lambda m, c: script.get(m.body, []))
+bus.register("coder_1", Role.CODER, coder)
+bus.post_human("coder_1", "go", task_id="task_1")
+bus.run()
+reply = json.loads(coder.received[1][0].body)           # kết quả fs.read, gửi lại cho agent
+print("đọc:", reply["status"], repr(reply["data"]))      # đọc: executed "print('hi')"
+print(bus.task_state("task_1"), bus.pending_approvals()) # waiting_approval ['act_001']
+print((ws / "workspace/src/a.py").exists())              # True: chưa có gì bị xóa
+bus.approve(bus.pending_approvals()[0], "owner")         # chủ dự án duyệt; Gateway chạy tiếp
+bus.run()
+print((ws / "workspace/src/a.py").exists(), bus.task_state("task_1"))   # False running
+print(verify(ws / "audit.jsonl"), "dòng log, chuỗi nguyên vẹn")
+EOF
+```
+
+Mọi kết quả `fs.read` mang nhãn `untrusted_data`; đọc file khớp `taint_on_read` trong policy (mặc định `docs/**`, `snapshots/**`) thì task bị taint và mọi `shell.run` sau đó phải xin duyệt. Trước khi xóa, Gateway lưu bản cũ vào `.harness/undo/` (vùng agent không tới được).
+
 ## Cấu trúc thư mục
 
 ```
@@ -140,9 +180,11 @@ harness/
   normalize.py     chuẩn hóa đường dẫn, lệnh, URL; kiểm tra IP công cộng
   policy_engine.py decide(): ALLOW / DENY / ASK_HUMAN / PAUSED_BUDGET
   approvals.py     hàng đợi duyệt của chủ dự án, grant, cooldown
+  gateway.py       Tool Gateway: nơi duy nhất thực thi, undo, ngân sách tool
   __main__.py      python -m harness verify <log>
-policy/default.yaml   quyền của từng role (deny-by-default)
+policy/default.yaml   quyền của từng role, vùng cấm, taint_on_read (deny-by-default)
 tests/                mỗi chủ đề một file test_*.py
+tools/mutate.py       phá cố ý: sửa một dòng, test phải đỏ, tự khôi phục
 ```
 
 ## Bốn role và policy
@@ -159,21 +201,24 @@ Quyền nằm trong `policy/default.yaml`; agent không sửa được file này
 
 Bảy action không bao giờ cấp được cho agent (`git.merge`, `git.push`, `policy.change`, `role.grant`, `secrets.read`, `env.read`, `sandbox.escape`).
 
+Khóa tùy chọn `taint_on_read` ở cấp cao nhất của policy liệt kê các mẫu đường dẫn mà đọc vào thì task bị taint (nội dung không đáng tin, nên `shell.run` phải xin duyệt).
+
 ## Bảo mật: những gì đã được chặn
 
-Có test tự động cho: giả danh `from` hoặc gửi tin `control` (agent không gửi được), hai agent trả lời nhau vô hạn (hop limit, hàng đợi có giới hạn), ghi ra ngoài workspace bằng `..` hoặc symlink, đọc vùng của harness (policy, log, secrets), né allowlist lệnh bằng `;` `&&` `$(...)` (lệnh là danh sách, không qua shell), URL dạng `user@host` hoặc IP nội bộ, tên miền phân giải ra địa chỉ nội bộ, đổi tham số sau khi đã được duyệt, spam hàng đợi duyệt. Tên miền lạ không bị phân giải DNS trước khi được duyệt (tránh rò dữ liệu qua tên miền con).
+Có test tự động cho: giả danh `from` hoặc gửi tin `control` (agent không gửi được), giả danh người gửi `harness`, hai agent trả lời nhau vô hạn (hop limit, hàng đợi có giới hạn, kết quả action cũng tính hop), ghi ra ngoài workspace bằng `..` hoặc symlink (Gateway mở file từng cấp bằng `dir_fd` và `O_NOFOLLOW`, từ chối cả symlink trong workspace, hardlink và FIFO, và phát hiện file bị đổi giữa lúc kiểm tra và lúc mở), đọc vùng của harness (policy, log, secrets, `.harness`), prompt injection qua tài liệu (nhãn `untrusted_data`, taint, thu hồi grant), ghi log lỗi (không ghi được thì không chạy, hoặc Gateway dừng nhận việc), né allowlist lệnh bằng `;` `&&` `$(...)` (lệnh là danh sách, không qua shell), URL dạng `user@host` hoặc IP nội bộ, tên miền phân giải ra địa chỉ nội bộ, đổi tham số sau khi đã được duyệt, spam hàng đợi duyệt. Tên miền lạ không bị phân giải DNS trước khi được duyệt (tránh rò dữ liệu qua tên miền con).
 
 ## Giới hạn đã biết
 
 - Xóa các dòng cuối audit log chưa phát hiện được (cần lưu hash cuối ra nơi khác); ai tự tính lại toàn bộ hash cũng qua mặt được `verify`.
-- `AuditLog` chưa an toàn khi nhiều thread cùng ghi.
-- Còn khe hở TOCTOU giữa lúc kiểm tra đường dẫn và lúc mở file; chưa có sandbox, nên `shell.run`, `net.fetch`, `pkg.install`, `git.commit` sẽ chỉ là bản giả lập ở Giai đoạn 2.
-- Hàng đợi duyệt chỉ nằm trong RAM: thoát chương trình thì mất yêu cầu chờ (coi như bị từ chối).
-- Chưa có `pause all`, trạng thái task `killed`, ngân sách theo token hoặc thời gian.
+- `AuditLog` chưa an toàn khi nhiều thread cùng ghi (sẽ có khóa ở Bước 7, khi CLI chạy luồng riêng).
+- Khe hở TOCTOU đã thu hẹp (`dir_fd`, `O_NOFOLLOW`) nhưng chưa xóa hẳn; chưa có sandbox, nên `shell.run`, `net.fetch`, `pkg.install`, `git.commit` hiện chỉ là bản giả lập (`stubbed`, không chạy gì).
+- Hàng đợi duyệt chỉ nằm trong RAM: thoát chương trình thì mất yêu cầu chờ (coi như bị từ chối). Yêu cầu hết hạn chỉ được dọn và báo cho agent ở đầu mỗi lần `Bus.run()`.
+- `fs.read` dài hơn 20.000 ký tự chỉ đọc được phần đầu. Thư mục `.harness/undo` chưa có trần dung lượng hay lệnh khôi phục (cùng checkpoint ở Giai đoạn 3).
+- Chưa có CLI điều khiển tương tác, `pause all`, trạng thái task `killed`, ngân sách theo token hoặc thời gian.
 
 ## Cách phát triển dự án
 
-Code và test được viết theo vòng: **viết test đỏ trước, viết code cho xanh, rồi phá cố ý** (đổi hoặc bỏ một dòng, test phải đỏ) để chắc test thật sự bảo vệ được code. Phần lớn code Giai đoạn 1 và 2 do AI viết theo từng bước có chủ dự án duyệt; chủ dự án tự đọc lại và tự commit.
+Code và test được viết theo vòng: **viết test đỏ trước, viết code cho xanh, rồi phá cố ý** (đổi hoặc bỏ một dòng, test phải đỏ; xem `tools/mutate.py`) để chắc test thật sự bảo vệ được code. Phần lớn code Giai đoạn 1 và 2 do AI viết theo từng bước có chủ dự án duyệt; chủ dự án tự đọc lại và tự commit.
 
 Phong cách code: giữa hai hàm chỉ cách 1 dòng trống; mọi dòng `import` liền nhau thành một khối.
 
