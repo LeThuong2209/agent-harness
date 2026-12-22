@@ -1036,3 +1036,89 @@ def test_changing_the_action_after_approval_sends_it_back_to_the_human(queue, ws
     assert approved is False
     again = decide(policy, ws, full_context(), tampered, approved=approved)
     assert (again.verdict, again.rule) == (Verdict.ASK_HUMAN, Rule.NEEDS_APPROVAL)
+
+# ---------- #2b: hủy task ----------
+
+def test_task_killed_cancels_all_agents_and_removes_only_matching_grants(queue):
+    first = submit(queue)
+    queue.approve_rest(first.action_id, "owner")
+    auto = submit(queue, "workspace/src/b.py")
+    assert auto.status is TicketStatus.APPROVED
+    waiting = submit(queue, agent="coder_2")
+    second = submit(queue, agent="coder_3")
+    queue.approve_rest(second.action_id, "owner")
+    other = submit(queue, task="task_2")
+    queue.approve_rest(other.action_id, "owner")
+    assert queue.task_killed("task_1") == {"cancelled": 4, "grants": 2}
+    for ticket in (first, auto, waiting, second):
+        assert queue.get(ticket.action_id).state is RequestState.CANCELLED
+    assert not queue.consume(auto.action_id, ctx(), delete("workspace/src/b.py"))
+    assert queue.task_tainted("task_1") == 0
+    assert queue.consume(other.action_id, ctx(task="task_2"), delete())
+    assert submit(queue, "workspace/src/b.py", task="task_2").status is TicketStatus.APPROVED
+
+@pytest.mark.parametrize("method", ["approve", "approve_rest", "deny", "deny_and_pause"])
+def test_task_killed_closes_pending_request(queue, method):
+    ticket = submit(queue)
+    queue.task_killed("task_1")
+    with pytest.raises(ApprovalError) as caught:
+        getattr(queue, method)(ticket.action_id, "owner")
+    assert caught.value.code == "bad_state"
+    assert queue.get(ticket.action_id).state is RequestState.CANCELLED
+
+@pytest.mark.parametrize("agent", ["coder_1", "coder_2"])
+def test_task_killed_blocks_future_requests_even_without_prior_tickets(queue, agent):
+    assert queue.task_killed("task_1") == {"cancelled": 0, "grants": 0}
+    refused(submit(queue, agent=agent), "task_killed")
+    assert queue.pending() == []
+    assert submit(queue, agent=agent, task="task_2").status is TicketStatus.PENDING
+
+@pytest.mark.parametrize("state", [RequestState.USED, RequestState.DENIED, RequestState.EXPIRED, RequestState.CANCELLED])
+def test_task_killed_preserves_closed_requests(queue, clock, state):
+    key = submit(queue).action_id
+    if state is RequestState.USED:
+        queue.approve(key, "owner")
+        assert queue.consume(key, ctx(), delete())
+    elif state is RequestState.DENIED:
+        queue.deny(key, "owner")
+    elif state is RequestState.EXPIRED:
+        clock.advance(600)
+    else:
+        queue.agent_killed("coder_1")
+    # Không gọi get trước khi hủy vì get tự quét các vé hết hạn.
+    assert queue.task_killed("task_1") == {"cancelled": 0, "grants": 0}
+    assert queue.get(key).state is state
+
+def test_task_killed_releases_queue_capacity(make_queue):
+    queue = make_queue(max_pending=1, max_per_agent=1)
+    ticket = approved_ticket(queue)
+    refused(submit(queue, task="task_2"), "agent_limit")
+    queue.task_killed("task_1")
+    assert not queue.consume(ticket.action_id, ctx(), delete())
+    assert submit(queue, task="task_2").status is TicketStatus.PENDING
+
+def test_task_killed_logs_summary_once_without_args(queue, events):
+    queue.approve_rest(submit(queue).action_id, "owner")
+    submit(queue, "workspace/src/MARKER.py", agent="coder_2")
+    assert queue.task_killed("task_1") == {"cancelled": 2, "grants": 1}
+    assert queue.task_killed("task_1") == {"cancelled": 0, "grants": 0}
+    killed = [e["data"] for e in events("approval") if e["data"]["event"] == "task_killed"]
+    assert killed == [{"event": "task_killed", "task_id": "task_1", "cancelled": 2, "grants": 1}]
+
+def test_task_killed_revokes_even_if_logging_fails(make_queue, log):
+    flaky = FlakyLog(log)
+    queue = make_queue(log=flaky)
+    ticket = submit(queue)
+    queue.approve_rest(ticket.action_id, "owner")
+    flaky.fail = True
+    assert queue.task_killed("task_1") == {"cancelled": 1, "grants": 1}
+    flaky.fail = False
+    assert not queue.consume(ticket.action_id, ctx(), delete())
+    refused(submit(queue), "task_killed")
+    assert queue.task_tainted("task_1") == 0
+
+def test_task_killed_takes_precedence_over_cooldown(queue):
+    queue.deny(submit(queue).action_id, "owner")
+    refused(submit(queue), "cooldown")
+    queue.task_killed("task_1")
+    refused(submit(queue), "task_killed")

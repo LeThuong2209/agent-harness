@@ -1,4 +1,5 @@
 import pytest
+from harness.adapter import AgentAdapter
 from harness.auditlog import verify
 from harness.bus import Bus, BusError
 from harness.mock import MockAgent
@@ -14,6 +15,67 @@ def say(to, **extra):
     raw = {"kind": "message", "to": to, "type": "task", "body": "hi"}
     raw.update(extra)
     return raw
+
+class Recorder(AgentAdapter):
+    def __init__(self):
+        self.contexts = []
+
+    def receive(self, message, context):
+        self.contexts.append(context)
+        return []
+
+def add_recorder(bus, agent_id, role):
+    agent = Recorder()
+    bus.register(agent_id, role, agent)
+    return agent
+
+def peers_seen_by(bus, agent_id):
+    bus.post_human(agent_id, "hi", task_id="task_1")
+    bus.run()
+    return bus._agents[agent_id].adapter.contexts[-1].peers
+
+# ---------- peers trong context ----------
+
+def test_a_coder_is_told_about_the_lead_and_the_doc_reader_and_nobody_else(bus):
+    for agent_id, role in (("coder_1", Role.CODER), ("coder_2", Role.CODER), ("doc_1", Role.DOC_READER),
+                           ("lead_1", Role.LEAD), ("verifier_1", Role.VERIFIER)):
+        add_recorder(bus, agent_id, role)
+    assert peers_seen_by(bus, "coder_1") == (("doc_1", Role.DOC_READER), ("lead_1", Role.LEAD))
+
+def test_a_verifier_is_told_about_the_lead_only(bus):
+    for agent_id, role in (("coder_1", Role.CODER), ("lead_1", Role.LEAD), ("verifier_1", Role.VERIFIER)):
+        add_recorder(bus, agent_id, role)
+    assert peers_seen_by(bus, "verifier_1") == (("lead_1", Role.LEAD),)
+
+def test_peers_are_sorted_by_id_and_include_every_agent_of_an_allowed_role(bus):
+    for agent_id, role in (("lead_1", Role.LEAD), ("coder_b", Role.CODER), ("coder_a", Role.CODER)):
+        add_recorder(bus, agent_id, role)
+    assert peers_seen_by(bus, "lead_1") == (("coder_a", Role.CODER), ("coder_b", Role.CODER))
+
+def test_a_killed_agent_is_no_longer_a_peer(bus):
+    for agent_id, role in (("coder_1", Role.CODER), ("doc_1", Role.DOC_READER), ("lead_1", Role.LEAD)):
+        add_recorder(bus, agent_id, role)
+    bus.kill("doc_1")
+    assert peers_seen_by(bus, "coder_1") == (("lead_1", Role.LEAD),)
+
+def test_an_agent_registered_later_shows_up_as_a_peer(bus):
+    add_recorder(bus, "coder_1", Role.CODER)
+    assert peers_seen_by(bus, "coder_1") == ()
+    add_recorder(bus, "lead_1", Role.LEAD)
+    assert peers_seen_by(bus, "coder_1") == (("lead_1", Role.LEAD),)
+
+def test_an_agent_is_never_its_own_peer_even_if_its_role_may_message_itself(bus, monkeypatch):
+    monkeypatch.setattr("harness.bus.can_send", lambda sender, receiver: True)
+    add_recorder(bus, "coder_1", Role.CODER)
+    add_recorder(bus, "coder_2", Role.CODER)
+    assert peers_seen_by(bus, "coder_1") == (("coder_2", Role.CODER),)
+
+def test_peers_follow_the_direction_of_the_send_table(bus, monkeypatch):
+    monkeypatch.setattr("harness.bus.can_send", lambda sender, receiver: (sender, receiver) == (Role.CODER, Role.LEAD))
+    add_recorder(bus, "coder_1", Role.CODER)
+    add_recorder(bus, "lead_1", Role.LEAD)
+    assert peers_seen_by(bus, "coder_1") == (("lead_1", Role.LEAD),)
+    assert peers_seen_by(bus, "lead_1") == ()
 
 # ---------- register ----------
 
@@ -350,6 +412,51 @@ def test_endless_ping_pong_is_stopped_by_max_steps(bus, alerts):
     assert bus.run(max_steps=10) == 10
     assert bus.pending == 1
     assert len(alerts("max_steps_reached")) == 1
+
+# ---------- step ----------
+
+def test_step_on_empty_queue_delivers_nothing_and_raises_no_alert(bus, alerts):
+    assert bus.step() == 0
+    assert alerts() == []
+
+def test_step_delivers_exactly_one_message(bus):
+    lead = add(bus, "lead_1", Role.LEAD, [[say("coder_1")]])
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.post_human("lead_1", "start", task_id="task_1")
+    assert bus.step() == 1
+    assert len(lead.received) == 1
+    assert coder.received == []
+    assert bus.pending == 1
+    assert bus.step() == 1
+    assert len(coder.received) == 1
+    assert bus.step() == 0
+
+def test_step_raises_no_max_steps_alert_while_messages_remain(bus, alerts):
+    add(bus, "lead_1", Role.LEAD, lambda m, c: [say("coder_1")])
+    add(bus, "coder_1", Role.CODER, lambda m, c: [say("lead_1")])
+    bus.post_human("lead_1", "start", task_id="task_1")
+    for _ in range(5):
+        assert bus.step() == 1
+    assert bus.pending == 1
+    assert alerts("max_steps_reached") == []
+
+def test_step_skips_held_messages_and_delivers_the_next_one(bus):
+    lead = add(bus, "lead_1", Role.LEAD)
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.pause("lead_1")
+    bus.post_human("lead_1", "held", task_id="task_1")
+    bus.post_human("coder_1", "go", task_id="task_2")
+    assert bus.step() == 1
+    assert len(coder.received) == 1
+    assert lead.received == []
+    assert bus.held == 1
+
+def test_step_returns_0_when_only_held_messages_remain(bus):
+    add(bus, "lead_1", Role.LEAD)
+    bus.pause("lead_1")
+    bus.post_human("lead_1", "held", task_id="task_1")
+    assert bus.step() == 0
+    assert bus.held == 1
 
 def test_log_chain_is_valid_after_a_run(bus, log_path):
     add(bus, "lead_1", Role.LEAD, [[say("coder_1"), {"kind": "bad"}]])

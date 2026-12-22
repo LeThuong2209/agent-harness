@@ -26,6 +26,13 @@ def test_context_is_frozen():
 def test_context_is_not_tainted_by_default():
     assert make_context().tainted is False
 
+def test_context_has_no_peers_by_default():
+    assert make_context().peers == ()
+
+def test_context_carries_the_peers_it_is_given():
+    peers = (("lead_1", Role.LEAD),)
+    assert make_context(peers=peers).peers == peers
+
 def test_adapter_is_abstract():
     with pytest.raises(TypeError):
         AgentAdapter()

@@ -278,3 +278,281 @@ def test_log_chain_is_valid_after_control_commands(bus, log_path):
     bus.resume("coder_1")
     bus.kill("coder_1")
     assert verify(log_path) == 3
+
+# ---------- pause all / resume all (quyết định #2) ----------
+
+def test_pause_all_holds_messages_for_every_agent_and_resume_all_releases_them_in_order(bus):
+    coder = add(bus, "coder_1", Role.CODER)
+    verifier = add(bus, "verifier_1", Role.VERIFIER)
+    bus.pause("all")
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.post_human("verifier_1", "b", task_id="task_1")
+    bus.run()
+    assert coder.received == [] and verifier.received == []
+    assert bus.held == 2
+    bus.resume("all")
+    bus.run()
+    assert [m.id for m, _ in coder.received] == ["msg_001"]
+    assert [m.id for m, _ in verifier.received] == ["msg_002"]
+    assert bus.held == 0
+
+def test_an_agent_registered_while_everything_is_paused_is_held_too(bus):
+    bus.pause("all")
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.run()
+    assert coder.received == []
+    bus.resume("all")
+    bus.run()
+    assert len(coder.received) == 1
+
+def test_resume_all_keeps_the_pause_of_an_agent_paused_on_its_own(bus):
+    coder = add(bus, "coder_1", Role.CODER)
+    verifier = add(bus, "verifier_1", Role.VERIFIER)
+    bus.pause("coder_1")
+    bus.pause("all")
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.post_human("verifier_1", "b", task_id="task_1")
+    bus.resume("all")
+    bus.run()
+    assert coder.received == []
+    assert len(verifier.received) == 1
+    bus.resume("coder_1")
+    bus.run()
+    assert len(coder.received) == 1
+
+def test_an_agent_can_be_paused_on_its_own_while_everything_is_paused(bus):
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.pause("all")
+    bus.pause("coder_1")
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.resume("all")
+    bus.run()
+    assert coder.received == []
+
+def test_resuming_one_agent_does_not_lift_pause_all(bus):
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.pause("coder_1")
+    bus.pause("all")
+    bus.resume("coder_1")
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.run()
+    assert coder.received == []
+
+def test_a_message_sent_by_an_agent_after_pause_all_is_held(bus):
+    lead = add(bus, "lead_1", Role.LEAD, lambda m, c: bus.pause("all") or [say("coder_1")])
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.post_human("lead_1", "go", task_id="task_1")
+    bus.run()
+    assert len(lead.received) == 1
+    assert coder.received == []
+    assert bus.held == 1
+
+def test_pause_all_twice_is_rejected_and_logged_once(bus, events):
+    add(bus, "coder_1", Role.CODER)
+    bus.pause("all")
+    with pytest.raises(BusError) as info:
+        bus.pause("all")
+    assert info.value.code == "bad_state"
+    assert [e["data"]["command"] for e in events("control")] == ["pause_all"]
+
+def test_resume_all_when_not_paused_is_rejected_and_not_logged(bus, events):
+    add(bus, "coder_1", Role.CODER)
+    with pytest.raises(BusError) as info:
+        bus.resume("all")
+    assert info.value.code == "bad_state"
+    assert events("control") == []
+
+def test_resume_all_is_rejected_when_only_one_agent_is_paused(bus):
+    add(bus, "coder_1", Role.CODER)
+    bus.pause("coder_1")
+    with pytest.raises(BusError) as info:
+        bus.resume("all")
+    assert info.value.code == "bad_state"
+
+def test_pause_all_and_resume_all_are_logged_as_control_events_without_an_agent(bus, events):
+    add(bus, "coder_1", Role.CODER)
+    bus.pause("all")
+    bus.resume("all")
+    assert [e["data"] for e in events("control")] == [{"command": "pause_all"}, {"command": "resume_all"}]
+
+def test_all_is_a_reserved_agent_id(bus):
+    with pytest.raises(BusError) as info:
+        add(bus, "all", Role.CODER)
+    assert info.value.code == "bad_agent"
+
+def test_pause_all_works_with_no_agents_registered(bus):
+    bus.pause("all")
+    bus.resume("all")
+
+def test_an_agent_can_be_killed_while_everything_is_paused(bus):
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.pause("all")
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.kill("coder_1")
+    bus.resume("all")
+    bus.run()
+    assert coder.received == []
+    assert bus.held == 0
+
+def test_resume_all_does_not_lift_a_hop_budget_pause(log):
+    bus = Bus(log, max_hop=1)
+    ping_pong(bus)
+    bus.post_human("lead_1", "start", task_id="task_1")
+    bus.run()
+    assert bus.task_state("task_1") == "paused_budget"
+    before = len(bus.history)
+    bus.pause("all")
+    bus.resume("all")
+    bus.run()
+    assert bus.task_state("task_1") == "paused_budget"
+    assert len(bus.history) == before
+
+def test_raising_the_hop_budget_while_everything_is_paused_lets_nothing_through(log):
+    bus = Bus(log, max_hop=1)
+    ping_pong(bus)
+    bus.post_human("lead_1", "start", task_id="task_1")
+    bus.run()
+    bus.pause("all")
+    bus.resume_task("task_1", 5)
+    before = len(bus.history)
+    bus.run()
+    assert len(bus.history) == before
+    bus.resume("all")
+    bus.run()
+    assert len(bus.history) > before
+
+# ---------- kill task (quyết định #2 phần 2) ----------
+
+def test_kill_task_discards_queued_messages_of_that_task_only(bus, events):
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.post_human("coder_1", "b", task_id="task_1")
+    bus.post_human("coder_1", "c", task_id="task_2")
+    bus.kill_task("task_1")
+    bus.run()
+    assert [m.task_id for m, _ in coder.received] == ["task_2"]
+    commands = [e["data"] for e in events("control")]
+    assert commands == [{"command": "kill_task", "task_id": "task_1", "dropped": 2}]
+
+def test_kill_task_discards_held_messages_of_that_task(bus):
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.pause("coder_1")
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.run()
+    assert bus.held == 1
+    bus.kill_task("task_1")
+    assert bus.held == 0
+    bus.resume("coder_1")
+    bus.run()
+    assert coder.received == []
+
+def test_kill_task_keeps_the_held_messages_of_other_tasks(bus):
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.pause("coder_1")
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.post_human("coder_1", "b", task_id="task_2")
+    bus.run()
+    assert bus.held == 2
+    bus.kill_task("task_1")
+    assert bus.held == 1
+    bus.resume("coder_1")
+    bus.run()
+    assert [m.task_id for m, _ in coder.received] == ["task_2"]
+
+def test_a_killed_task_reports_killed_and_other_tasks_are_unaffected(bus):
+    add(bus, "coder_1", Role.CODER)
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.post_human("coder_1", "b", task_id="task_2")
+    bus.kill_task("task_1")
+    assert bus.task_state("task_1") == "killed"
+    assert bus.task_state("task_2") == "running"
+
+def test_killed_wins_over_paused_budget_and_clears_the_held_message(log):
+    bus = Bus(log, max_hop=1)
+    ping_pong(bus)
+    bus.post_human("lead_1", "start", task_id="task_1")
+    bus.run()
+    assert bus.task_state("task_1") == "paused_budget"
+    assert bus.held == 1
+    bus.kill_task("task_1")
+    assert bus.task_state("task_1") == "killed"
+    assert bus.held == 0
+
+@pytest.mark.parametrize("bad", ["nope", "", None, 5, ["task_1"], {"a": 1}])
+def test_kill_task_of_an_unknown_task_is_rejected_and_not_logged(bus, events, bad):
+    add(bus, "coder_1", Role.CODER)
+    bus.post_human("coder_1", "a", task_id="task_1")
+    with pytest.raises(BusError) as info:
+        bus.kill_task(bad)
+    assert info.value.code == "unknown_task"
+    assert events("control") == []
+
+def test_a_task_cannot_be_killed_twice(bus, events):
+    add(bus, "coder_1", Role.CODER)
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.kill_task("task_1")
+    with pytest.raises(BusError) as info:
+        bus.kill_task("task_1")
+    assert info.value.code == "bad_state"
+    assert len(events("control")) == 1
+
+def test_kill_task_does_not_kill_the_agents_working_on_it(bus):
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.kill_task("task_1")
+    bus.pause("coder_1")
+    bus.resume("coder_1")
+    bus.post_human("coder_1", "again", task_id="task_2")
+    bus.run()
+    assert [m.task_id for m, _ in coder.received] == ["task_2"]
+
+def test_killing_an_agent_does_not_close_its_tasks(bus):
+    add(bus, "coder_1", Role.CODER)
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.kill("coder_1")
+    assert bus.task_state("task_1") == "running"
+
+def test_post_human_to_a_killed_task_is_rejected(bus):
+    add(bus, "coder_1", Role.CODER)
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.kill_task("task_1")
+    with pytest.raises(BusError) as info:
+        bus.post_human("coder_1", "again", task_id="task_1")
+    assert info.value.code == "task_killed"
+    assert bus.pending == 0
+
+def test_resume_task_of_a_killed_task_is_rejected(log):
+    bus = Bus(log, max_hop=1)
+    ping_pong(bus)
+    bus.post_human("lead_1", "start", task_id="task_1")
+    bus.run()
+    bus.kill_task("task_1")
+    with pytest.raises(BusError) as info:
+        bus.resume_task("task_1", 3)
+    assert info.value.code == "task_killed"
+    assert bus.task_state("task_1") == "killed"
+
+def test_messages_an_agent_sends_after_its_task_was_killed_are_dropped(bus, alerts):
+    def lead_script(message, context):
+        bus.kill_task("task_1")
+        return [say("coder_1")]
+
+    add(bus, "lead_1", Role.LEAD, lead_script)
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.post_human("lead_1", "start", task_id="task_1")
+    bus.run()
+    assert coder.received == []
+    assert bus.pending == 0
+    assert alerts("task_killed") == [{"reason": "task_killed", "agent": "lead_1", "task_id": "task_1"}]
+
+def test_a_task_can_be_killed_while_everything_is_paused(bus):
+    coder = add(bus, "coder_1", Role.CODER)
+    bus.post_human("coder_1", "a", task_id="task_1")
+    bus.pause("all")
+    bus.kill_task("task_1")
+    assert bus.task_state("task_1") == "killed"
+    assert bus.pending == 0
+    bus.resume("all")
+    bus.run()
+    assert coder.received == []

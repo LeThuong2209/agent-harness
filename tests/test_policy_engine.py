@@ -748,3 +748,48 @@ def test_decisions_never_echo_agent_data(run, action, args):
 @pytest.mark.parametrize("rule", list(Rule))
 def test_reasons_are_short_fixed_sentences(rule):
     assert 0 < len(REASONS[rule]) < 200
+
+# ---------- bước H (#8): `fs.read` có khóa tùy chọn `offset` và `sha256`; các action khác thì không ----------
+
+HASH = "a" * 64
+
+def read_args(**extra):
+    return {"path": "workspace/a.py", **extra}
+
+@pytest.mark.parametrize("extra", [
+    {"offset": 0}, {"offset": 7}, {"offset": 10 ** 6}, {"sha256": HASH}, {"offset": 3, "sha256": HASH}, {"offset": 0, "sha256": "0123456789abcdef" * 4},
+])
+def test_fs_read_accepts_the_optional_offset_and_sha256(run, extra):
+    expect(run("fs.read", read_args(**extra)), Verdict.ALLOW, Rule.ALLOWED)
+
+@pytest.mark.parametrize("offset", [-1, -10 ** 6, True, False, 1.0, 1.5, float("nan"), "0", "1", None, [0], (0,), {"a": 1}, b"1"])
+def test_fs_read_refuses_an_offset_that_is_not_a_non_negative_int(run, offset):
+    deny(run("fs.read", read_args(offset=offset)), Rule.BAD_ARGS)
+
+@pytest.mark.parametrize("value", [
+    "", "a" * 63, "a" * 65, "A" * 64, "g" * 64, "a" * 63 + " ", " " + "a" * 63, "a" * 32 + "\n" + "a" * 31, "é" * 64, 5, None, True, [HASH], b"a" * 64,
+])
+def test_fs_read_refuses_a_sha256_that_is_not_64_lowercase_hex(run, value):
+    deny(run("fs.read", read_args(sha256=value)), Rule.BAD_ARGS)
+
+def test_fs_read_still_refuses_an_unknown_extra_key_next_to_the_new_ones(run):
+    deny(run("fs.read", read_args(offset=1, sha256=HASH, limit=5)), Rule.BAD_ARGS)
+
+def test_fs_read_still_needs_its_path(run):
+    deny(run("fs.read", {"offset": 1}), Rule.BAD_ARGS)
+
+@pytest.mark.parametrize("action", ["fs.write", "fs.delete", "msg.send", "task.report", "shell.run", "net.fetch", "pkg.install", "git.commit"])
+@pytest.mark.parametrize("extra", [{"offset": 0}, {"sha256": HASH}])
+def test_the_other_actions_do_not_accept_offset_or_sha256(run, action, extra):
+    args = copy.deepcopy(VALID_ARGS[action])
+    args.update(extra)
+    deny(run(action, args), Rule.BAD_ARGS)
+
+@pytest.mark.parametrize("extra", [{}, {"offset": 5}, {"sha256": HASH}])
+def test_offset_does_not_change_the_path_rules(run, extra):
+    deny(run("fs.read", {"path": "secrets/a.txt", **extra}), Rule.FORBIDDEN_ZONE, alert=True)
+    deny(run("fs.read", {"path": "reports/a.txt", **extra}), Rule.PATH_NOT_ALLOWED)
+
+@pytest.mark.parametrize("role, path", [(Role.LEAD, "reports/r.md"), (Role.DOC_READER, "docs/a.md"), (Role.VERIFIER, "snapshots/s.txt")])
+def test_every_role_that_may_read_may_read_with_an_offset(run, role, path):
+    expect(run("fs.read", {"path": path, "offset": 4, "sha256": HASH}, role=role), Verdict.ALLOW, Rule.ALLOWED)

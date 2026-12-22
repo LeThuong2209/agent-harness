@@ -3,7 +3,8 @@ import json
 import threading
 import pytest
 from harness.approvals import ApprovalQueue
-from harness.bus import HARNESS_ID, Bus, BusError
+from harness.auditlog import AuditLogError, verify
+from harness.bus import HARNESS_ID, LOG_BODY_MAX, Bus, BusError, _result_body
 from harness.gateway import GatewayError, Status, ToolGateway, ToolResult
 from harness.mock import MockAgent
 from harness.policy import parse_policy
@@ -20,6 +21,7 @@ class FakeGateway:
         self.calls = []
         self.tainted = []
         self.killed = []
+        self.killed_tasks = []
 
     def execute(self, context, action):
         self.calls.append((context, action))
@@ -36,6 +38,10 @@ class FakeGateway:
 
     def agent_killed(self, agent_id):
         self.killed.append(agent_id)
+        return {"cancelled": 0, "grants": 0}
+
+    def task_killed(self, task_id):
+        self.killed_tasks.append(task_id)
         return {"cancelled": 0, "grants": 0}
 
 def act(name, **args):
@@ -57,8 +63,8 @@ def label_only():
 
 @pytest.fixture
 def build(log):
-    def make(gateway, turns=None, max_hop=10, max_queue=1000, post=True):
-        bus = Bus(log, max_queue=max_queue, max_hop=max_hop, gateway=gateway)
+    def make(gateway, turns=None, max_hop=10, max_queue=1000, post=True, log_content=False):
+        bus = Bus(log, max_queue=max_queue, max_hop=max_hop, gateway=gateway, log_content=log_content)
         coder = MockAgent([] if turns is None else turns)
         lead = MockAgent([])
         bus.register("coder_1", Role.CODER, coder)
@@ -477,6 +483,16 @@ def test_log_failures_stop_the_run_and_keep_the_message(build, alerts, code):
     assert alerts("gateway_error") == []
     assert len(coder.received) == 1
 
+@pytest.mark.parametrize("code", ["log_failed", "effect_unlogged"])
+def test_log_failures_also_stop_a_step_and_keep_the_message(build, code):
+    gateway = FakeGateway([GatewayError(code, "detail")])
+    bus, coder, lead = build(gateway, [[act("fs.read", path="a.py")]], post=False)
+    bus.post_human("coder_1", "do it", "task_1")
+    with pytest.raises(GatewayError) as caught:
+        bus.step()
+    assert caught.value.code == code
+    assert bus.pending == 1
+
 def test_stopped_run_can_be_started_again_and_redelivers_the_message(build):
     gateway = FakeGateway([GatewayError("log_failed", "detail")])
     bus, coder, lead = build(gateway, [[act("fs.read", path="a.py")]], post=False)
@@ -573,3 +589,236 @@ def test_real_denial_comes_back_as_a_result(log, real, alerts):
     body = json.loads(result_message(coder).body)
     assert (body["status"], body["rule"]) == ("denied", "forbidden_zone")
     assert [a["reason"] for a in alerts()] == ["forbidden_zone"]
+
+# ---------- log_content: ghi nội dung kết quả tool vào log (7d) ----------
+
+BASE_KEYS = {"id", "from", "to", "type", "trust", "refs", "task_id", "hop", "body_length", "body_sha256"}
+
+def harness_entry(events):
+    return [e["data"] for e in events("message") if e["data"]["from"] == HARNESS_ID][0]
+
+def read_with_content(build, data, **kwargs):
+    return build(FakeGateway([executed(data=data, trust="untrusted_data")]), [[act("fs.read", path="a.py")]],
+                 log_content=True, **kwargs)
+
+def test_log_content_defaults_to_off(build, events):
+    build(FakeGateway([executed(data="MARKER")]), [[act("fs.read", path="a.py")]], log_content=False)
+    assert set(harness_entry(events)) == BASE_KEYS
+
+def test_a_bus_built_without_the_argument_does_not_log_result_content(log, events):
+    bus = Bus(log, gateway=FakeGateway([executed(data="MARKER")]))
+    bus.register("coder_1", Role.CODER, MockAgent([[act("fs.read", path="a.py")]]))
+    bus.post_human("coder_1", "do it", "task_1")
+    bus.run()
+    assert set(harness_entry(events)) == BASE_KEYS
+
+def test_with_log_content_the_result_entry_also_has_the_body(build, events):
+    bus, coder, lead = read_with_content(build, "FILE-CONTENT-123")
+    entry = harness_entry(events)
+    assert set(entry) == BASE_KEYS | {"body", "body_truncated"}
+    assert entry["body"] == result_message(coder).body
+    assert entry["body_truncated"] is False
+    assert "FILE-CONTENT-123" in entry["body"]
+
+def test_with_log_content_the_digest_and_length_still_describe_the_whole_body(build, events):
+    bus, coder, lead = read_with_content(build, "x" * 10_000)
+    entry = harness_entry(events)
+    message = result_message(coder)
+    assert entry["body_length"] == len(message.body)
+    assert entry["body_sha256"] == hashlib.sha256(message.body.encode("utf-8")).hexdigest()
+
+def test_a_log_with_content_still_verifies(build, log_path):
+    read_with_content(build, "FILE-CONTENT-123")
+    assert verify(log_path) > 0
+
+def test_a_long_body_is_cut_to_the_limit_and_says_so(build, events):
+    bus, coder, lead = read_with_content(build, "x" * 10_000)
+    entry = harness_entry(events)
+    assert len(entry["body"]) == LOG_BODY_MAX == 4000
+    assert entry["body_truncated"] is True
+    assert result_message(coder).body.startswith(entry["body"])
+
+@pytest.mark.parametrize("extra, truncated", [(0, False), (1, True)])
+def test_the_body_limit_is_inclusive(build, events, extra, truncated):
+    overhead = len(_result_body(executed(data="")))
+    bus, coder, lead = read_with_content(build, "x" * (LOG_BODY_MAX - overhead + extra))
+    entry = harness_entry(events)
+    assert len(result_message(coder).body) == LOG_BODY_MAX + extra
+    assert entry["body_truncated"] is truncated
+    assert len(entry["body"]) == LOG_BODY_MAX
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_log_content_must_be_a_real_boolean(log, value):
+    with pytest.raises(BusError) as info:
+        Bus(log, log_content=value)
+    assert info.value.code == "bad_config"
+
+def test_human_and_agent_messages_are_logged_the_same_with_log_content(build, events):
+    build(FakeGateway(), [[say("lead_1")]], log_content=True)
+    entries = [e["data"] for e in events("message") if e["data"]["from"] != HARNESS_ID]
+    assert entries and all("body" in e and "body_truncated" not in e for e in entries)
+
+def test_denial_still_never_echoes_what_the_agent_sent_with_log_content(build, log_path):
+    gateway = FakeGateway([ToolResult(Status.DENIED, Rule.ROLE_NOT_GRANTED, "gw_1")])
+    build(gateway, [[act("fs.write", path="MARKER", content="MARKER")]], log_content=True)
+    assert "MARKER" not in log_path.read_text(encoding="utf-8")
+
+def test_every_agent_is_reported_as_paused_while_everything_is_paused(log):
+    gateway = FakeGateway()
+    bus = Bus(log, gateway=gateway)
+
+    def script(message, context):
+        if message.from_ != "human":
+            return []
+        bus.pause("all")
+        return [act("fs.read", path="a.py")]
+
+    bus.register("coder_1", Role.CODER, MockAgent(script))
+    bus.post_human("coder_1", "do it", "task_1")
+    bus.run()
+    assert gateway.calls[0][0].status is AgentStatus.PAUSED
+
+# ---------- hủy task (quyết định #2 phần 2) ----------
+
+def test_kill_task_tells_the_gateway_once(build):
+    gateway = FakeGateway()
+    bus, coder, lead = build(gateway)
+    bus.kill_task("task_1")
+    with pytest.raises(BusError):
+        bus.kill_task("task_1")
+    with pytest.raises(BusError):
+        bus.kill_task("nope")
+    assert gateway.killed_tasks == ["task_1"]
+    assert gateway.killed == []
+
+def test_a_gateway_without_task_killed_is_rejected(log):
+    class Partial:
+        def execute(self, context, action):
+            return None
+
+        def task_tainted(self, task_id):
+            return 0
+
+        def agent_killed(self, agent_id):
+            return {}
+
+    with pytest.raises(BusError) as info:
+        Bus(log, gateway=Partial())
+    assert info.value.code == "bad_config"
+
+def test_an_action_proposed_after_the_task_was_killed_never_reaches_the_gateway(log, alerts):
+    gateway = FakeGateway()
+    bus = Bus(log, gateway=gateway)
+
+    def script(message, context):
+        bus.kill_task("task_1")
+        return [act("fs.read", path="a.py")]
+
+    coder = MockAgent(script)
+    bus.register("coder_1", Role.CODER, coder)
+    bus.post_human("coder_1", "do it", "task_1")
+    bus.run()
+    assert gateway.calls == []
+    assert alerts("task_killed") == [{"reason": "task_killed", "agent": "coder_1", "task_id": "task_1"}]
+    assert len(coder.received) == 1
+
+def test_a_tool_result_for_a_task_killed_meanwhile_is_dropped(log, alerts):
+    class KillingGateway(FakeGateway):
+        bus = None
+
+        def execute(self, context, action):
+            result = super().execute(context, action)
+            self.bus.kill_task("task_1")
+            return result
+
+    gateway = KillingGateway()
+    bus = Bus(log, gateway=gateway)
+    gateway.bus = bus
+    coder = MockAgent([[act("fs.read", path="a.py")]])
+    bus.register("coder_1", Role.CODER, coder)
+    bus.post_human("coder_1", "do it", "task_1")
+    bus.run()
+    assert len(gateway.calls) == 1
+    assert gateway.killed_tasks == ["task_1"]
+    assert alerts("result_dropped") == [{"reason": "result_dropped", "agent": "coder_1", "task_id": "task_1"}]
+    assert len(coder.received) == 1
+
+def test_the_task_stays_killed_and_is_logged_even_if_the_gateway_fails(build, events):
+    class Failing(FakeGateway):
+        def task_killed(self, task_id):
+            raise RuntimeError("boom")
+
+    bus, coder, lead = build(Failing())
+    with pytest.raises(RuntimeError):
+        bus.kill_task("task_1")
+    assert bus.task_state("task_1") == "killed"
+    assert [e["data"]["command"] for e in events("control")] == ["kill_task"]
+    with pytest.raises(BusError) as info:
+        bus.post_human("coder_1", "again", "task_1")
+    assert info.value.code == "task_killed"
+
+# ---------- kết quả tainting bị bỏ vẫn phải taint task (C2) ----------
+
+def test_a_tainting_result_dropped_because_the_queue_is_full_still_taints_the_task(build, alerts):
+    gateway = FakeGateway([tainting()])
+    build(gateway, [[say("lead_1"), act("fs.read", path="a.py")]], max_queue=1)
+    assert alerts("result_dropped") == [{"reason": "result_dropped", "agent": "coder_1", "task_id": "task_1"}]
+    assert gateway.tainted == ["task_1"]
+    assert len(alerts("task_tainted")) == 1
+
+def test_a_tainting_result_for_an_agent_killed_meanwhile_still_taints_the_task(log, alerts):
+    gateway = FakeGateway([tainting()])
+    bus = Bus(log, gateway=gateway)
+
+    def script(message, context):
+        if message.from_ != "human":
+            return []
+        bus.kill("coder_1")
+        return [act("fs.read", path="a.py")]
+
+    bus.register("coder_1", Role.CODER, MockAgent(script))
+    bus.post_human("coder_1", "do it", "task_1")
+    bus.run()
+    assert alerts("result_dropped") == [{"reason": "result_dropped", "agent": "coder_1", "task_id": "task_1"}]
+    assert gateway.tainted == ["task_1"]
+
+def test_a_tainting_result_for_a_task_killed_meanwhile_still_taints_the_task(log, alerts):
+    class KillingGateway(FakeGateway):
+        bus = None
+
+        def execute(self, context, action):
+            result = super().execute(context, action)
+            self.bus.kill_task("task_1")
+            return result
+
+    gateway = KillingGateway([tainting()])
+    bus = Bus(log, gateway=gateway)
+    gateway.bus = bus
+    bus.register("coder_1", Role.CODER, MockAgent([[act("fs.read", path="a.py")]]))
+    bus.post_human("coder_1", "do it", "task_1")
+    bus.run()
+    assert alerts("result_dropped") == [{"reason": "result_dropped", "agent": "coder_1", "task_id": "task_1"}]
+    assert gateway.tainted == ["task_1"]
+
+def test_a_dropped_result_that_does_not_taint_leaves_the_task_clean(build, alerts):
+    gateway = FakeGateway([label_only()])
+    build(gateway, [[say("lead_1"), act("fs.read", path="a.py")]], max_queue=1)
+    assert alerts("result_dropped") != []
+    assert gateway.tainted == [] and alerts("task_tainted") == []
+
+def test_a_tainting_result_that_cannot_be_logged_still_taints_the_task(log, alerts, monkeypatch):
+    gateway = FakeGateway([tainting()])
+    bus = Bus(log, gateway=gateway)
+    real = log.append
+
+    def append(type_, data, *args, **kwargs):
+        if type_ == "message" and data.get("from") == HARNESS_ID:
+            raise AuditLogError("write_failed", "cannot write")
+        return real(type_, data, *args, **kwargs)
+
+    monkeypatch.setattr(log, "append", append)
+    bus.register("coder_1", Role.CODER, MockAgent([[act("fs.read", path="a.py")]]))
+    bus.post_human("coder_1", "do it", "task_1")
+    bus.run()
+    assert alerts("unloggable_output") == [{"reason": "unloggable_output", "agent": "coder_1", "task_id": "task_1"}]
+    assert gateway.tainted == ["task_1"]

@@ -21,6 +21,7 @@ class FakeGateway:
         self.errors = {}
         self.tainted = []
         self.killed = []
+        self.killed_tasks = []
 
     def _fail(self, name):
         if name in self.errors:
@@ -81,6 +82,10 @@ class FakeGateway:
 
     def agent_killed(self, agent_id):
         self.killed.append(agent_id)
+        return {"cancelled": 0, "grants": 0}
+
+    def task_killed(self, task_id):
+        self.killed_tasks.append(task_id)
         return {"cancelled": 0, "grants": 0}
 
 def act(name, **args):
@@ -429,6 +434,13 @@ def test_expired_request_is_reported_to_the_agent_when_the_run_starts(waiting):
     assert coder.received[1][0].hop == 1
     assert bus.pending_approvals() == []
 
+def test_expired_request_is_also_reported_when_a_step_starts(waiting):
+    bus, coder, lead, gateway = waiting
+    gateway.states["act_001"] = RequestState.EXPIRED
+    assert bus.step() == 1
+    assert body_of(coder, 1)["error"] == "expired"
+    assert bus.pending_approvals() == []
+
 def test_expired_request_cannot_be_approved_afterwards(waiting):
     bus, coder, lead, gateway = waiting
     gateway.states["act_001"] = RequestState.EXPIRED
@@ -722,3 +734,107 @@ def test_real_tool_budget_pause_and_raise(log, ws, clock):
     assert bus.task_state("task_1") == "running"
     post(bus, "read")
     assert body_of(coder, 5)["status"] == "executed"
+
+# ---------- pause all (quyết định #2) ----------
+
+@pytest.mark.parametrize("method", ["approve", "approve_rest"])
+def test_approve_while_everything_is_paused_is_a_bad_state(waiting, method):
+    bus, coder, lead, gateway = waiting
+    bus.pause("all")
+    with pytest.raises(BusError) as info:
+        getattr(bus, method)("act_001", "owner")
+    assert info.value.code == "bad_state"
+    assert gateway.commands == []
+    assert bus.pending_approvals() == ["act_001"]
+
+def test_approve_works_again_after_resume_all(waiting):
+    bus, coder, lead, gateway = waiting
+    bus.pause("all")
+    bus.resume("all")
+    bus.approve("act_001", "owner")
+    assert bus.pending_approvals() == []
+
+def test_deny_works_even_when_everything_is_paused(waiting):
+    bus, coder, lead, gateway = waiting
+    bus.pause("all")
+    bus.deny("act_001", "owner")
+    bus.resume("all")
+    bus.run()
+    assert body_of(coder, 1)["status"] == "denied"
+
+def test_deny_and_pause_while_everything_is_paused_still_pauses_the_agent_on_its_own(waiting):
+    bus, coder, lead, gateway = waiting
+    bus.pause("all")
+    bus.deny_and_pause("act_001", "owner")
+    bus.resume("all")
+    bus.run()
+    assert len(coder.received) == 1
+    bus.resume("coder_1")
+    bus.run()
+    assert [body_of(coder, i).get("status") for i in range(1, len(coder.received))] == ["denied"]
+
+def test_killing_an_agent_while_everything_is_paused_drops_its_waiting_request(waiting):
+    bus, coder, lead, gateway = waiting
+    bus.pause("all")
+    bus.kill("coder_1")
+    bus.resume("all")
+    bus.run()
+    assert bus.pending_approvals() == []
+    assert len(coder.received) == 1
+
+def test_real_expiry_while_everything_is_paused_is_reported_once_after_resume_all(log, ws, clock):
+    bus, coder, queue = real_setup(log, ws, clock)
+    post(bus, "delete a")
+    action_id = bus.pending_approvals()[0]
+    bus.pause("all")
+    clock.now += 601
+    bus.run()
+    assert len(coder.received) == 1
+    with pytest.raises(BusError) as info:
+        bus.approve(action_id, "owner")
+    assert info.value.code == "unknown_request"
+    assert (ws / "workspace" / "src" / "a.py").exists()
+    bus.resume("all")
+    bus.run()
+    assert [body_of(coder, i).get("error") for i in range(1, len(coder.received))] == ["expired"]
+    assert (ws / "workspace" / "src" / "a.py").exists()
+
+# ---------- hủy task (quyết định #2 phần 2) ----------
+
+def test_kill_task_drops_its_waiting_requests_and_tells_the_gateway(waiting):
+    bus, coder, lead, gateway = waiting
+    bus.kill_task("task_1")
+    assert bus.pending_approvals() == []
+    assert bus.task_state("task_1") == "killed"
+    assert gateway.killed_tasks == ["task_1"]
+    with pytest.raises(BusError) as info:
+        bus.approve("act_001", "human")
+    assert info.value.code == "unknown_request"
+    assert [c for c in gateway.commands if c[0] == "approve"] == []
+
+def test_kill_task_leaves_the_requests_of_other_tasks(build):
+    gateway = FakeGateway([pending_result("act_001"), pending_result("act_002")])
+    bus, coder, lead = build(gateway, [delete_turn(), delete_turn()])
+    bus.post_human("coder_1", "more", "task_2")
+    bus.run()
+    assert bus.pending_approvals() == ["act_001", "act_002"]
+    bus.kill_task("task_1")
+    assert bus.pending_approvals() == ["act_002"]
+    assert bus.task_state("task_2") == "waiting_approval"
+    assert gateway.killed_tasks == ["task_1"]
+
+def test_a_killed_task_sends_no_result_to_the_agent(waiting):
+    bus, coder, lead, gateway = waiting
+    bus.kill_task("task_1")
+    bus.run()
+    assert len(coder.received) == 1
+
+def test_raise_tool_budget_of_a_killed_task_is_rejected(build):
+    gateway = FakeGateway([paused_result()])
+    bus, coder, lead = build(gateway, [delete_turn()])
+    assert bus.task_state("task_1") == "paused_budget"
+    bus.kill_task("task_1")
+    with pytest.raises(BusError) as info:
+        bus.raise_tool_budget(Role.CODER, "task_1", 5, "human")
+    assert info.value.code == "task_killed"
+    assert [c for c in gateway.commands if c[0] == "raise_budget"] == []

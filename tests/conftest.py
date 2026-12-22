@@ -1,5 +1,6 @@
 import json
 import pytest
+from fakes import FakeClaude, FakeCodex, FakeOllama
 from harness.auditlog import AuditLog
 from harness.bus import Bus
 
@@ -35,3 +36,17 @@ def alerts(events):
             return data
         return [d for d in data if d["reason"] == reason]
     return read
+
+@pytest.fixture
+def fake_ollama():
+    server = FakeOllama()
+    yield server
+    server.close()
+
+@pytest.fixture
+def fake_claude(tmp_path):
+    return FakeClaude(tmp_path / "bin")
+
+@pytest.fixture
+def fake_codex(tmp_path):
+    return FakeCodex(tmp_path / "codexbin")
