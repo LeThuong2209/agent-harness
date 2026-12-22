@@ -1,7 +1,11 @@
 import copy
 import hashlib
 import json
-from collections import deque
+import math
+import re
+import threading
+import time
+from collections import Counter, deque
 from harness.adapter import AgentAdapter, AgentContext
 from harness.approvals import RequestState
 from harness.auditlog import AuditLogError
@@ -21,14 +25,21 @@ from harness.schema import (
 HUMAN_ID = "human"
 # Người gửi tin kết quả của Gateway; agent không đăng ký được id này và không gửi tin tới nó được.
 HARNESS_ID = "harness"
+# Từ khóa của lệnh `pause all` / `resume all`: không phải id agent, nên không đăng ký được.
+ALL_ID = "all"
 _UNLOGGABLE = (AuditLogError, RecursionError)
 # Lỗi liên quan tới log: không ghi được log thì cũng không ghi được alert về chính lỗi đó, nên dừng hẳn.
 _FATAL_GATEWAY_CODES = frozenset({"log_failed", "effect_unlogged"})
-_GATEWAY_METHODS = ("execute", "task_tainted", "agent_killed")
+LOG_BODY_MAX = 4000
+_GATEWAY_METHODS = ("execute", "task_tainted", "agent_killed", "task_killed")
 # Yêu cầu còn hiệu lực: đang chờ duyệt, hoặc đã duyệt mà chưa chạy.
 _LIVE_REQUESTS = (RequestState.PENDING, RequestState.APPROVED)
 # Lý do một task bị dừng: hết hop (`resume_task` gỡ) hoặc hết ngân sách tool (`raise_tool_budget` gỡ).
 _HOP, _TOOL = "hop", "tool"
+# Hết thời gian của task (#3): `extend_task` gỡ.
+_TIME = "time"
+# Trần cứng của tổng thời gian một task, tính cả các lần gia hạn (giây).
+MAX_TASK_SECONDS = 86400
 _RECORDED_NOTE = "Recorded only: not delivered. Messages between agents go through kind: message."
 
 def _is_int(value):
@@ -43,14 +54,39 @@ class BusError(ValueError):
 def _dump(body):
     return json.dumps(body, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
+_META_KEYS = frozenset({"offset", "total_chars", "sha256"})
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+def _is_count(value):
+    return type(value) is int and value >= 0
+
+def _meta_valid(result):
+    """`meta` của `fs.read` (bước H): đúng ba khóa, kiểu đúng, và `data` là phần từ `offset` đến hết tệp."""
+    meta = result.meta
+    if meta is None:
+        return True
+    if not isinstance(meta, dict) or set(meta) != _META_KEYS or result.status is not Status.EXECUTED:
+        return False
+    offset, total, digest = meta["offset"], meta["total_chars"], meta["sha256"]
+    if not (_is_count(offset) and _is_count(total) and isinstance(digest, str) and _HEX64.fullmatch(digest)):
+        return False
+    return isinstance(result.data, str) and offset + len(result.data) == total
+
 def _result_body(result):
-    """JSON cố định, tối đa MAX_BODY_CHARS ký tự (tính cả phần escape); cắt phần đầu của `data` nếu quá dài."""
+    """JSON cố định, tối đa MAX_BODY_CHARS ký tự (tính cả phần escape); cắt phần đầu của `data` nếu quá dài.
+
+    Kết quả `fs.read` có `meta`: thêm `offset`, `total_chars`, `sha256` và `next_offset` (phần thực sự giao được; `None` khi hết tệp).
+    """
     body = {
         "action_id": result.action_id, "data": result.data, "error": result.error,
         "note": _RECORDED_NOTE if result.status is Status.RECORDED else None,
         "rule": None if result.rule is None else result.rule.value,
         "status": result.status.value, "truncated": False,
     }
+    start = None
+    if result.meta is not None:
+        start = result.meta["offset"]
+        body.update(offset=start, total_chars=result.meta["total_chars"], sha256=result.meta["sha256"], next_offset=None)
     text = _dump(body)
     if len(text) <= MAX_BODY_CHARS or not isinstance(result.data, str):
         return text
@@ -61,12 +97,86 @@ def _result_body(result):
     while low < high:
         mid = (low + high + 1) // 2
         body["data"] = data[:mid]
+        if start is not None:
+            body["next_offset"] = start + mid
         if len(_dump(body)) <= MAX_BODY_CHARS:
             low = mid
         else:
             high = mid - 1
     body["data"] = data[:low]
+    if start is not None:
+        body["next_offset"] = start + low
     return _dump(body)
+
+class TurnCancels:
+    """Event của từng lượt đang chạy, để luồng đọc stdin hủy được lượt (lần gọi model và `shell.run`) từ luồng khác.
+
+    Mọi hàm an toàn đa luồng (một khóa). `cancel_*` đặt các Event đang sống khớp rồi trả số Event vừa đặt; chúng còn ghi
+    một **dấu chờ** cho lệnh đó, để lượt bắt đầu sau (`begin`) nhận Event đã đặt sẵn: lệnh `urgent` đã thấy nhưng luồng chính
+    chưa xử lý. Luồng chính gọi `settled` khi đã xử lý chính lệnh đó; dấu không bao giờ vĩnh viễn.
+    """
+    _KEYS = {"kill": "agent", "killtask": "task", "quit": "all"}
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._live = {}
+        self._marks = Counter()
+
+    def begin(self, agent_id, task_id):
+        event = threading.Event()
+        with self._lock:
+            if self._marks[("all", None)] or self._marks[("agent", agent_id)] or self._marks[("task", task_id)]:
+                event.set()
+            self._live[event] = (agent_id, task_id)
+        return event
+
+    def end(self, event):
+        with self._lock:
+            self._live.pop(event, None)
+
+    def cancel_task(self, task_id):
+        return self._cancel(("task", task_id), lambda agent, task: task == task_id)
+
+    def cancel_agent(self, agent_id):
+        return self._cancel(("agent", agent_id), lambda agent, task: agent == agent_id)
+
+    def cancel_all(self):
+        return self._cancel(("all", None), lambda agent, task: True)
+
+    def settled(self, name, target=None):
+        kind = self._KEYS.get(name)
+        if kind is None:
+            return
+        key = (kind, None if kind == "all" else target)
+        with self._lock:
+            if self._marks[key] > 1:
+                self._marks[key] -= 1
+            else:
+                self._marks.pop(key, None)
+
+    def _cancel(self, key, matches):
+        hit = 0
+        with self._lock:
+            self._marks[key] += 1
+            for event, (agent_id, task_id) in self._live.items():
+                if matches(agent_id, task_id) and not event.is_set():
+                    event.set()
+                    hit += 1
+        return hit
+
+class _Turn:
+    """Một lượt: Event (hoặc None), bộ hẹn giờ của trần thời gian và mốc bắt đầu."""
+    def __init__(self, event, timer, start):
+        self.event = event
+        self.timer = timer
+        self.start = start
+        self.reported = False
+
+    def cancelled(self):
+        return self.event is not None and self.event.is_set()
+
+def _valid_seconds(value):
+    return _is_int(value) and 1 <= value <= MAX_TASK_SECONDS
 
 class _Registered:
     def __init__(self, role, adapter):
@@ -82,17 +192,27 @@ class _Waiting:
         self.parent = parent
 
 class Bus:
-    def __init__(self, log, max_queue=1000, max_hop=10, gateway=None):
+    def __init__(self, log, max_queue=1000, max_hop=10, gateway=None, log_content=False,
+                 task_time_limit=None, clock=time.monotonic, turns=None):
         if not _is_int(max_queue) or max_queue < 1:
             raise BusError("bad_config", "max_queue must be an integer >= 1")
         if not _is_int(max_hop) or max_hop < 0:
             raise BusError("bad_config", "max_hop must be an integer >= 0")
+        if not isinstance(log_content, bool):
+            raise BusError("bad_config", "log_content must be a boolean")
         if gateway is not None and not all(callable(getattr(gateway, name, None)) for name in _GATEWAY_METHODS):
-            raise BusError("bad_config", "gateway must provide execute, task_tainted and agent_killed")
+            raise BusError("bad_config", "gateway must provide execute, task_tainted, agent_killed and task_killed")
+        if task_time_limit is not None and not _valid_seconds(task_time_limit):
+            raise BusError("bad_config", "task_time_limit must be None or an integer from 1 to 86400")
+        if not callable(clock):
+            raise BusError("bad_config", "clock must be callable")
+        if turns is not None and not isinstance(turns, TurnCancels):
+            raise BusError("bad_config", "turns must be a TurnCancels")
         self._log = log
         self._gateway = gateway
         self._max_queue = max_queue
         self._max_hop = max_hop
+        self._log_content = log_content
         self._agents = {}
         self._queue = deque()
         self._held = []
@@ -104,7 +224,15 @@ class Bus:
         self._pause_reasons = {}
         self._waiting = {}
         self._paused_agents = set()
+        self._all_paused = False
         self._killed_agents = set()
+        self._killed_tasks = set()
+        self._task_time_limit = task_time_limit
+        self._clock = clock
+        self._turns = turns
+        self._time_limits = {}
+        self._time_used = {}
+        self._turn = None
 
     @property
     def pending(self):
@@ -117,6 +245,10 @@ class Bus:
     def task_state(self, task_id):
         if task_id not in self._tasks:
             raise BusError("unknown_task", "task is not known")
+        if task_id in self._killed_tasks:
+            return "killed"
+        if _TIME in self._pause_reasons.get(task_id, ()):
+            return "paused_time"
         if task_id in self._pause_reasons:
             return "paused_budget"
         if any(entry.task_id == task_id and self._request_state(action_id) in _LIVE_REQUESTS
@@ -135,7 +267,7 @@ class Bus:
     def register(self, agent_id, role, adapter):
         if not (isinstance(agent_id, str) and agent_id.strip()):
             raise BusError("bad_agent", f"agent_id must be a non-empty string, got {type(agent_id).__name__}")
-        if agent_id in (HUMAN_ID, HARNESS_ID):
+        if agent_id in (HUMAN_ID, HARNESS_ID, ALL_ID):
             raise BusError("bad_agent", "agent_id is reserved")
         if not isinstance(role, Role):
             raise BusError("bad_agent", f"role must be a Role, got {type(role).__name__}")
@@ -161,6 +293,8 @@ class Bus:
             raise BusError("unknown_recipient", "recipient is not registered")
         if item.to in self._killed_agents:
             raise BusError("agent_killed", "recipient was killed")
+        if task_id in self._killed_tasks:
+            raise BusError("task_killed", "task was killed")
         if self._is_full():
             raise BusError("queue_full", "message queue is full")
         message = Message(
@@ -173,6 +307,17 @@ class Bus:
         self._accept(message)
 
     def run(self, max_steps=1000):
+        steps = self._drain(max_steps)
+        if self._queue:
+            self._alert("max_steps_reached", steps=steps)
+        return steps
+
+    def step(self):
+        """Giao đúng một tin (bỏ qua tin đang bị giữ); trả về 0 hoặc 1. Không ghi `max_steps_reached`:
+        người gọi (console) chủ động đi từng bước để xen lệnh của chủ dự án vào giữa."""
+        return self._drain(1)
+
+    def _drain(self, max_steps):
         self._sweep_approvals()
         steps = 0
         while self._queue and steps < max_steps:
@@ -187,14 +332,19 @@ class Bus:
                 # Chỉ lỗi log của Gateway lọt tới đây: giữ tin lại đầu hàng đợi, không để mất.
                 self._queue.appendleft(message)
                 raise
-        if self._queue:
-            self._alert("max_steps_reached", steps=steps)
         return steps
 
     # ---------- lệnh điều khiển của chủ dự án ----------
     # Agent không có đường nào gọi các hàm này: bus chỉ gọi adapter.receive.
 
     def pause(self, agent_id):
+        if agent_id == ALL_ID:
+            # Cờ riêng, không đụng tới `_paused_agents`: `resume all` giữ nguyên pause riêng từng agent.
+            if self._all_paused:
+                raise BusError("bad_state", "everything is already paused")
+            self._all_paused = True
+            self._log.append("control", {"command": "pause_all"})
+            return
         self._require_live_agent(agent_id)
         if agent_id in self._paused_agents:
             raise BusError("bad_state", "agent is already paused")
@@ -202,6 +352,13 @@ class Bus:
         self._log.append("control", {"command": "pause", "agent": agent_id})
 
     def resume(self, agent_id):
+        if agent_id == ALL_ID:
+            if not self._all_paused:
+                raise BusError("bad_state", "everything is not paused")
+            self._all_paused = False
+            self._log.append("control", {"command": "resume_all"})
+            self._release()
+            return
         self._require_live_agent(agent_id)
         if agent_id not in self._paused_agents:
             raise BusError("bad_state", "agent is not paused")
@@ -223,9 +380,31 @@ class Bus:
         if self._gateway is not None:
             self._gateway.agent_killed(agent_id)
 
+    def kill_task(self, task_id):
+        """Hủy hẳn một task (trạng thái cuối): bỏ tin của task, xóa yêu cầu chờ duyệt, báo Gateway. Agent không bị kill."""
+        if not isinstance(task_id, str) or task_id not in self._tasks:
+            raise BusError("unknown_task", "task is not known")
+        if task_id in self._killed_tasks:
+            raise BusError("bad_state", "task was already killed")
+        # Đánh dấu và thu hồi trước, ghi log sau: log lỗi (hoặc Gateway lỗi) thì task vẫn đã bị hủy và vé không còn duyệt được.
+        self._killed_tasks.add(task_id)
+        before = len(self._queue) + len(self._held)
+        self._queue = deque(m for m in self._queue if m.task_id != task_id)
+        self._held = [m for m in self._held if m.task_id != task_id]
+        dropped = before - len(self._queue) - len(self._held)
+        try:
+            for action_id in [a for a, entry in self._waiting.items() if entry.task_id == task_id]:
+                del self._waiting[action_id]
+            if self._gateway is not None:
+                self._gateway.task_killed(task_id)
+        finally:
+            self._log.append("control", {"command": "kill_task", "task_id": task_id, "dropped": dropped})
+
     def resume_task(self, task_id, extra_hops):
         if task_id not in self._tasks:
             raise BusError("unknown_task", "task is not known")
+        if task_id in self._killed_tasks:
+            raise BusError("task_killed", "task was killed")
         if not self._paused_for(task_id, _HOP):
             raise BusError("bad_state", "task is not paused for hops")
         if not _is_int(extra_hops) or extra_hops < 1:
@@ -243,6 +422,8 @@ class Bus:
         """Nới ngân sách lời gọi tool của (role, task) rồi gỡ lý do dừng `tool`. Trả về tổng đã nới."""
         if task_id not in self._tasks:
             raise BusError("unknown_task", "task is not known")
+        if task_id in self._killed_tasks:
+            raise BusError("task_killed", "task was killed")
         if not self._paused_for(task_id, _TOOL):
             raise BusError("bad_state", "task is not paused for tool calls")
         total = self._gateway.raise_budget(role, task_id, extra, by)
@@ -250,6 +431,43 @@ class Bus:
         self._log.append("control", {
             "command": "raise_tool_budget", "task_id": task_id,
             "role": role.value, "extra": extra, "by": by,
+        })
+        self._release()
+        return total
+
+    def set_task_time_limit(self, task_id, seconds):
+        """Đặt trần thời gian riêng cho một task (thay mặc định). Thời gian chỉ tính từ các lượt sau khi trần có hiệu lực."""
+        if task_id not in self._tasks:
+            raise BusError("unknown_task", "task is not known")
+        if task_id in self._killed_tasks:
+            raise BusError("task_killed", "task was killed")
+        if not _valid_seconds(seconds):
+            raise BusError("bad_config", "seconds must be an integer from 1 to 86400")
+        self._time_limits[task_id] = seconds
+        self._log.append("control", {"command": "set_task_time_limit", "task_id": task_id, "seconds": seconds})
+        self._check_time(task_id)
+
+    def extend_task(self, task_id, seconds, by):
+        """Chủ dự án gia hạn một task đã hết giờ rồi gỡ lý do dừng `time`. Trả về tổng trần mới (tính cả các lần trước)."""
+        if by != HUMAN_ID:
+            raise BusError("bad_approver", "only the project owner may extend a task")
+        if task_id not in self._tasks:
+            raise BusError("unknown_task", "task is not known")
+        if task_id in self._killed_tasks:
+            raise BusError("task_killed", "task was killed")
+        if not _is_int(seconds) or seconds < 1:
+            raise BusError("bad_extra", "seconds must be an integer >= 1")
+        if not self._paused_for(task_id, _TIME):
+            raise BusError("bad_state", "task is not paused for time")
+        total = self._limit_of(task_id) + seconds
+        if total > MAX_TASK_SECONDS:
+            raise BusError("bad_config", "the total time of a task cannot exceed 86400 seconds")
+        self._time_limits[task_id] = total
+        # Thời gian đã dùng có thể vượt trần mới (lượt bị hủy còn tốn thời gian dọn): khi đó task vẫn dừng, chờ gia hạn tiếp.
+        if self._time_used.get(task_id, 0.0) < total:
+            self._unpause_task(task_id, _TIME)
+        self._log.append("control", {
+            "command": "extend", "task_id": task_id, "seconds": seconds, "total": total, "by": by,
         })
         self._release()
         return total
@@ -289,7 +507,7 @@ class Bus:
         return len(self._queue) + len(self._held) >= self._max_queue
 
     def _blocked(self, message):
-        return message.task_id in self._pause_reasons or message.to in self._paused_agents
+        return self._all_paused or message.task_id in self._pause_reasons or message.to in self._paused_agents
 
     def _paused_for(self, task_id, reason):
         return reason in self._pause_reasons.get(task_id, ())
@@ -336,25 +554,98 @@ class Bus:
     def _alert(self, reason, **fields):
         self._log.append("alert", {"reason": reason, **fields})
 
+    def _peers_of(self, agent_id):
+        role = self._agents[agent_id].role
+        return tuple(sorted(
+            ((aid, entry.role) for aid, entry in self._agents.items()
+             if aid != agent_id and aid not in self._killed_agents and can_send(role, entry.role)),
+            key=lambda pair: pair[0],
+        ))
+
+    # ---------- lượt: Event hủy và trần thời gian ----------
+
+    def _limit_of(self, task_id):
+        return self._time_limits.get(task_id, self._task_time_limit)
+
+    def _open_turn(self, agent_id, task_id):
+        limit = self._limit_of(task_id)
+        if self._turns is not None:
+            event = self._turns.begin(agent_id, task_id)
+        else:
+            event = threading.Event() if limit is not None else None
+        start = self._clock()
+        timer = None
+        if limit is not None and event is not None:
+            timer = threading.Timer(max(limit - self._time_used.get(task_id, 0.0), 0.0), event.set)
+            timer.daemon = True
+            timer.start()
+        return _Turn(event, timer, start)
+
+    def _close_turn(self, task_id, turn):
+        if turn.timer is not None:
+            turn.timer.cancel()
+        if self._turns is not None and turn.event is not None:
+            self._turns.end(turn.event)
+        if self._limit_of(task_id) is not None:
+            self._time_used[task_id] = self._time_used.get(task_id, 0.0) + max(self._clock() - turn.start, 0.0)
+            self._check_time(task_id)
+
+    def _check_time(self, task_id):
+        limit = self._limit_of(task_id)
+        if limit is not None and self._time_used.get(task_id, 0.0) >= limit and self._pause_task(task_id, _TIME):
+            self._alert("time_limit_exceeded", task_id=task_id, limit=limit)
+
+    def _turn_over(self, task_id, turn):
+        """Lượt phải dừng: bị hủy, hoặc thời gian đã dùng (kể cả lượt đang chạy) chạm trần."""
+        if turn.cancelled():
+            return True
+        limit = self._limit_of(task_id)
+        return limit is not None and self._time_used.get(task_id, 0.0) + (self._clock() - turn.start) >= limit
+
+    def _report_cancelled(self, agent_id, task_id, turn):
+        if turn.cancelled() and not turn.reported:
+            turn.reported = True
+            self._alert("turn_cancelled", agent=agent_id, task_id=task_id)
+
     def _deliver(self, message):
-        agent_id = message.to
+        agent_id, task_id = message.to, message.task_id
+        turn = self._open_turn(agent_id, task_id)
+        self._turn = turn
+        try:
+            self._run_turn(message, turn)
+        finally:
+            self._turn = None
+            self._close_turn(task_id, turn)
+
+    def _run_turn(self, message, turn):
+        agent_id, task_id = message.to, message.task_id
         entry = self._agents[agent_id]
+        if turn.cancelled():
+            self._report_cancelled(agent_id, task_id, turn)
+            return
         context = AgentContext(
-            agent_id=agent_id, role=entry.role, task_id=message.task_id,
-            tainted=message.task_id in self._tainted_tasks,
+            agent_id=agent_id, role=entry.role, task_id=task_id,
+            tainted=task_id in self._tainted_tasks, peers=self._peers_of(agent_id), cancel=turn.event,
         )
         try:
             outputs = entry.adapter.receive(message, context)
         except Exception as exc:
-            self._alert("adapter_error", agent=agent_id, task_id=message.task_id,
-                        error_type=type(exc).__name__)
+            if turn.cancelled():
+                self._report_cancelled(agent_id, task_id, turn)
+            else:
+                self._alert("adapter_error", agent=agent_id, task_id=task_id, error_type=type(exc).__name__)
             return
         if not isinstance(outputs, list):
-            self._alert("bad_output", agent=agent_id, task_id=message.task_id,
+            self._alert("bad_output", agent=agent_id, task_id=task_id,
                         output_type=type(outputs).__name__)
             return
         for raw in outputs:
+            if self._turn_over(task_id, turn):
+                self._report_cancelled(agent_id, task_id, turn)
+                return
             self._handle_output(agent_id, message, raw)
+        # Hủy đến sau output cuối: tin đã nhận và action đã chạy không thu hồi được; chỉ báo.
+        self._report_cancelled(agent_id, task_id, turn)
 
     def _handle_output(self, sender_id, parent, raw):
         try:
@@ -388,6 +679,9 @@ class Bus:
     def _route_message(self, sender_id, parent, item):
         sender = self._agents[sender_id]
         task_id = parent.task_id
+        if task_id in self._killed_tasks:
+            self._alert("task_killed", agent=sender_id, task_id=task_id)
+            return
         if item.type is MessageType.CONTROL:
             self._alert("control_from_agent", agent=sender_id, task_id=task_id)
             return
@@ -443,7 +737,7 @@ class Bus:
     def _engine_context(self, agent_id, task_id):
         if agent_id in self._killed_agents:
             status = AgentStatus.KILLED
-        elif agent_id in self._paused_agents:
+        elif self._all_paused or agent_id in self._paused_agents:
             status = AgentStatus.PAUSED
         else:
             status = AgentStatus.ACTIVE
@@ -455,6 +749,9 @@ class Bus:
 
     def _submit_action(self, sender_id, parent, item):
         task_id = parent.task_id
+        if task_id in self._killed_tasks:
+            self._alert("task_killed", agent=sender_id, task_id=task_id)
+            return
         try:
             # Sao chép sâu: adapter còn giữ tham chiếu tới dữ liệu thô, không được sửa `args` sau khi đã đề xuất.
             action = copy.deepcopy(item)
@@ -462,7 +759,7 @@ class Bus:
             self._alert("unloggable_output", agent=sender_id, task_id=task_id)
             return
         try:
-            result = self._gateway.execute(self._engine_context(sender_id, task_id), action)
+            result = self._gateway.execute(self._engine_context(sender_id, task_id), action, **self._cancel_kwargs())
         except GatewayError as exc:
             if exc.code in _FATAL_GATEWAY_CODES:
                 raise
@@ -471,7 +768,7 @@ class Bus:
         except Exception as exc:
             self._alert("gateway_error", agent=sender_id, task_id=task_id, error_type=type(exc).__name__)
             return
-        if not isinstance(result, ToolResult):
+        if not isinstance(result, ToolResult) or not _meta_valid(result):
             self._alert("gateway_error", agent=sender_id, task_id=task_id, code="bad_result")
             return
         if result.status is Status.PENDING:
@@ -481,6 +778,10 @@ class Bus:
             self._waiting[result.action_id] = _Waiting(sender_id, task_id, action, parent)
             return
         self._finish_result(sender_id, parent, result)
+
+    def _cancel_kwargs(self):
+        turn = self._turn
+        return {} if turn is None or turn.event is None else {"cancel": turn.event}
 
     def _finish_result(self, agent_id, parent, result):
         """Gửi kết quả cho agent; hết ngân sách tool thì task dừng (tin kết quả bị giữ cùng task)."""
@@ -503,11 +804,22 @@ class Bus:
     def _approve(self, action_id, by, rest):
         entry = self._waiting_entry(action_id)
         # Kiểm tra trước khi gọi Gateway: duyệt lúc agent hoặc task đang dừng sẽ đốt lần duyệt vô ích.
-        if entry.agent_id in self._paused_agents or entry.task_id in self._pause_reasons:
+        if self._all_paused or entry.agent_id in self._paused_agents or entry.task_id in self._pause_reasons:
             raise BusError("bad_state", "the agent or the task is paused")
-        (self._gateway.approve_rest if rest else self._gateway.approve)(action_id, by)
-        result = self._gateway.resume(action_id, self._engine_context(entry.agent_id, entry.task_id), entry.action)
-        if not isinstance(result, ToolResult):
+        turn = self._open_turn(entry.agent_id, entry.task_id)
+        self._turn = turn
+        try:
+            # Có lệnh hủy đang chờ xử lý: không duyệt (vé vẫn chờ), kẻo ghi hoặc xóa file sau khi chủ dự án đã hủy.
+            if turn.cancelled():
+                self._report_cancelled(entry.agent_id, entry.task_id, turn)
+                raise BusError("bad_state", "a cancel is pending for this turn")
+            (self._gateway.approve_rest if rest else self._gateway.approve)(action_id, by)
+            result = self._gateway.resume(action_id, self._engine_context(entry.agent_id, entry.task_id), entry.action,
+                                          **self._cancel_kwargs())
+        finally:
+            self._turn = None
+            self._close_turn(entry.task_id, turn)
+        if not isinstance(result, ToolResult) or not _meta_valid(result):
             raise BusError("bad_result", "the gateway did not return a tool result")
         del self._waiting[action_id]
         self._finish_result(entry.agent_id, entry.parent, result)
@@ -531,8 +843,9 @@ class Bus:
 
     def _send_result(self, agent_id, parent, result):
         task_id = parent.task_id
-        if agent_id in self._killed_agents or self._is_full():
+        if agent_id in self._killed_agents or task_id in self._killed_tasks or self._is_full():
             self._alert("result_dropped", agent=agent_id, task_id=task_id)
+            self._taint_if_needed(result, task_id)
             return
         untrusted = result.trust == TrustLevel.UNTRUSTED_DATA.value
         message = Message(
@@ -544,6 +857,7 @@ class Bus:
             self._log.append("message", self._harness_message_data(message))
         except _UNLOGGABLE:
             self._alert("unloggable_output", agent=agent_id, task_id=task_id)
+            self._taint_if_needed(result, task_id)
             return
         self._accept(message)
         if result.taints is True:
@@ -551,12 +865,21 @@ class Bus:
             self._taint_task(task_id, message.id)
         self._check_hop(message)
 
-    @staticmethod
-    def _harness_message_data(message):
-        # Body của kết quả có thể chứa nội dung file: log chỉ giữ độ dài và hash.
-        return {
+    def _taint_if_needed(self, result, task_id):
+        # Kết quả không tin được vẫn taint task khi bị bỏ: agent không thấy nó nhưng lệnh đã chạy.
+        if result.taints is True:
+            self._taint_task(task_id, None)
+
+    def _harness_message_data(self, message):
+        # Body của kết quả có thể chứa nội dung file: mặc định log chỉ giữ độ dài và hash.
+        # Chỉ khi chủ dự án bật `log_content` mới ghi thêm phần đầu của body (tối đa LOG_BODY_MAX ký tự).
+        data = {
             "id": message.id, "from": message.from_, "to": message.to,
             "type": message.type.value, "trust": message.trust.value, "refs": list(message.refs),
             "task_id": message.task_id, "hop": message.hop, "body_length": len(message.body),
             "body_sha256": hashlib.sha256(message.body.encode("utf-8", "surrogatepass")).hexdigest(),
         }
+        if self._log_content:
+            data["body"] = message.body[:LOG_BODY_MAX]
+            data["body_truncated"] = len(message.body) > LOG_BODY_MAX
+        return data

@@ -8,6 +8,10 @@ class AgentContext:
     role: Role
     task_id: str
     tainted: bool = False
+    # Các agent còn sống mà role này được nhắn: (id, Role), sắp theo id. Bus điền mỗi lần gọi.
+    peers: tuple = ()
+    # Event của lượt này (Bus tạo; hết giờ hay `urgent` đặt nó): hủy đúng lượt, adapter dùng lại được. None nếu không có.
+    cancel: object = None
 
 class AgentAdapter(ABC):
     @abstractmethod

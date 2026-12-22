@@ -7,27 +7,35 @@ import os
 import re
 import secrets
 import stat
+import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from harness import snapshot
 from harness.approvals import ApprovalError, TicketStatus, args_hash
 from harness.auditlog import AuditLogError
-from harness.normalize import NormalizeError, path_matches, resolve_path, system_resolver
+from harness.normalize import NormalizeError, path_matches, resolve_path, split_command, system_resolver
 from harness.policy import Policy
 from harness.policy_engine import REASONS, EngineContext, Rule, Verdict, decide
 from harness.roles import Role
-from harness.schema import ACTION_CATALOG
+from harness.sandbox import SandboxError
+from harness.schema import ACTION_CATALOG, MAX_BODY_CHARS
 
 MAX_READ_BYTES = 1_048_576
 MAX_WRITE_BYTES = 1_048_576
+MAX_UNDO_RUN_BYTES = 50 * 1024 * 1024
+MAX_UNDO_TOTAL_BYTES = 500 * 1024 * 1024
+MIN_FREE_BYTES = 100 * 1024 * 1024
+UNDO_ENTRY_BYTES = 4096
 HARNESS_ZONE = ".harness/**"
 # Nhắn tin và báo cáo không phải gọi tool (giống policy_engine): không tính vào ngân sách.
 _NOT_TOOL_CALLS = frozenset({"msg.send", "task.report"})
-# Chưa có sandbox (Giai đoạn 3): các action này chỉ được ghi nhận, không chạy.
+# shell.run chỉ chạy khi bên khởi tạo cấp sandbox.
 _STUBBED = frozenset({"shell.run", "net.fetch", "pkg.install", "git.commit"})
 _FS_ACTIONS = frozenset({"fs.read", "fs.write", "fs.delete"})
 _SYMLINK_ERRNOS = (errno.ELOOP, errno.EMLINK)
 _CHUNK = 65536
+_UNDO_DEPTH = 8
 _SAFE_ID = re.compile(r"[A-Za-z0-9_]{1,64}")
 _UNTRUSTED = "untrusted_data"
 
@@ -54,8 +62,9 @@ class ToolResult:
     data: str | None = None
     trust: str | None = None
     error: str | None = None
-    # Chỉ fs.read thành công trên đường dẫn khớp `taint_on_read`: bus phải taint task.
+    # Bus taint khi đọc vùng taint_on_read hoặc thử chạy lệnh trong sandbox.
     taints: bool = False
+    meta: dict | None = None
 
 class _Refused(Exception):
     """Việc thực thi bị từ chối ở lớp I/O; `code` là mã ghi vào log và trả cho người gọi."""
@@ -78,6 +87,40 @@ def _safe_id(value):
 
 def _digest(data):
     return {"length": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+def _shell_data(result):
+    """Chừa 512 ký tự cho các trường của Bus, tính cả lần escape chuỗi data bên ngoài."""
+    def pack(size, truncated):
+        body = {"exit_code": result.exit_code, "output": result.output[:size], "truncated": truncated}
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+
+    def fits(data):
+        return len(json.dumps(data, ensure_ascii=False)) <= MAX_BODY_CHARS - 512
+
+    low, high = 0, len(result.output)
+    full = pack(high, False)
+    if fits(full):
+        return full, False
+    high -= 1
+    while low < high:
+        mid = (low + high + 1) // 2
+        if fits(pack(mid, True)):
+            low = mid
+        else:
+            high = mid - 1
+    return pack(low, True), True
+
+def _valid_state(sandbox, root):
+    try:
+        state = Path(sandbox.state_dir)
+        return (state == root / ".harness/sandbox/state" and state.resolve() == state
+                and not state.is_symlink() and (not state.exists() or state.is_dir()))
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+def _check_store(store, fd):
+    if store.resolve(strict=True) != store or not os.path.samestat(store.lstat(), os.fstat(fd)):
+        raise _Refused("unsafe_path")
 
 def _lexical(raw, root):
     """Đường dẫn thô sau khi dọn `.`, `..`, `//` theo chữ (không đụng hệ thống file)."""
@@ -127,6 +170,37 @@ def _open_dir(parent_fd, name):
         raise _Refused("not_found") from None
     raise _Refused("unsafe_path" if stat.S_ISLNK(info.st_mode) else "not_found")
 
+def _undo_usage(dir_fd, depth):
+    """Byte đang chiếm trong một thư mục undo: mỗi mục tính UNDO_ENTRY_BYTES, file thường cộng thêm kích thước.
+    Không theo symlink."""
+    total = 0
+    with os.scandir(dir_fd) as entries:
+        for entry in entries:
+            total += UNDO_ENTRY_BYTES
+            if entry.is_symlink():
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if depth > 0:
+                    sub = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                    with _owned(sub):
+                        total += _undo_usage(sub, depth - 1)
+            elif entry.is_file(follow_symlinks=False):
+                total += entry.stat(follow_symlinks=False).st_size
+    return total
+
+def _meta_bytes(meta):
+    """Cận trên số byte của `meta.json` sau khi điền `length`, `sha256`, `mode` lớn nhất có thể."""
+    full = {**meta, "length": 10**20 - 1, "sha256": "0" * 64, "mode": 0o7777}
+    return len(json.dumps(full, sort_keys=True).encode("utf-8"))
+
+def _remove_own_folder(root_fd, path):
+    """Xóa thư mục `<action_id>` do chính lần gọi này vừa tạo: chỉ `old`, `meta.json` và chính nó."""
+    for leaf in ("old", "meta.json"):
+        with contextlib.suppress(OSError):
+            os.unlink(f"{path}/{leaf}", dir_fd=root_fd)
+    with contextlib.suppress(OSError):
+        os.rmdir(path, dir_fd=root_fd)
+
 def _open_regular(parent_fd, name):
     """Mở file thường, không theo symlink, không treo trên FIFO. Trả về (fd, fstat)."""
     try:
@@ -164,10 +238,14 @@ class ToolGateway:
     """
 
     def __init__(self, policy, workspace_root, queue, log, *, resolver=system_resolver,
-                 max_read_bytes=MAX_READ_BYTES, max_write_bytes=MAX_WRITE_BYTES):
+                 max_read_bytes=MAX_READ_BYTES, max_write_bytes=MAX_WRITE_BYTES,
+                 max_undo_run_bytes=MAX_UNDO_RUN_BYTES, max_undo_total_bytes=MAX_UNDO_TOTAL_BYTES,
+                 min_free_bytes=MIN_FREE_BYTES, sandbox=None):
         if not isinstance(policy, Policy):
             raise GatewayError("bad_config", "policy must be a Policy")
-        for name, value in (("max_read_bytes", max_read_bytes), ("max_write_bytes", max_write_bytes)):
+        for name, value in (("max_read_bytes", max_read_bytes), ("max_write_bytes", max_write_bytes),
+                            ("max_undo_run_bytes", max_undo_run_bytes),
+                            ("max_undo_total_bytes", max_undo_total_bytes), ("min_free_bytes", min_free_bytes)):
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise GatewayError("bad_config", f"{name} must be an integer >= 1")
         try:
@@ -177,6 +255,11 @@ class ToolGateway:
             info = os.stat(real_root)
         except (OSError, RuntimeError, TypeError, ValueError):
             raise GatewayError("bad_config", "workspace root is not usable") from None
+        if sandbox is not None and (not callable(getattr(sandbox, "run", None)) or not _valid_state(sandbox, real_root)):
+            raise GatewayError("bad_config", "sandbox must have run and a private state directory")
+        self._sandbox = sandbox
+        self._cancel_lock = threading.Lock()
+        self._active = {}
         if HARNESS_ZONE not in policy.forbidden_paths:
             # Vùng undo của harness luôn bị cấm với agent, dù policy có quên liệt kê.
             policy = dataclasses.replace(policy, forbidden_paths=(*policy.forbidden_paths, HARNESS_ZONE))
@@ -189,6 +272,9 @@ class ToolGateway:
         self._resolver = resolver
         self._max_read = max_read_bytes
         self._max_write = max_write_bytes
+        self._undo_run_cap = max_undo_run_bytes
+        self._undo_total_cap = max_undo_total_bytes
+        self._min_free = min_free_bytes
         self._counts = {}
         self._extra = {}
         self._admitted = {}
@@ -201,8 +287,10 @@ class ToolGateway:
 
     # ---------- giao diện ----------
 
-    def execute(self, context, action):
+    def execute(self, context, action, cancel=None):
         self._require_context(context)
+        if self._queue.is_task_killed(context.task_id):
+            return self._reject_killed(context, _new_id())
         key = (context.role, context.task_id)
         used = self._effective(key)
         action_id = _new_id()
@@ -213,12 +301,14 @@ class ToolGateway:
         if failure is not None:
             return failure
         if decision.verdict is Verdict.ASK_HUMAN:
-            return self._ask(context, action, decision, action_id, used)
-        return self._conclude(context, action, decision, action_id, None)
+            return self._ask(context, action, decision, action_id, used, cancel)
+        return self._conclude(context, action, decision, action_id, None, cancel)
 
-    def resume(self, action_id, context, action):
+    def resume(self, action_id, context, action, cancel=None):
         self._require_context(context)
-        return self._finish_approved(context, action, action_id)
+        if self._queue.is_task_killed(context.task_id):
+            return self._reject_killed(context, _safe_id(action_id))
+        return self._finish_approved(context, action, action_id, cancel)
 
     # Mặt tiền cho bus: bus không cầm hàng đợi. Chỉ chủ dự án gọi (qua bus). Các lệnh này vẫn dùng được
     # khi Gateway đã `halted` (không đụng tới việc thực thi; `resume` mới bị từ chối). `ApprovalError`
@@ -248,6 +338,9 @@ class ToolGateway:
         """Task nhận dữ liệu không đáng tin: thu hồi grant. Trả về số grant bị thu hồi."""
         return self._queue.task_tainted(task_id)
 
+    def task_killed(self, task_id):
+        return self._queue.task_killed(task_id)
+
     def agent_killed(self, agent_id):
         """Agent bị kill: hủy yêu cầu chờ và grant. Trả về `{"cancelled", "grants"}`."""
         return self._queue.agent_killed(agent_id)
@@ -270,6 +363,10 @@ class ToolGateway:
         return total
 
     # ---------- quyết định ----------
+
+    def _reject_killed(self, context, action_id):
+        self._try_alert("task_killed", context, action_id)
+        return ToolResult(Status.DENIED, action_id=action_id, error="task_killed")
 
     def _require_running(self):
         if self._halted:
@@ -302,7 +399,7 @@ class ToolGateway:
             return None, ToolResult(Status.DENIED, None, action_id, error="unknown_verdict")
         return decision, None
 
-    def _ask(self, context, action, decision, action_id, used):
+    def _ask(self, context, action, decision, action_id, used, cancel):
         try:
             ticket = self._queue.submit(context, action, decision)
         except ApprovalError:
@@ -322,9 +419,9 @@ class ToolGateway:
         self._admitted[queue_id] = used
         if ticket.status is TicketStatus.PENDING:
             return ToolResult(Status.PENDING, decision.rule, queue_id)
-        return self._finish_approved(context, action, queue_id)
+        return self._finish_approved(context, action, queue_id, cancel)
 
-    def _finish_approved(self, context, action, action_id):
+    def _finish_approved(self, context, action, action_id, cancel):
         if not self._queue.consume(action_id, context, action):
             self._append("resume_refused", {"action_id": _safe_id(action_id), "agent_id": context.agent_id, "task_id": context.task_id})
             return ToolResult(Status.DENIED, None, _safe_id(action_id), error="not_approved")
@@ -336,12 +433,12 @@ class ToolGateway:
         decision, failure = self._decide(context, action, action_id, used, approved=True)
         if failure is not None:
             return failure
-        return self._conclude(context, action, decision, action_id, approved_by)
+        return self._conclude(context, action, decision, action_id, approved_by, cancel)
 
-    def _conclude(self, context, action, decision, action_id, approved_by):
+    def _conclude(self, context, action, decision, action_id, approved_by, cancel):
         self._append("decided", self._decided(context, action, action_id, decision, approved_by))
         if decision.verdict is Verdict.ALLOW:
-            return self._perform(context, action, action_id)
+            return self._perform(context, action, action_id, cancel)
         if decision.alert:
             self._try_alert(decision.rule.value, context, action_id)
         status = Status.PAUSED if decision.verdict is Verdict.PAUSED_BUDGET else Status.DENIED
@@ -349,9 +446,11 @@ class ToolGateway:
 
     # ---------- thực thi ----------
 
-    def _perform(self, context, action, action_id):
+    def _perform(self, context, action, action_id, cancel):
         name = action.action
         base = {"action_id": action_id, "agent_id": context.agent_id, "task_id": context.task_id, "action": name}
+        if name == "shell.run" and self._sandbox is not None:
+            return self._shell(context, action, base, cancel)
         if name in _STUBBED:
             self._close("stubbed", {**base, "stub": True}, effect=False)
             return ToolResult(Status.STUBBED, Rule.ALLOWED, action_id)
@@ -363,18 +462,115 @@ class ToolGateway:
             self._try_alert("unknown_verdict", context, action_id)
             return ToolResult(Status.DENIED, None, action_id, error="unknown_verdict")
         try:
-            data, extra, taints = self._fs(context, action, action_id)
+            data, extra, taints, meta = self._fs(context, action, action_id)
         except _Refused as refused:
-            if refused.code in ("unsafe_path", "root_changed"):
+            if refused.code in ("unsafe_path", "root_changed", "undo_quota"):
                 self._try_alert(refused.code, context, action_id)
             self._close("failed", {**base, "error": refused.code}, effect=False)
             return ToolResult(Status.FAILED, Rule.ALLOWED, action_id, error=refused.code)
         self._close("executed", {**base, **extra}, effect=name != "fs.read")
         trust = _UNTRUSTED if name == "fs.read" else None
-        return ToolResult(Status.EXECUTED, Rule.ALLOWED, action_id, data, trust, taints=taints)
+        return ToolResult(Status.EXECUTED, Rule.ALLOWED, action_id, data, trust, taints=taints, meta=meta)
+
+    def cancel_task(self, task_id):
+        """Chỉ phương thức này được gọi từ luồng khác. Không giữ khóa khi chạy backend."""
+        with self._cancel_lock:
+            active = self._active.get(task_id)
+            if active is None:
+                return False
+            _, event = active
+            event.set()
+            return True
+
+    def _shell(self, context, action, base, cancel):
+        action_id = base["action_id"]
+        # Giữ đúng Event của lượt để nhận cả tín hiệu đã đến trước khi đăng ký.
+        if cancel is None:
+            cancel = threading.Event()
+        with self._cancel_lock:
+            self._active[context.task_id] = (context.agent_id, cancel)
+        error = None
+        invoked = False
+        alerts = set()
+        try:
+            if cancel.is_set():
+                raise _Refused("cancelled")
+            program, args = split_command(action.args["command"])
+            with self._shell_input(context.role, base, alerts) as files:
+                if cancel.is_set():
+                    raise _Refused("cancelled")
+                invoked = True
+                result = self._sandbox.run(program, args, files, cancel=cancel)
+        except (_Refused, NormalizeError, snapshot.SnapshotError, SandboxError) as exc:
+            error = exc.code
+        except OSError:
+            error = "sandbox_unavailable"
+        finally:
+            with self._cancel_lock:
+                del self._active[context.task_id]
+        if error is None and alerts:
+            error = "cleanup_pending"
+        if error:
+            if error in ("unsafe_path", "root_changed", "sandbox_unavailable", "cleanup_pending"):
+                alerts.add(error)
+            for reason in sorted(alerts):
+                self._try_alert(reason, context, action_id)
+            if error == "output_limit":
+                base["truncated"] = True
+            self._close("failed", {**base, "error": error}, effect=invoked)
+            return ToolResult(Status.FAILED, Rule.ALLOWED, action_id, trust=_UNTRUSTED, error=error, taints=True)
+        data, truncated = _shell_data(result)
+        extra = _digest(result.output.encode("utf-8"))
+        extra.update(exit_code=result.exit_code, oom_killed=result.oom_killed, truncated=truncated)
+        self._close("executed", {**base, **extra}, effect=True)
+        return ToolResult(Status.EXECUTED, Rule.ALLOWED, action_id, data, _UNTRUSTED, taints=True)
+
+    @contextlib.contextmanager
+    def _shell_input(self, role_id, base, alerts):
+        """Một store riêng cho mỗi lần chạy, kể cả khi nội dung snapshot trùng nhau."""
+        role = self._policy.roles.get(role_id)
+        include = tuple(role.fs_read) if role and "fs.read" in role.actions else ()
+        forbidden = (*self._policy.forbidden_paths, "**/.git", "**/.git/**")
+        with contextlib.ExitStack() as stack:
+            parent = stack.enter_context(_owned(self._open_root()))
+            if not _valid_state(self._sandbox, self._root):
+                raise _Refused("unsafe_path")
+            try:
+                for part in (".harness", "sandbox", "inputs"):
+                    parent = stack.enter_context(_owned(_ensure_dir(parent, part)))
+            except OSError as exc:
+                if exc.errno in (*_SYMLINK_ERRNOS, errno.ENOTDIR):
+                    raise _Refused("unsafe_path") from None
+                raise
+            nonce = secrets.token_hex(16)
+            store = self._root / ".harness/sandbox/inputs" / nonce
+            os.mkdir(nonce, 0o700, dir_fd=parent)
+            fd = stack.enter_context(_owned(_open_dir(parent, nonce)))
+            try:
+                _check_store(store, fd)
+                snap = snapshot.take_snapshot(self._root, store, forbidden, include=include, min_free_bytes=self._min_free)
+                base["snapshot_id"] = snap.id
+                stack.enter_context(_owned(self._open_root()))
+                _check_store(store, fd)
+                verified = snapshot.verify_snapshot(store, snap.id)
+                for entry in verified.files:
+                    if not path_matches(entry.path, include) or _in_zone(forbidden, entry.path):
+                        raise _Refused("unsafe_path")
+                _check_store(store, fd)
+                if not _valid_state(self._sandbox, self._root):
+                    raise _Refused("unsafe_path")
+                yield store / snap.id / "files"
+            finally:
+                try:
+                    _check_store(store, fd)
+                    if "snapshot_id" in base:
+                        snapshot.remove_snapshot(store, base["snapshot_id"])
+                    os.rmdir(nonce, dir_fd=parent)
+                except (OSError, _Refused, snapshot.SnapshotError):
+                    alerts.add("cleanup_pending")
 
     def _fs(self, context, action, action_id):
-        """Chạy fs.read, fs.write hoặc fs.delete. Trả về (dữ liệu trả lại, trường ghi log, có taint không)."""
+        """Chạy fs.read, fs.write hoặc fs.delete. Trả về (dữ liệu, trường ghi log, taint, metadata đọc)."""
         name, args = action.action, action.args
         body = None
         if name == "fs.write":
@@ -389,13 +585,14 @@ class ToolGateway:
                 rel = self._checked_path(context, name, args["path"])
                 with self._parent(root_fd, rel.split("/")) as (parent_fd, leaf):
                     if name == "fs.read":
-                        data, extra = self._read(parent_fd, leaf)
-                        return data, extra, path_matches(rel, self._policy.taint_on_read, case_sensitive=False)
+                        taints = path_matches(rel, self._policy.taint_on_read, case_sensitive=False)
+                        data, extra, meta = self._read(parent_fd, leaf, args)
+                        return data, extra, taints, meta
                     if name == "fs.write":
                         data, extra = self._write(root_fd, parent_fd, leaf, rel, action_id, body)
                     else:
                         data, extra = self._delete(root_fd, parent_fd, leaf, rel, action_id)
-                    return data, extra, False
+                    return data, extra, False, None
         except OSError:
             raise _Refused("io_error") from None
 
@@ -440,7 +637,7 @@ class ToolGateway:
         finally:
             os.close(fd)
 
-    def _read(self, parent_fd, leaf):
+    def _read(self, parent_fd, leaf, args):
         fd, info = _open_regular(parent_fd, leaf)
         with _owned(fd):
             if info.st_size > self._max_read:
@@ -452,7 +649,15 @@ class ToolGateway:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             raise _Refused("bad_encoding") from None
-        return text, _digest(data)
+        # Băm toàn bộ byte trước khi cắt theo ký tự. Tệp bị rút ngắn phải báo changed trước bad_offset.
+        extra = _digest(data)
+        if "sha256" in args and args["sha256"] != extra["sha256"]:
+            raise _Refused("changed")
+        offset = args.get("offset", 0)
+        if offset > len(text):
+            raise _Refused("bad_offset")
+        meta = {"offset": offset, "total_chars": len(text), "sha256": extra["sha256"]}
+        return text[offset:], extra, meta
 
     def _write(self, root_fd, parent_fd, leaf, rel, action_id, body):
         try:
@@ -460,11 +665,11 @@ class ToolGateway:
         except FileNotFoundError:
             existing = None
         if existing is None:
-            self._save_undo(root_fd, action_id, "fs.write", rel, None)
+            self._save_undo(root_fd, action_id, "fs.write", rel, None, len(body))
         else:
             source, info = _open_regular(parent_fd, leaf)
             with _owned(source):
-                self._save_undo(root_fd, action_id, "fs.write", rel, (source, info))
+                self._save_undo(root_fd, action_id, "fs.write", rel, (source, info), len(body))
         mode = 0o600 if existing is None else stat.S_IMODE(existing.st_mode)
         temp = f".hw-{action_id}.tmp"
         # Mở ngoài `try`: nếu tên đã có sẵn (O_EXCL thất bại) thì không được xóa file không phải của mình.
@@ -499,25 +704,46 @@ class ToolGateway:
             os.unlink(leaf, dir_fd=parent_fd)
             return None, {"length": saved["length"], "sha256": saved["sha256"], "undo": True}
 
-    def _save_undo(self, root_fd, action_id, action_name, rel, source):
+    def _save_undo(self, root_fd, action_id, action_name, rel, source, temp_bytes=0):
         """Lưu bản cũ vào `.harness/undo/<run_id>/<action_id>/` trước khi ghi đè hoặc xóa. Trả về `meta`."""
         meta = {"action": action_name, "path": rel, "existed": source is not None}
+        created = None
         try:
             with contextlib.ExitStack() as stack:
+                folders = []
                 folder = root_fd
                 for name in (".harness", "undo", self.run_id):
                     folder = stack.enter_context(_owned(_ensure_dir(folder, name)))
+                    folders.append(folder)
+                budget = self._undo_budget(root_fd, folders[1], folders[2], source, meta, temp_bytes)
                 os.mkdir(action_id, 0o700, dir_fd=folder)
+                created = action_id
                 target = stack.enter_context(_owned(os.open(action_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)))
                 if source is not None:
                     fd, info = source
-                    meta.update(self._copy_old(fd, target), mode=stat.S_IMODE(info.st_mode))
+                    meta.update(self._copy_old(fd, target, budget), mode=stat.S_IMODE(info.st_mode))
                 _private_file(target, "meta.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
+        except _Refused as refused:
+            if refused.code == "undo_quota" and created is not None:
+                _remove_own_folder(root_fd, f".harness/undo/{self.run_id}/{created}")
+            raise
         except OSError:
             raise _Refused("undo_failed") from None
         return meta
 
-    def _copy_old(self, source_fd, target_fd):
+    def _undo_budget(self, root_fd, undo_fd, run_fd, source, meta, temp_bytes):
+        """Số byte tối đa của bản cũ còn được sao. Âm hoặc nhỏ hơn file cũ thì từ chối trước khi sao."""
+        room = min(self._undo_run_cap - _undo_usage(run_fd, _UNDO_DEPTH),
+                   self._undo_total_cap - _undo_usage(undo_fd, _UNDO_DEPTH))
+        stats = os.statvfs(root_fd)
+        room = min(room, stats.f_frsize * stats.f_bavail - self._min_free - temp_bytes)
+        budget = room - 3 * UNDO_ENTRY_BYTES - _meta_bytes(meta)
+        size = 0 if source is None else source[1].st_size
+        if budget < size:
+            raise _Refused("undo_quota")
+        return budget
+
+    def _copy_old(self, source_fd, target_fd, budget):
         digest = hashlib.sha256()
         length = 0
         out = os.open("old", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=target_fd)
@@ -526,9 +752,11 @@ class ToolGateway:
                 chunk = os.read(source_fd, _CHUNK)
                 if not chunk:
                     break
+                length += len(chunk)
+                if length > budget:
+                    raise _Refused("undo_quota")
                 _write_all(out, chunk)
                 digest.update(chunk)
-                length += len(chunk)
             os.fsync(out)
         return {"length": length, "sha256": digest.hexdigest()}
 

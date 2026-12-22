@@ -27,6 +27,7 @@ MAX_RECIPIENT_CHARS = 128
 # Chỉ nhận `tên` hoặc `tên==phiên bản`: danh sách trắng chặt hơn danh sách đen
 # (loại luôn `--index-url`, đường dẫn, URL, extras, ký tự điều khiển shell).
 _PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:==[A-Za-z0-9][A-Za-z0-9._+-]{0,49})?")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 # Theo mục 6.4 của PLAN.md: chỉ năm action này kèm cảnh báo; git.merge và git.push thì không.
 _ALERTING_HARD_DENIED = frozenset({"policy.change", "role.grant", "secrets.read", "env.read", "sandbox.escape"})
 # Nhắn tin và báo cáo không phải gọi tool: hết ngân sách agent vẫn báo cáo được.
@@ -138,12 +139,27 @@ ARG_SCHEMAS = MappingProxyType({
     "git.commit": MappingProxyType({"message": _text(1, MAX_MESSAGE_CHARS)}),
 })
 
+def _offset(value):
+    return type(value) is int and value >= 0
+
+def _sha256(value):
+    return isinstance(value, str) and _HEX64.fullmatch(value) is not None
+
+# Khóa tùy chọn (bước H): chỉ `fs.read`, đọc tiếp từ ký tự `offset` và kiểm tra tệp chưa đổi bằng `sha256` của toàn tệp.
+OPTIONAL_ARGS = MappingProxyType({
+    "fs.read": MappingProxyType({"offset": _offset, "sha256": _sha256}),
+})
+
 def _args_match_schema(action, args):
     if not isinstance(args, dict):
         return False
-    # Khóa không phải chuỗi không bao giờ bằng khóa của schema nên cũng bị loại ở so sánh tập khóa.
+    # Khóa không phải chuỗi không bao giờ nằm trong schema nên cũng bị loại ở so sánh tập khóa.
     schema = ARG_SCHEMAS[action]
-    return set(args) == set(schema) and all(schema[key](args[key]) for key in schema)
+    optional = OPTIONAL_ARGS.get(action, {})
+    keys = set(args)
+    if not set(schema) <= keys <= set(schema) | set(optional):
+        return False
+    return all(schema[key](args[key]) for key in schema) and all(optional[key](args[key]) for key in keys & set(optional))
 
 # ---------- chuẩn hóa ----------
 

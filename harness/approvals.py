@@ -132,6 +132,7 @@ class ApprovalQueue:
         self._grants = {}
         self._cooldowns = {}
         self._killed = set()
+        self._killed_tasks = set()
         self._tainted_tasks = set()
 
     # ---------- chủ dự án ----------
@@ -195,6 +196,8 @@ class ApprovalQueue:
                 raise ApprovalError("bad_action", "arguments must be a dict")
             digest = args_hash(name, args)
             agent, task = context.agent_id, context.task_id
+            if task in self._killed_tasks:
+                return Ticket(TicketStatus.REFUSED, None, "task_killed")
             if agent in self._killed:
                 return Ticket(TicketStatus.REFUSED, None, "agent_killed")
             for record in self._records.values():
@@ -266,6 +269,29 @@ class ApprovalQueue:
                 del self._grants[key]
             self._try_log("approval", {"event": "grants_revoked", "task_id": task_id, "count": len(revoked)})
             return len(revoked)
+
+    def is_task_killed(self, task_id):
+        with self._lock:
+            return task_id in self._killed_tasks
+
+    def task_killed(self, task_id):
+        """Hủy yêu cầu mở và thu hồi grant của mọi agent trong task."""
+        with self._lock:
+            if task_id in self._killed_tasks:
+                return {"cancelled": 0, "grants": 0}
+            self._killed_tasks.add(task_id)
+            self._sweep(self._clock())
+            cancelled = 0
+            for record in self._records.values():
+                if record.task_id == task_id and record.state in _OPEN:
+                    record.state = RequestState.CANCELLED
+                    cancelled += 1
+            revoked = [key for key in self._grants if key[1] == task_id]
+            for key in revoked:
+                del self._grants[key]
+            summary = {"cancelled": cancelled, "grants": len(revoked)}
+            self._try_log("approval", {"event": "task_killed", "task_id": task_id, **summary})
+            return summary
 
     def agent_killed(self, agent_id):
         """Agent bị kill: thu hồi grant, hủy mọi yêu cầu đang chờ hoặc đã duyệt chưa dùng."""

@@ -1,0 +1,632 @@
+"""Điều khiển tương tác của chủ dự án khi bus đang chạy (Bước 7, mục 7.1 của PLAN.md).
+
+Chỉ luồng chính chạm vào Bus và Gateway. Luồng đọc stdin chỉ đưa dòng chữ vào một `queue.Queue`;
+vòng `serve` rút lệnh ra giữa hai bước của bus. Vì vậy Bus và Gateway không cần an toàn đa luồng.
+Giới hạn: adapter treo thì luồng chính kẹt trong `receive` và lệnh gõ vào không được xử lý.
+"""
+
+import json
+import os
+import queue
+import re
+import stat
+import threading
+from dataclasses import dataclass, field
+import yaml
+from harness.approvals import ApprovalError
+from harness.auditlog import AuditLogError
+from harness.bus import ALL_ID, HARNESS_ID, HUMAN_ID, MAX_TASK_SECONDS
+from harness.gateway import GatewayError
+from harness.llm import DEFAULT_MAX_CALLS, DEFAULT_TIMEOUT, EFFORTS, AdapterError, LlmAdapter, check_effort, check_model
+from harness.mock import MockAgent
+from harness.ollama import DEFAULT_PORT, OllamaAdapter
+from harness.claude_cli import ClaudeCliAdapter
+from harness.codex_cli import CodexCliAdapter
+from harness.policy import _StrictLoader
+from harness.roles import Role
+from harness.schema import MAX_BODY_CHARS, MessageType
+
+MAX_LINE = 200
+MAX_SHOW = 200
+MAX_SCENARIO_BYTES = 1_000_000
+_IDENT = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_COUNT = re.compile(r"[0-9]+")
+_ROLES = frozenset(role.value for role in Role)
+_KINDS = frozenset({"mock", "ollama", "claude-cli", "codex-cli"})
+_MODEL_TOKEN = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+_OLLAMA_OPTIONS = frozenset({"model", "timeout_s", "max_calls", "port"})
+_CLI_OPTIONS = frozenset({"model", "effort", "timeout_s", "max_calls"})
+# Lỗi liên quan tới log: không ghi được log thì không còn gì để tin, nên dừng hẳn.
+_FATAL_CODES = frozenset({"log_failed", "effect_unlogged"})
+# (tên lệnh) -> (kiểu từng tham số, mô tả); kiểu có hậu tố `?` là tham số tùy chọn (đứng cuối);
+# kiểu `text` (đứng cuối, bắt buộc) nhận phần còn lại của dòng
+_COMMANDS = {
+    "approve": (("id",), "approve <action_id>: duyệt một lần rồi chạy tiếp"),
+    "approve-rest": (("id",), "approve-rest <action_id>: duyệt và cấp grant cho các yêu cầu cùng mẫu"),
+    "deny": (("id",), "deny <action_id>: từ chối"),
+    "deny-pause": (("id",), "deny-pause <action_id>: từ chối và tạm dừng agent"),
+    "pause": (("id",), "pause <agent>: tạm dừng agent"),
+    "resume": (("id",), "resume <agent>: cho agent chạy lại"),
+    "kill": (("id",), "kill <agent>: dừng hẳn agent"),
+    "killtask": (("id",), "killtask <task>: hủy hẳn task (agent vẫn chạy các task khác)"),
+    "extend": (("id", "count"), "extend <task> <giây>: gia hạn thời gian cho task đã hết giờ"),
+    "resume-task": (("id", "count"), "resume-task <task> <n>: nới giới hạn hop thêm n"),
+    "raise-budget": (("role", "id", "count"), "raise-budget <role> <task> <n>: nới ngân sách tool thêm n"),
+    "pending": ((), "pending: liệt kê yêu cầu đang chờ duyệt"),
+    "state": (("id",), "state <task>: trạng thái task"),
+    "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: xem hoặc đổi model của agent (từ lần gọi kế tiếp)"),
+    "models": ((), "models: liệt kê model có thể chọn của từng agent"),
+    "usage": ((), "usage: số lần gọi và cài đặt model của từng agent"),
+    "task": (("id", "id", "text"), "task <agent> <task> <nội dung>: giao việc cho agent (tin nhắn của chủ dự án, type task)"),
+    "say": (("id", "id", "text"), "say <agent> <task> <nội dung>: nhắn thêm cho agent trong task (type question)"),
+    "help": ((), "help: danh sách lệnh"),
+    "quit": ((), "quit: dừng ngay"),
+}
+
+class _Eof:
+    def __repr__(self):
+        return "EOF"
+
+EOF = _Eof()
+
+class ConsoleError(ValueError):
+    def __init__(self, code, detail):
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+        self.detail = detail
+
+class ScenarioError(ValueError):
+    def __init__(self, code, detail):
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+        self.detail = detail
+
+@dataclass(frozen=True)
+class Command:
+    name: str
+    args: tuple
+
+# ---------- phân tích lệnh và hiển thị ----------
+
+def parse_command(line):
+    """Trả về `Command`, hoặc `None` nếu dòng trống. Thông báo lỗi không chép lại dòng."""
+    if len(line) > MAX_LINE:
+        raise ConsoleError("line_too_long", "the line is too long")
+    if not line.replace("\t", " ").isprintable():
+        raise ConsoleError("bad_line", "the line has non-printable characters")
+    tokens = line.split()
+    if not tokens:
+        return None
+    spec = _COMMANDS.get(tokens[0])
+    if spec is None:
+        raise ConsoleError("unknown_command", "unknown command")
+    kinds = spec[0]
+    if kinds and kinds[-1] == "text":
+        tokens = line.split(None, len(kinds))
+        tokens[-1] = tokens[-1].rstrip()
+    required = sum(1 for kind in kinds if not kind.endswith("?"))
+    if not required <= len(tokens) - 1 <= len(kinds):
+        raise ConsoleError("bad_arguments", "wrong number of arguments")
+    args = tuple(_argument(kind.rstrip("?"), token, i) for i, (kind, token) in enumerate(zip(kinds, tokens[1:]), start=1))
+    return Command(tokens[0], args)
+
+def _argument(kind, token, position):
+    if kind == "id" and _IDENT.fullmatch(token):
+        return token
+    if kind == "text":
+        return token
+    if kind == "role" and token in _ROLES:
+        return token
+    if kind == "count" and _COUNT.fullmatch(token) and int(token) >= 1:
+        return int(token)
+    if kind == "model" and _MODEL_TOKEN.fullmatch(token) and not token.startswith("-"):
+        return token
+    if kind == "effort" and (token in EFFORTS or token == "ultra"):
+        return token
+    raise ConsoleError("bad_arguments", f"argument {position} is not valid")
+
+def _escape(char):
+    if char.isprintable():
+        return char
+    code = ord(char)
+    if code <= 0xFF:
+        return f"\\x{code:02x}"
+    if code <= 0xFFFF:
+        return f"\\u{code:04x}"
+    return f"\\U{code:08x}"
+
+def sanitize(text, limit=MAX_SHOW):
+    """Chữ an toàn để in ra terminal: ký tự không in được bị escape, quá dài thì cắt."""
+    if not isinstance(text, str):
+        return "<non-text>"
+    out, used = [], 0
+    for i, char in enumerate(text):
+        piece = _escape(char)
+        if used + len(piece) > limit:
+            out.append(f"...[+{len(text) - i}]")
+            break
+        out.append(piece)
+        used += len(piece)
+    return "".join(out)
+
+def render_args(args, limit=MAX_SHOW):
+    try:
+        text = json.dumps(args, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        text = "<unserializable>"
+    return sanitize(text, limit)
+
+# ---------- scenario ----------
+
+@dataclass(frozen=True)
+class AgentSpec:
+    agent_id: str
+    role: Role
+    kind: str
+    script: list
+    options: dict = field(default_factory=dict)
+
+@dataclass(frozen=True)
+class TaskSpec:
+    to: str
+    task_id: str
+    body: str
+    # Trần thời gian của task (giây, bước D2); None là không giới hạn.
+    time_limit: int | None = None
+
+@dataclass(frozen=True)
+class Scenario:
+    agents: tuple
+    tasks: tuple
+
+def _invalid(path, message):
+    raise ScenarioError("scenario_invalid", f"{path}: {message}")
+
+def _mapping(value, path, allowed, required):
+    if not isinstance(value, dict):
+        _invalid(path, "expected a mapping")
+    if not set(value) <= allowed:
+        _invalid(path, "unknown key")
+    if not required <= set(value):
+        _invalid(path, "missing key")
+    return value
+
+def _ident(value, path):
+    if not (isinstance(value, str) and _IDENT.fullmatch(value)):
+        _invalid(path, "expected a short identifier")
+    return value
+
+def _list(value, path):
+    if not isinstance(value, list):
+        _invalid(path, "expected a list")
+    return value
+
+def _script(value, path):
+    turns = _list(value, path)
+    for t, turn in enumerate(turns):
+        for i, item in enumerate(_list(turn, f"{path}[{t}]")):
+            if not isinstance(item, dict):
+                _invalid(f"{path}[{t}][{i}]", "expected a mapping")
+    return turns
+
+def _bounded_int(value, path, low, high):
+    if not (isinstance(value, int) and not isinstance(value, bool) and low <= value <= high):
+        _invalid(path, f"expected an integer between {low} and {high}")
+    return value
+
+def _model_options(raw, path, bounds):
+    try:
+        check_model(raw["model"])
+    except AdapterError:
+        _invalid(f"{path}.model", "invalid model name")
+    options = {"model": raw["model"]}
+    for key, low, high in bounds:
+        if key in raw:
+            options[key] = _bounded_int(raw[key], f"{path}.{key}", low, high)
+    return options
+
+def _ollama_options(value, path):
+    raw = _mapping(value, path, _OLLAMA_OPTIONS, {"model"})
+    return _model_options(raw, path, (("timeout_s", 1, 3600), ("max_calls", 1, 100_000), ("port", 1, 65535)))
+
+def _cli_options(value, path):
+    raw = _mapping(value, path, _CLI_OPTIONS, {"model", "effort"})
+    options = _model_options(raw, path, (("timeout_s", 1, 3600), ("max_calls", 1, 100_000)))
+    try:
+        # `ultra` không có ở đây: không có `allow_ultra` trong scenario.
+        options["effort"] = check_effort(raw["effort"])
+    except AdapterError:
+        _invalid(f"{path}.effort", "invalid effort level")
+    return options
+
+def _agent(value, path):
+    raw = _mapping(value, path, {"id", "role", "kind", "script", "options"}, {"id", "role", "kind"})
+    agent_id = _ident(raw["id"], f"{path}.id")
+    if agent_id in (HUMAN_ID, HARNESS_ID, ALL_ID):
+        _invalid(f"{path}.id", "reserved id")
+    if raw["role"] not in _ROLES:
+        _invalid(f"{path}.role", "unknown role")
+    if raw["kind"] not in _KINDS:
+        _invalid(f"{path}.kind", "unsupported kind")
+    role = Role(raw["role"])
+    if raw["kind"] == "mock":
+        if "options" in raw:
+            _invalid(f"{path}.options", "a mock agent has no options")
+        return AgentSpec(agent_id, role, "mock", _script(raw.get("script", []), f"{path}.script"))
+    if "script" in raw:
+        _invalid(f"{path}.script", "a model agent has no script")
+    parse = _ollama_options if raw["kind"] == "ollama" else _cli_options
+    return AgentSpec(agent_id, role, raw["kind"], [], parse(raw.get("options"), f"{path}.options"))
+
+def _task(value, path, agent_ids):
+    raw = _mapping(value, path, {"to", "task_id", "body", "time_limit"}, {"to", "task_id", "body"})
+    to = _ident(raw["to"], f"{path}.to")
+    if to not in agent_ids:
+        _invalid(f"{path}.to", "unknown agent")
+    body = raw["body"]
+    if not (isinstance(body, str) and body.strip() and len(body) <= MAX_BODY_CHARS):
+        _invalid(f"{path}.body", "expected a non-empty text within the size limit")
+    limit = raw.get("time_limit")
+    if "time_limit" in raw and not (type(limit) is int and 1 <= limit <= MAX_TASK_SECONDS):
+        _invalid(f"{path}.time_limit", "expected whole seconds from 1 to 86400")
+    return TaskSpec(to, _ident(raw["task_id"], f"{path}.task_id"), body, limit)
+
+def _parse_scenario(data):
+    root = _mapping(data, "scenario", {"version", "agents", "tasks"}, {"version", "agents"})
+    version = root["version"]
+    if not (isinstance(version, int) and not isinstance(version, bool) and version == 1):
+        _invalid("scenario.version", "unsupported version (expected 1)")
+    raw_agents = _list(root["agents"], "scenario.agents")
+    if not raw_agents:
+        _invalid("scenario.agents", "expected at least one agent")
+    agents = tuple(_agent(item, f"scenario.agents[{i}]") for i, item in enumerate(raw_agents))
+    ids = [agent.agent_id for agent in agents]
+    if len(set(ids)) != len(ids):
+        _invalid("scenario.agents", "duplicate id")
+    tasks = tuple(_task(item, f"scenario.tasks[{i}]", set(ids)) for i, item in enumerate(_list(root.get("tasks", []), "scenario.tasks")))
+    limits = {}
+    for task in tasks:
+        # Nhiều tin cùng một task phải khai cùng một trần (hoặc cùng không khai): không để dòng sau lặng lẽ đè dòng trước.
+        if limits.setdefault(task.task_id, task.time_limit) != task.time_limit:
+            _invalid("scenario.tasks", "entries of one task must have the same time_limit")
+    return Scenario(agents, tasks)
+
+def load_scenario(path):
+    try:
+        # O_NONBLOCK: mở FIFO không có bên ghi sẽ treo mãi nếu không có cờ này.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ScenarioError("scenario_unreadable", "not a regular file")
+            if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise ScenarioError("scenario_unsafe", "file must not be writable by group or others")
+            raw = f.read(MAX_SCENARIO_BYTES + 1)
+    except OSError:
+        raise ScenarioError("scenario_unreadable", "cannot read the scenario file") from None
+    if len(raw) > MAX_SCENARIO_BYTES:
+        raise ScenarioError("scenario_unreadable", "scenario file is too large")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ScenarioError("scenario_invalid", "scenario file is not valid UTF-8") from None
+    try:
+        data = yaml.load(text, Loader=_StrictLoader)
+    except (yaml.YAMLError, RecursionError):
+        # Không chép thông báo của YAML: nó có thể trích nội dung file.
+        raise ScenarioError("scenario_invalid", "scenario file is not valid YAML") from None
+    return _parse_scenario(data)
+
+_CLI_ADAPTERS = {"claude-cli": ClaudeCliAdapter, "codex-cli": CodexCliAdapter}
+
+def build_adapter(spec, log=None, actions=()):
+    """Dựng adapter cho một agent của scenario. `actions` là các action role được phép (để dặn model)."""
+    if spec.kind == "mock":
+        return MockAgent(spec.script)
+    if spec.kind == "ollama":
+        options = spec.options
+        return OllamaAdapter(
+            agent_id=spec.agent_id, role=spec.role, model=options["model"], actions=tuple(sorted(actions)), log=log,
+            port=options.get("port", DEFAULT_PORT), timeout=options.get("timeout_s", DEFAULT_TIMEOUT),
+            max_calls=options.get("max_calls", DEFAULT_MAX_CALLS),
+        )
+    if spec.kind in _CLI_ADAPTERS:
+        options = spec.options
+        return _CLI_ADAPTERS[spec.kind](
+            agent_id=spec.agent_id, role=spec.role, model=options["model"], effort=options["effort"],
+            actions=tuple(sorted(actions)), log=log, timeout=options.get("timeout_s", DEFAULT_TIMEOUT),
+            max_calls=options.get("max_calls", DEFAULT_MAX_CALLS),
+        )
+    raise ScenarioError("scenario_invalid", "unsupported agent kind")
+
+def _model_adapter(adapters, agent_id):
+    """(adapter, None) nếu agent có cài đặt model, ngược lại (None, mã lỗi)."""
+    adapter = (adapters or {}).get(agent_id)
+    if adapter is None:
+        return None, "unknown_agent"
+    if not isinstance(adapter, LlmAdapter):
+        return None, "not_supported"
+    return adapter, None
+
+def _record_model(log, agent_id, adapter):
+    log.append("control", {"command": "model", "agent": agent_id, "model": adapter.model,
+                           "effort": adapter.effort, "by": HUMAN_ID})
+
+def apply_overrides(adapters, log, models, efforts):
+    """Áp dụng `--model` và `--effort` lúc khởi động: mỗi agent đổi một lần và ghi một sự kiện `control`."""
+    for agent_id in sorted(set(models) | set(efforts)):
+        adapter, problem = _model_adapter(adapters, agent_id)
+        if problem is not None:
+            raise ScenarioError("scenario_invalid", "an override names an agent that has no model setting")
+        adapter.set_model(models.get(agent_id, adapter.model), efforts.get(agent_id))
+        _record_model(log, agent_id, adapter)
+
+# ---------- đọc lệnh từ luồng vào ----------
+
+def start_reader(stream, on_line=None):
+    """Luồng nền đọc từng dòng đưa vào hàng đợi, rồi `EOF`. Dòng quá dài bị cắt ở MAX_LINE + 1 ký tự.
+
+    `on_line` (nếu có) được gọi trong luồng này với từng dòng, **trước khi** dòng vào hàng đợi: để hủy ngay lần gọi
+    model đang chặn luồng chính (`Console.urgent`). Lỗi của nó bị nuốt.
+    """
+    lines = queue.Queue()
+
+    def pump():
+        try:
+            while True:
+                line = stream.readline(MAX_LINE + 1)
+                if line == "":
+                    break
+                if line.endswith("\n"):
+                    line = line[:-1]
+                elif len(line) > MAX_LINE:
+                    _skip_rest_of_line(stream)
+                if on_line is not None:
+                    try:
+                        on_line(line)
+                    except Exception:
+                        pass
+                lines.put(line)
+        except Exception:
+            # Luồng đóng, lỗi giải mã hay lỗi I/O: coi như hết đầu vào.
+            pass
+        finally:
+            lines.put(EOF)
+
+    threading.Thread(target=pump, daemon=True).start()
+    return lines
+
+def _skip_rest_of_line(stream):
+    while True:
+        rest = stream.readline(65536)
+        if rest == "" or rest.endswith("\n"):
+            return
+
+# ---------- console ----------
+
+class Console:
+    def __init__(self, bus, gateway, log, out, adapters=None, turns=None):
+        self._bus = bus
+        self._turns = turns
+        self._adapters = adapters or {}
+        self._gateway = gateway
+        self._log = log
+        self._out = out
+
+    def handle(self, line):
+        """Chạy một dòng lệnh. Trả về False khi gặp `quit`. Chỉ lỗi ghi log mới được ném ra."""
+        try:
+            command = parse_command(line)
+        except ConsoleError as exc:
+            self._say(f"error {exc.code}")
+            return True
+        if command is None:
+            return True
+        try:
+            return self._run_command(command)
+        finally:
+            # Dấu chờ của `urgent` chỉ sống đến khi luồng chính xử lý xong chính lệnh đó (kể cả khi lệnh lỗi).
+            self._settle(command)
+
+    def _run_command(self, command):
+        if command.name == "quit":
+            return False
+        try:
+            self._dispatch(command)
+        except AuditLogError:
+            raise
+        except (GatewayError, ApprovalError) as exc:
+            if exc.code in _FATAL_CODES:
+                raise
+            self._say(f"error {exc.code}")
+        except ValueError as exc:
+            # BusError mang `code`; ValueError khác là lỗi bất ngờ.
+            code = getattr(exc, "code", None)
+            self._say(f"error {code}" if isinstance(code, str) and _IDENT.fullmatch(code) else "error internal")
+        except Exception:
+            self._say("error internal")
+        return True
+
+    def _settle(self, command):
+        if self._turns is None or command.name not in ("kill", "killtask", "quit"):
+            return
+        try:
+            self._turns.settled(command.name, command.args[0] if command.args else None)
+        except Exception:
+            pass
+
+    def urgent(self, line):
+        """Gọi từ luồng đọc stdin (không phải luồng chính): `kill <agent>` hoặc `quit` hủy ngay lần gọi model đang chạy.
+
+        Không ghi log, không in, không chạm bus: lệnh vẫn nằm trong hàng đợi để luồng chính xử lý như thường.
+        """
+        try:
+            command = parse_command(line)
+        except ConsoleError:
+            return
+        if command is None:
+            return
+        if command.name == "quit":
+            targets = list(self._adapters.values())
+            self._cancel_turns("cancel_all")
+        elif command.name == "kill":
+            targets = [self._adapters.get(command.args[0])]
+            self._cancel_turns("cancel_agent", command.args[0])
+        elif command.name == "killtask":
+            self._cancel_turns("cancel_task", command.args[0])
+            return
+        else:
+            return
+        for adapter in targets:
+            if isinstance(adapter, LlmAdapter):
+                try:
+                    adapter.cancel()
+                except Exception:
+                    pass
+
+    def _cancel_turns(self, method, *args):
+        if self._turns is None:
+            return
+        try:
+            getattr(self._turns, method)(*args)
+        except Exception:
+            pass
+
+    def serve(self, lines, idle=1.0):
+        """Vòng chính: lệnh trước, rồi một bước của bus (`Bus.step`). Trả về mã thoát (0, 1 hoặc 130)."""
+        closing = False
+        try:
+            while True:
+                try:
+                    item = lines.get_nowait()
+                except queue.Empty:
+                    if self._bus.pending:
+                        self._bus.step()
+                        continue
+                    if closing:
+                        return self._finish("eof", 0)
+                    try:
+                        item = lines.get(timeout=idle)
+                    except queue.Empty:
+                        # Rảnh: `step` quét yêu cầu hết hạn ở đầu mỗi lần gọi.
+                        self._bus.step()
+                        continue
+                if item is EOF:
+                    closing = True
+                elif not self.handle(item):
+                    return self._finish("quit", 0)
+        except KeyboardInterrupt:
+            self._say("interrupted")
+            return self._finish("interrupt", 130)
+        except (AuditLogError, GatewayError, ApprovalError) as exc:
+            self._say(f"fatal {exc.code}")
+            return self._finish("fatal", 1)
+        except Exception:
+            self._say("fatal internal")
+            return self._finish("fatal", 1)
+
+    def _finish(self, reason, code):
+        try:
+            self._log.append("control", {"command": "shutdown", "reason": reason})
+        except (AuditLogError, OSError):
+            return 1
+        # Neo lấy từ trạng thái trong bộ nhớ của log, không đọc lại file; chỉ in khi dòng shutdown đã ghi xong.
+        seq, digest = self._log.head
+        try:
+            self._say(f"anchor {seq} {digest}")
+        except (OSError, ValueError):
+            pass
+        return code
+
+    def _say(self, text):
+        self._out.write(text + "\n")
+        self._out.flush()
+
+    def _dispatch(self, command):
+        name, args, bus = command.name, command.args, self._bus
+        if name in ("approve", "approve-rest"):
+            result = (bus.approve if name == "approve" else bus.approve_rest)(args[0], HUMAN_ID)
+            self._say(f"ok {name} {args[0]} status={result.status.value}")
+        elif name == "deny":
+            bus.deny(args[0], HUMAN_ID)
+            self._say(f"ok deny {args[0]}")
+        elif name == "deny-pause":
+            bus.deny_and_pause(args[0], HUMAN_ID)
+            self._say(f"ok deny-pause {args[0]}")
+        elif name in ("pause", "resume", "kill"):
+            getattr(bus, name)(args[0])
+            self._say(f"ok {name} {args[0]}")
+        elif name == "killtask":
+            bus.kill_task(args[0])
+            self._say(f"ok killtask {args[0]}")
+        elif name == "extend":
+            total = bus.extend_task(args[0], args[1], HUMAN_ID)
+            self._say(f"ok extend {args[0]} total={total}")
+        elif name == "resume-task":
+            bus.resume_task(args[0], args[1])
+            self._say(f"ok resume-task {args[0]} {args[1]}")
+        elif name == "raise-budget":
+            total = bus.raise_tool_budget(Role(args[0]), args[1], args[2], HUMAN_ID)
+            self._say(f"ok raise-budget {args[0]} {args[1]} total={total}")
+        elif name == "state":
+            self._say(f"ok state {args[0]} {bus.task_state(args[0])}")
+        elif name == "pending":
+            self._pending()
+        elif name == "model":
+            self._model(args)
+        elif name == "models":
+            self._models()
+        elif name == "usage":
+            self._usage()
+        elif name in ("task", "say"):
+            kind = MessageType.TASK if name == "task" else MessageType.QUESTION
+            bus.post_human(args[0], args[2], args[1], kind)
+            self._say(f"ok {name} {args[0]} {args[1]}")
+        else:
+            for _, text in _COMMANDS.values():
+                self._say(text)
+
+    def _model(self, args):
+        adapter, problem = _model_adapter(self._adapters, args[0])
+        if problem is not None:
+            raise ConsoleError(problem, "the agent has no model setting")
+        if len(args) > 1:
+            adapter.set_model(args[1], args[2] if len(args) > 2 else None)
+            _record_model(self._log, args[0], adapter)
+        state = adapter.describe()
+        self._say(f"ok model {args[0]} kind={state['kind']} model={sanitize(adapter.model)} effort={adapter.effort or '-'}")
+
+    def _model_adapters(self):
+        return [(agent_id, adapter) for agent_id, adapter in sorted(self._adapters.items()) if isinstance(adapter, LlmAdapter)]
+
+    def _models(self):
+        shown = 0
+        for agent_id, adapter in self._model_adapters():
+            for name in sorted(adapter.available_models(), key=str):
+                shown += 1
+                self._say(f"{sanitize(agent_id)} {sanitize(name)}")
+        if shown == 0:
+            self._say("no models listed")
+
+    def _usage(self):
+        adapters = self._model_adapters()
+        for agent_id, adapter in adapters:
+            state = adapter.describe()
+            self._say(f"{sanitize(agent_id)} kind={state['kind']} model={sanitize(state['model'])} effort={state['effort'] or '-'} "
+                      f"calls={state['calls']}/{state['max_calls']} circuit={state['circuit']}")
+        if not adapters:
+            self._say("no model adapters")
+
+    def _pending(self):
+        shown = 0
+        for action_id in self._bus.pending_approvals():
+            request = self._gateway.request(action_id)
+            if request is None:
+                continue
+            shown += 1
+            self._say(
+                f"{sanitize(action_id)} agent={sanitize(request.agent_id)} task={sanitize(request.task_id)} "
+                f"action={sanitize(request.action)} hash={request.args_hash[:16]} args={render_args(request.args)}"
+            )
+        if shown == 0:
+            self._say("no pending requests")

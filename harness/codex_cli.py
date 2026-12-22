@@ -1,0 +1,80 @@
+"""Adapter `codex-cli` (Bước 7b-3): gọi `codex exec` bằng gói thuê bao, ở chế độ chỉ trả lời.
+
+Sandbox chỉ đọc, không phiên, không cấu hình người dùng, không ứng dụng/trình duyệt/tìm kiếm web (xem `_command`: bộ cờ
+này là bắt buộc, thiếu thì model có công cụ của các ứng dụng đã nối với tài khoản). `codex exec` không có cờ system
+prompt nên prompt hệ thống, lời dặn và lịch sử cùng đi qua stdin, không bao giờ qua argv. Schema đầu ra là một file
+trong thư mục tạm của lần gọi. Môi trường con chỉ có PATH và HOME (đã thử thật: đủ để đăng nhập). Không bao giờ chép
+đầu ra của chương trình vào lỗi.
+"""
+
+import json
+import os
+import shutil
+from harness.claude_cli import TRANSCRIPT_NOTE, render_transcript
+from harness.llm import OUTPUT_SCHEMA, AdapterError, Completion, LlmAdapter, build_system_prompt, run_process
+
+_SCHEMA_FILE = "schema.json"
+_FAILURE_EVENTS = frozenset({"error", "turn.failed"})
+
+class CodexCliAdapter(LlmAdapter):
+    def __init__(self, *, executable="codex", effort=None, **kwargs):
+        if not (isinstance(executable, str) and executable.strip()):
+            raise AdapterError("bad_config", "executable must be a non-empty string")
+        if effort is None:
+            raise AdapterError("bad_config", "effort is required")
+        path = shutil.which(executable)
+        if path is None:
+            # Không chép tên đã cho: nó có thể là bất cứ chuỗi nào.
+            raise AdapterError("bad_config", "the codex program was not found")
+        # Tuyệt đối: tiến trình con chạy trong thư mục tạm nên đường dẫn tương đối sẽ không còn đúng.
+        self._executable = os.path.abspath(path)
+        super().__init__(kind="codex-cli", effort=effort, **kwargs)
+
+    def _command(self, model, effort):
+        return [
+            self._executable, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
+            "--ignore-user-config", "--disable", "apps", "--disable", "browser_use", "--disable", "browser_use_external",
+            "--disable", "browser_use_full_cdp_access",
+            "--config", 'approval_policy="never"', "--config", 'web_search="disabled"',
+            "-m", model, "--config", f'model_reasoning_effort="{effort}"',
+            "--output-schema", _SCHEMA_FILE, "--json", "--color", "never", "-",
+        ]
+
+    def _complete(self, system, messages, model, effort, timeout):
+        prompt = system + "\n" + TRANSCRIPT_NOTE + "\n\n" + render_transcript(messages)
+        result = run_process(self._command(model, effort), input_text=prompt, timeout=timeout,
+                             files={_SCHEMA_FILE: json.dumps(OUTPUT_SCHEMA)}, cancel=self.call_cancel)
+        return self._content(result)
+
+    @staticmethod
+    def _content(result):
+        malformed = "bad_output" if result.returncode == 0 else "unavailable"
+        events = []
+        for line in result.stdout.splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                raise AdapterError(malformed, "the program did not print JSON lines") from None
+            if not isinstance(event, dict):
+                raise AdapterError(malformed, "the program printed a line that is not a JSON object")
+            events.append(event)
+        if result.returncode != 0 or any(event.get("type") in _FAILURE_EVENTS for event in events):
+            raise AdapterError("unavailable", "the program reported a failure")
+        completed = next((event for event in reversed(events) if event.get("type") == "turn.completed"), None)
+        if completed is None:
+            raise AdapterError("bad_output", "the turn did not complete")
+        answers = [event["item"] for event in events if CodexCliAdapter._is_answer(event)]
+        if not answers:
+            raise AdapterError("bad_output", "the program gave no answer")
+        # Kiểu của `text` do `parse_model_output` (ở `receive`) kiểm tra: không lặp lại ở đây.
+        usage = completed.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        return Completion(answers[-1].get("text"), usage.get("input_tokens"), usage.get("output_tokens"))
+
+    @staticmethod
+    def _is_answer(event):
+        item = event.get("item")
+        return event.get("type") == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message"
