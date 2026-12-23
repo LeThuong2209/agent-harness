@@ -17,7 +17,7 @@ import yaml
 from harness.approvals import ApprovalError
 from harness.auditlog import AuditLogError
 from harness.checkpoint import CheckpointError
-from harness.bus import ALL_ID, HARNESS_ID, HUMAN_ID, MAX_TASK_SECONDS
+from harness.bus import ALL_ID, HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_SECONDS
 from harness.gateway import GatewayError
 from harness.llm import DEFAULT_MAX_CALLS, DEFAULT_TIMEOUT, EFFORTS, AdapterError, LlmAdapter, check_effort, check_model
 from harness.mock import MockAgent
@@ -27,7 +27,7 @@ from harness.codex_cli import CodexCliAdapter
 from harness.policy import _StrictLoader
 from harness.roles import Role
 from harness.schema import MAX_BODY_CHARS, MessageType
-from harness.review import exact, is_escaped, render
+from harness.review import exact, is_escaped, quoted, render
 from harness.text import MAX_SHOW, sanitize
 
 MAX_LINE = 200
@@ -54,6 +54,7 @@ _COMMANDS = {
     "kill": (("id",), "kill <agent>: dừng hẳn agent"),
     "killtask": (("id",), "killtask <task>: hủy hẳn task (agent vẫn chạy các task khác)"),
     "extend": (("id", "count"), "extend <task> <giây>: gia hạn thời gian cho task đã hết giờ"),
+    "raise-calls": (("id", "count"), "raise-calls <task> <n>: cho task đã hết số lần gọi agent chạy tiếp thêm n lần"),
     "resume-task": (("id", "count"), "resume-task <task> <n>: nới giới hạn hop thêm n"),
     "raise-budget": (("role", "id", "count"), "raise-budget <role> <task> <n>: nới ngân sách tool thêm n"),
     "changes": (("id",), "changes <task>: xem mọi thay đổi trong bản nháp của task và hash để áp dụng"),
@@ -67,7 +68,7 @@ _COMMANDS = {
     "state": (("id",), "state <task>: trạng thái task"),
     "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: xem hoặc đổi model của agent (từ lần gọi kế tiếp)"),
     "models": ((), "models: liệt kê model có thể chọn của từng agent"),
-    "usage": ((), "usage: số lần gọi và cài đặt model của từng agent"),
+    "usage": ((), "usage: số lần gọi và cài đặt model của từng agent, số lần gọi của từng task"),
     "task": (("id", "id", "text"), "task <agent> <task> <nội dung>: giao việc cho agent (tin nhắn của chủ dự án, type task)"),
     "say": (("id", "id", "text"), "say <agent> <task> <nội dung>: nhắn thêm cho agent trong task (type question)"),
     "help": ((), "help: danh sách lệnh"),
@@ -162,6 +163,7 @@ class TaskSpec:
     body: str
     # Trần thời gian của task (giây, bước D2); None là không giới hạn.
     time_limit: int | None = None
+    max_calls: int | None = None
 
 @dataclass(frozen=True)
 class Scenario:
@@ -248,7 +250,7 @@ def _agent(value, path):
     return AgentSpec(agent_id, role, raw["kind"], [], parse(raw.get("options"), f"{path}.options"))
 
 def _task(value, path, agent_ids):
-    raw = _mapping(value, path, {"to", "task_id", "body", "time_limit"}, {"to", "task_id", "body"})
+    raw = _mapping(value, path, {"to", "task_id", "body", "time_limit", "max_calls"}, {"to", "task_id", "body"})
     to = _ident(raw["to"], f"{path}.to")
     if to not in agent_ids:
         _invalid(f"{path}.to", "unknown agent")
@@ -258,7 +260,10 @@ def _task(value, path, agent_ids):
     limit = raw.get("time_limit")
     if "time_limit" in raw and not (type(limit) is int and 1 <= limit <= MAX_TASK_SECONDS):
         _invalid(f"{path}.time_limit", "expected whole seconds from 1 to 86400")
-    return TaskSpec(to, _ident(raw["task_id"], f"{path}.task_id"), body, limit)
+    calls = raw.get("max_calls")
+    if "max_calls" in raw and not (type(calls) is int and 1 <= calls <= MAX_TASK_CALLS):
+        _invalid(f"{path}.max_calls", "expected a whole number from 1 to 100000")
+    return TaskSpec(to, _ident(raw["task_id"], f"{path}.task_id"), body, limit, calls)
 
 def _parse_scenario(data):
     root = _mapping(data, "scenario", {"version", "agents", "tasks"}, {"version", "agents"})
@@ -276,8 +281,11 @@ def _parse_scenario(data):
     limits = {}
     for task in tasks:
         # Nhiều tin cùng một task phải khai cùng một trần (hoặc cùng không khai): không để dòng sau lặng lẽ đè dòng trước.
-        if limits.setdefault(task.task_id, task.time_limit) != task.time_limit:
+        first = limits.setdefault(task.task_id, task)
+        if first.time_limit != task.time_limit:
             _invalid("scenario.tasks", "entries of one task must have the same time_limit")
+        if first.max_calls != task.max_calls:
+            _invalid("scenario.tasks", "entries of one task must have the same max_calls")
     return Scenario(agents, tasks)
 
 def load_scenario(path):
@@ -499,7 +507,7 @@ class Console:
                     item = lines.get_nowait()
                 except queue.Empty:
                     if self._bus.pending:
-                        self._bus.step()
+                        self._step()
                         continue
                     if closing:
                         return self._finish("eof", 0)
@@ -507,7 +515,7 @@ class Console:
                         item = lines.get(timeout=idle)
                     except queue.Empty:
                         # Rảnh: `step` quét yêu cầu hết hạn ở đầu mỗi lần gọi.
-                        self._bus.step()
+                        self._step()
                         continue
                 if item is EOF:
                     closing = True
@@ -522,6 +530,30 @@ class Console:
         except Exception:
             self._say("fatal internal")
             return self._finish("fatal", 1)
+
+    def _step(self):
+        self._bus.step()
+        self._show_reports()
+        for task_id, used, limit in self._bus.take_call_stops():
+            task = sanitize(task_id)
+            self._say(f"task {task} stopped: {used}/{limit} calls used; raise-calls {task} <n> continues it")
+
+    def _show_reports(self):
+        for task_id, agent_id, body, dropped in self._bus.take_reports():
+            self._report(task_id, agent_id, body, dropped)
+
+    def _report(self, task_id, agent_id, body, dropped):
+        """Báo cáo cuối của Lead. Nội dung là của agent: mỗi dòng có tiền tố riêng nên không giả được dòng của harness."""
+        task = sanitize(task_id)
+        self._say(f"report {task} from={sanitize(agent_id)} dropped={dropped} (the agent's own words, not checked by the harness)")
+        for line in body.split("\n"):
+            self._say(quoted(line))
+        if dropped:
+            self._say(f"warning: {dropped} undelivered message(s) dropped; some work may be unfinished")
+        # Không có nháp thì không gợi ý `discard`: lệnh đó sẽ tìm tới nháp cùng tên của phiên cũ.
+        changed = any(name == task_id for name, _ in self._gateway.unapplied())
+        steps = f"changes {task}, then apply or discard" if changed else f"no draft changes in {task}"
+        self._say(f"next: {steps}; task or say reopens it")
 
     def _finish(self, reason, code):
         try:
@@ -559,6 +591,7 @@ class Console:
         if name in ("approve", "approve-rest"):
             result = (bus.approve if name == "approve" else bus.approve_rest)(args[0], HUMAN_ID)
             self._say(f"ok {name} {args[0]} status={result.status.value}")
+            self._show_reports()
         elif name == "deny":
             bus.deny(args[0], HUMAN_ID)
             self._say(f"ok deny {args[0]}")
@@ -574,6 +607,9 @@ class Console:
         elif name == "extend":
             total = bus.extend_task(args[0], args[1], HUMAN_ID)
             self._say(f"ok extend {args[0]} total={total}")
+        elif name == "raise-calls":
+            total = bus.raise_task_calls(args[0], args[1], HUMAN_ID)
+            self._say(f"ok raise-calls {args[0]} total={total}")
         elif name == "resume-task":
             bus.resume_task(args[0], args[1])
             self._say(f"ok resume-task {args[0]} {args[1]}")
@@ -701,6 +737,8 @@ class Console:
                       f"calls={state['calls']}/{state['max_calls']} circuit={state['circuit']}")
         if not adapters:
             self._say("no model adapters")
+        for task_id, used, limit in self._bus.task_calls():
+            self._say(f"task {sanitize(task_id)} calls={used}/{'-' if limit is None else limit}")
 
     def _pending(self):
         shown = 0

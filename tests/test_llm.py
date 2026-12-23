@@ -211,6 +211,24 @@ def test_system_prompt_does_not_offer_the_recorded_only_actions(name):
 def test_system_prompt_says_none_when_only_recorded_only_actions_are_allowed():
     assert action_names(build_system_prompt(Role.LEAD, ("msg.send", "task.report"))) == []
 
+def ending_lines(role, actions):
+    return [line for line in build_system_prompt(role, actions).splitlines() if "task.report" in line]
+
+def test_system_prompt_tells_a_lead_how_to_end_the_task():
+    (line,) = ending_lines(Role.LEAD, ("fs.read", "task.report"))
+    assert '{"body": ' in line and "ends the task" in line and "project owner" in line
+
+@pytest.mark.parametrize("role, actions", [
+    (Role.LEAD, ("fs.read",)), (Role.CODER, ("fs.read", "task.report")),
+    (Role.VERIFIER, ("task.report",)), (Role.DOC_READER, ("task.report",)),
+])
+def test_system_prompt_does_not_offer_ending_to_anyone_else(role, actions):
+    assert ending_lines(role, actions) == []
+
+@pytest.mark.parametrize("role", list(Role))
+def test_system_prompt_says_an_empty_reply_is_fine(role):
+    assert '{"outputs": []}' in build_system_prompt(role, ACTIONS)
+
 def test_system_prompt_tells_the_model_to_message_with_a_message_item_and_never_the_msg_send_action():
     lines = build_system_prompt(Role.CODER, ACTIONS).splitlines()
     assert any("msg.send" in line and "never" in line.lower() and 'kind "message"' in line for line in lines)

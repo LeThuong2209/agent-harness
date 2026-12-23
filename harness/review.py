@@ -31,7 +31,7 @@ def exact(text):
     text = text.replace("\\", "\\\\")
     return sanitize(text, 12 * len(text)), True
 
-def _content(line):
+def quoted(line):
     text, escaped = exact(line)
     return (_ESCAPED if escaped else _PREFIX) + text
 
@@ -61,4 +61,4 @@ def render(change, old, new):
         return [title, _hidden(change, f"too long, {len(before)} -> {len(after)} lines")], True
     # Hai dòng đầu của unified_diff là tên tệp, đã có trong tiêu đề.
     body = list(difflib.unified_diff(before, after, lineterm=""))[2:]
-    return [title, *map(_content, body)], False
+    return [title, *map(quoted, body)], False

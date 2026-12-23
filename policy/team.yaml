@@ -1,0 +1,43 @@
+# File này nằm ngoài tầm với của agent: chỉ chủ dự án sửa.
+# Nhóm bốn role. Verifier đọc bản nháp, Doc Reader chỉ đọc tài liệu.
+version: 1
+
+forbidden_paths:
+  - ".harness/**"
+  - "policy/**"
+  - "secrets/**"
+  - "audit/**"
+
+# Chỉ tài liệu và snapshot bị coi là không đáng tin; code trong workspace/** thì không.
+taint_on_read:
+  - "docs/**"
+  - "snapshots/**"
+
+roles:
+  coder:
+    actions: [msg.send, task.report, fs.read, fs.write, fs.delete, shell.run, pkg.install, git.commit]
+    fs_read: ["workspace/**"]
+    fs_write: ["workspace/src/**", "workspace/tests/**"]
+    shell_allow:
+      - program: pytest
+        rest: ["-q", "-x", "-v", "workspace/tests/**"]
+    needs_approval: [fs.delete, pkg.install, git.commit]
+    max_tool_calls: 200
+
+  lead:                       # Lead chỉ đọc và nhắn tin, không ghi, không chạy lệnh
+    actions: [msg.send, task.report, fs.read]
+    fs_read: ["workspace/**", "reports/**"]
+    max_tool_calls: 100
+
+  verifier:
+    actions: [msg.send, task.report, fs.read, shell.run]
+    fs_read: ["workspace/**"]
+    shell_allow:
+      - program: pytest
+        rest: ["-q", "-x", "-v", "workspace/tests/**"]
+    max_tool_calls: 100
+
+  doc_reader:
+    actions: [msg.send, task.report, fs.read]
+    fs_read: ["docs/**"]
+    max_tool_calls: 100

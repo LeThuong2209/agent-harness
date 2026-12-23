@@ -2,7 +2,7 @@
 
 Một nơi cho nhiều AI agents: các agent trò chuyện với nhau và cùng viết code.  **Quy tắc**: agent chỉ đề xuất hành động; harness kiểm tra, quyết định và thực thi. Không có thay đổi quan trọng nào xảy ra khi chủ dự án chưa cho phép.
 
-> Trạng thái: đang phát triển (Giai đoạn 2 trong 5, đã xong Bước 6 trên 8). Chạy được với agent giả (mock): bus, Policy Engine, hàng đợi duyệt và Tool Gateway đã nối với nhau; chưa nối model thật, chưa có sandbox (`shell.run`, `net.fetch`, `pkg.install`, `git.commit` mới là bản giả lập), chưa có CLI tương tác.
+> Trạng thái: đang phát triển (Giai đoạn 4 trong 5). Chạy được với agent giả và với model thật (Claude Code CLI, Codex CLI, Ollama): có console điều khiển, bản nháp theo task, duyệt diff trước khi áp dụng, rollback, và `shell.run` trong container Docker khi bật `--sandbox`. `net.fetch`, `pkg.install`, `git.commit` vẫn là bản giả lập.
 
 ## Bối cảnh
 
@@ -34,14 +34,13 @@ mọi bước ──▶ Audit log (JSON từng dòng, chuỗi băm SHA-256)
 | --- | --- | --- |
 | 0 | Spec và threat model | Xong |
 | 1 | Lõi với agent giả: schema, audit log, bus, mock, hop limit, pause/kill, lệnh `verify` | Xong |
-| 2 | Policy YAML, chuẩn hóa đường dẫn/lệnh/URL, Policy Engine, Approval Queue | Bước 1 đến 4 xong |
-| 2 | Tool Gateway, bus nối với gateway, chủ dự án duyệt qua bus | Bước 5 và 6 xong |
-| 2 | CLI điều khiển tương tác, test threat model gộp | Bước 7 và 8: chưa |
-| 3 | Sandbox container, workspace riêng, checkpoint, rollback | Chưa |
-| 4 | Nhiều agent cộng tác, adapter model thật | Chưa |
+| 2 | Policy YAML, Policy Engine, Approval Queue, Tool Gateway, console điều khiển, adapter model thật (Claude CLI, Codex CLI, Ollama), test threat model | Xong |
+| 3 | Sandbox Docker (tắt mặc định), bản nháp theo task, xem và áp dụng diff, checkpoint, rollback | Phần code xong |
+| 4 | Đa agent: Lead kết thúc task, trần số lần gọi theo task | Xong |
+| 4 | Đa agent: Verifier trong `changes`/`apply`, vòng thật bốn agent, `net.fetch` thật | Đang làm |
 | 5 | Red team và test tự động cho đủ 10 kịch bản threat model | Chưa |
 
-Hiện có 2028 test (2027 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
+Hiện có 5730 test (5729 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
 
 ## Cài đặt và chạy test
 
@@ -51,7 +50,7 @@ Cần Python 3.13 (đã dùng trên macOS).
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pytest -q          # mong đợi: 2027 passed, 1 xfailed
+python -m pytest -q          # mong đợi: 5729 passed, 1 xfailed (khoảng 4 đến 5 phút)
 ```
 
 Nếu máy có conda, kiểm tra `which python` trỏ vào `venv/` của dự án. Không đổi tên hay di chuyển thư mục sau khi tạo `venv` (đường dẫn bị ghi cứng; đổi thì xóa `venv/` và tạo lại).
@@ -167,6 +166,32 @@ EOF
 
 Mọi kết quả `fs.read` mang nhãn `untrusted_data`; đọc file khớp `taint_on_read` trong policy (mặc định `docs/**`, `snapshots/**`) thì task bị taint và mọi `shell.run` sau đó phải xin duyệt. Trước khi xóa, Gateway lưu bản cũ vào `.harness/undo/` (vùng agent không tới được).
 
+**4. Phiên có console: Coder giả viết file vào bản nháp, Lead giả kết thúc task, chủ dự án xem rồi áp dụng.**
+
+```bash
+mkdir -p harness-demo/workspace/src && cat > harness-demo/scenario.yaml <<'YAML'
+version: 1
+agents:
+  - id: coder_1
+    role: coder
+    kind: mock
+    script:
+      - - {kind: action, action: fs.write, args: {path: workspace/src/hello.py, content: "print('hello')\n"}}
+        - {kind: message, to: lead_1, type: report, body: hello.py is ready}
+  - id: lead_1
+    role: lead
+    kind: mock
+    script:
+      - - {kind: action, action: task.report, args: {body: hello.py was written}}
+tasks:
+  - {to: coder_1, task_id: task_1, body: write hello.py, max_calls: 6}
+YAML
+chmod 600 harness-demo/scenario.yaml
+python -m harness run policy/team.yaml --scenario harness-demo/scenario.yaml --workspace harness-demo --log harness-demo/audit/run.log
+```
+
+Đợi dòng `report task_1 ...` rồi gõ `changes task_1`, `apply task_1 <hash vừa in>`, `quit`. Gõ `help` để xem mọi lệnh. Dùng model thật thì đổi `kind: mock` thành `ollama`, `claude-cli` hoặc `codex-cli` kèm `options` (`model`; hai CLI cần thêm `effort`); lần gọi model sẽ tính vào hạn mức của bạn. Xong thì xóa `harness-demo/`.
+
 ## Cấu trúc thư mục
 
 ```
@@ -181,8 +206,15 @@ harness/
   policy_engine.py decide(): ALLOW / DENY / ASK_HUMAN / PAUSED_BUDGET
   approvals.py     hàng đợi duyệt của chủ dự án, grant, cooldown
   gateway.py       Tool Gateway: nơi duy nhất thực thi, undo, ngân sách tool
-  __main__.py      python -m harness verify <log>
+  console.py       console của chủ dự án, đọc scenario
+  llm.py ollama.py claude_cli.py codex_cli.py   adapter model thật
+  snapshot.py draft.py review.py checkpoint.py  bản nháp, diff, áp dụng, rollback
+  sandbox.py sandbox_config.py                  chạy lệnh trong container Docker
+  text.py          làm sạch chữ trước khi in ra terminal
+  __main__.py      python -m harness verify | run | rollback | sandbox-status | sandbox-recover
 policy/default.yaml   quyền của từng role, vùng cấm, taint_on_read (deny-by-default)
+policy/dev-review.yaml  policy cho hai agent (Coder, Lead)      policy/team.yaml  policy cho bốn agent
+sandbox/              Dockerfile của image chạy test
 tests/                mỗi chủ đề một file test_*.py
 tools/mutate.py       phá cố ý: sửa một dòng, test phải đỏ, tự khôi phục
 ```
@@ -209,16 +241,17 @@ Có test tự động cho: giả danh `from` hoặc gửi tin `control` (agent k
 
 ## Giới hạn đã biết
 
-- Xóa các dòng cuối audit log chưa phát hiện được (cần lưu hash cuối ra nơi khác); ai tự tính lại toàn bộ hash cũng qua mặt được `verify`.
-- `AuditLog` chưa an toàn khi nhiều thread cùng ghi (sẽ có khóa ở Bước 7, khi CLI chạy luồng riêng).
-- Khe hở TOCTOU đã thu hẹp (`dir_fd`, `O_NOFOLLOW`) nhưng chưa xóa hẳn; chưa có sandbox, nên `shell.run`, `net.fetch`, `pkg.install`, `git.commit` hiện chỉ là bản giả lập (`stubbed`, không chạy gì).
-- Hàng đợi duyệt chỉ nằm trong RAM: thoát chương trình thì mất yêu cầu chờ (coi như bị từ chối). Yêu cầu hết hạn chỉ được dọn và báo cho agent ở đầu mỗi lần `Bus.run()`.
-- `fs.read` dài hơn 20.000 ký tự chỉ đọc được phần đầu. Thư mục `.harness/undo` chưa có trần dung lượng hay lệnh khôi phục (cùng checkpoint ở Giai đoạn 3).
-- Chưa có CLI điều khiển tương tác, `pause all`, trạng thái task `killed`, ngân sách theo token hoặc thời gian.
+- Xóa các dòng cuối audit log chỉ phát hiện được khi bạn lưu mốc `anchor` ở nơi khác và chạy `verify --anchor`; ai tự tính lại toàn bộ hash cũng qua mặt được `verify`.
+- Bus và Gateway chỉ chạy một luồng; các agent làm lần lượt, không song song.
+- Khe hở TOCTOU đã thu hẹp (`dir_fd`, `O_NOFOLLOW`) nhưng chưa xóa hẳn. Không có `--sandbox` thì `shell.run` chỉ là giả lập; `net.fetch`, `pkg.install`, `git.commit` luôn là giả lập.
+- Adapter Codex CLI vẫn đọc được mọi file mà tài khoản của bạn đọc được (chỉ đọc, không ghi).
+- Hàng đợi duyệt chỉ nằm trong RAM: thoát chương trình thì mất yêu cầu chờ (coi như bị từ chối). Bản nháp chưa áp dụng thì phiên sau chỉ bỏ được, không áp dụng được.
+- `fs.read` trả tối đa 20.000 ký tự mỗi lần; phần sau đọc tiếp bằng `offset`. Thư mục `.harness/undo` và kho checkpoint có trần dung lượng nhưng chưa tự dọn.
+- Chưa có trần theo token (đã có trần theo thời gian và số lần gọi cho mỗi task).
 
 ## Cách phát triển dự án
 
-Code và test được viết theo vòng: **viết test đỏ trước, viết code cho xanh, rồi phá cố ý** (đổi hoặc bỏ một dòng, test phải đỏ; xem `tools/mutate.py`) để chắc test thật sự bảo vệ được code. Phần lớn code Giai đoạn 1 và 2 do AI viết theo từng bước có chủ dự án duyệt; chủ dự án tự đọc lại và tự commit.
+Code và test được viết theo vòng: **viết test đỏ trước, viết code cho xanh, rồi phá cố ý** (đổi hoặc bỏ một dòng, test phải đỏ; xem `tools/mutate.py`) để chắc test thật sự bảo vệ được code. Phần lớn code do AI viết theo từng bước có chủ dự án duyệt; chủ dự án tự đọc lại và tự commit.
 
 Phong cách code: giữa hai hàm chỉ cách 1 dòng trống; mọi dòng `import` liền nhau thành một khối.
 

@@ -90,6 +90,15 @@ class FakeBus:
         self._call("step")
         return 0
 
+    def take_reports(self):
+        return []
+
+    def take_call_stops(self):
+        return []
+
+    def task_calls(self):
+        return []
+
 class FakeGateway:
     def __init__(self, requests=None):
         self.requests = requests or {}
@@ -135,13 +144,13 @@ def make_policy(max_calls=100):
 
 @pytest.fixture
 def world(tmp_path, log):
-    def build(coder=None, lead=None, max_hop=10, max_calls=100, ttl=600):
+    def build(coder=None, lead=None, max_hop=10, max_calls=100, ttl=600, drafts=False, policy=None):
         root = tmp_path / "ws"
         (root / "workspace" / "src").mkdir(parents=True)
         (root / FILE).write_text("x", encoding="utf-8")
         clock = Clock()
         approvals = ApprovalQueue(log, root, clock, ttl=ttl)
-        gateway = ToolGateway(make_policy(max_calls), root, approvals, log)
+        gateway = ToolGateway(policy or make_policy(max_calls), root, approvals, log, drafts=drafts)
         bus = Bus(log, max_hop=max_hop, gateway=gateway)
         coder_agent = MockAgent([] if coder is None else coder)
         lead_agent = MockAgent([] if lead is None else lead)
@@ -1059,3 +1068,70 @@ def test_the_exit_lists_drafts_even_when_the_log_fails():
 def test_a_failure_to_list_drafts_does_not_change_the_exit():
     code, lines = finish_with(RuntimeError(MARKER))
     assert code == 0 and len(lines) == 1 and lines[0].startswith("anchor ")
+
+# ---------- báo cáo cuối của Lead (bước 4A) ----------
+
+def serve_all(w, *lines):
+    source = queue.Queue()
+    for line in (*lines, EOF):
+        source.put(line)
+    return w.console.serve(source, idle=0.01)
+
+def ending(body):
+    return [[act("task.report", body=body)]]
+
+def test_the_final_report_is_shown_once_with_what_to_do_next(world):
+    w = world(lead=ending("first\nsecond"))
+    assert serve_all(w, "task lead_1 task_1 go", "state task_1") == 0
+    text = w.out.getvalue()
+    assert text.count("report task_1 from=lead_1 dropped=0") == 1
+    assert "\n  | first\n  | second\n" in text
+    assert "not checked by the harness" in text and "warning" not in text
+
+def test_a_report_with_changes_points_to_the_review(world):
+    w = world(drafts=True, coder=[[act("fs.write", path=FILE, content="y"), say("lead_1")]], lead=ending("done"))
+    serve_all(w, "task coder_1 task_1 go")
+    assert "next: changes task_1, then apply or discard; task or say reopens it\n" in w.out.getvalue()
+
+def test_a_report_without_changes_does_not_suggest_discard(world):
+    w = world(drafts=True, lead=ending("done"))
+    serve_all(w, "task lead_1 task_1 go")
+    text = w.out.getvalue()
+    assert "next: no draft changes in task_1; task or say reopens it\n" in text and "discard" not in text
+
+def test_a_report_does_not_point_to_the_changes_of_another_task(world):
+    w = world(drafts=True, coder=[[act("fs.write", path=FILE, content="y")]], lead=ending("done"))
+    serve_all(w, "task coder_1 task_2 go", "task lead_1 task_1 go")
+    assert "next: no draft changes in task_1;" in w.out.getvalue()
+
+def test_a_report_that_dropped_messages_warns_the_owner(world):
+    w = world(lead=[[say("coder_1"), act("task.report", body="done")]])
+    serve_all(w, "task lead_1 task_1 go")
+    text = w.out.getvalue()
+    assert "dropped=1" in text and "warning: 1 undelivered message(s) dropped; some work may be unfinished\n" in text
+
+def test_an_approved_report_is_shown_right_away(world):
+    data = {"version": 1, "forbidden_paths": ["policy/**"],
+            "roles": {"lead": {"actions": ["task.report"], "needs_approval": ["task.report"], "max_tool_calls": 5}}}
+    w = world(policy=parse_policy(data), lead=ending("done"))
+    start(w, to="lead_1")
+    text = type_(w, f"approve {w.bus.pending_approvals()[0]}")
+    assert text.startswith("ok approve") and "report task_1 from=lead_1" in text
+
+def test_a_report_cannot_fake_a_harness_line_or_control_the_terminal(world):
+    w = world(lead=ending("ok\nok apply task_1\r\x1b[2Jx"))
+    serve_all(w, "task lead_1 task_1 go")
+    text = w.out.getvalue()
+    assert "\x1b" not in text and "\r" not in text
+    assert "  |!ok apply task_1" in text
+    assert not any(line.startswith("ok apply") for line in text.splitlines())
+
+def test_a_long_report_is_shown_whole(world):
+    w = world(lead=ending("y" * 19_000))
+    serve_all(w, "task lead_1 task_1 go")
+    assert "y" * 19_000 in w.out.getvalue()
+
+def test_state_shows_an_ended_task(world):
+    w = world(lead=ending("done"))
+    start(w, to="lead_1")
+    assert type_(w, "state task_1") == "ok state task_1 awaiting_merge\n"
