@@ -248,6 +248,7 @@ class Bus:
         self._call_limits = {}
         self._calls_used = Counter()
         self._call_stops = []
+        self._hop_stops = []
         self._turn = None
 
     @property
@@ -557,6 +558,11 @@ class Bus:
     def task_calls(self):
         """`(task_id, số lần đã gọi, trần hoặc None)` của mọi task, đã sắp xếp. Chỉ đọc."""
         return [(task_id, self._calls_used[task_id], self._call_limits.get(task_id)) for task_id in sorted(self._tasks)]
+
+    def take_hop_stops(self):
+        """Các lần dừng vì vượt hop chưa báo cho chủ dự án: `(task_id, hop, trần)`. Mỗi lần chỉ trả về một lần."""
+        stops, self._hop_stops = self._hop_stops, []
+        return stops
 
     def take_call_stops(self):
         """Các lần dừng vì hết số lần gọi chưa lấy: `(task_id, đã gọi, trần)`. Mỗi lần dừng chỉ trả một lần."""
@@ -878,6 +884,7 @@ class Bus:
         if message.hop > limit and self._pause_task(task_id, _HOP):
             # Tin vượt giới hạn vẫn được ghi và giữ lại; task chờ chủ dự án nới ngân sách.
             self._alert("hop_limit_exceeded", task_id=task_id, hop=message.hop, max_hop=limit)
+            self._hop_stops.append((task_id, message.hop, limit))
 
     # ---------- action qua Gateway ----------
 

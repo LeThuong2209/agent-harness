@@ -27,7 +27,7 @@ from harness.codex_cli import CodexCliAdapter
 from harness.policy import _StrictLoader
 from harness.roles import Role
 from harness.schema import MAX_BODY_CHARS, MessageType
-from harness.review import exact, is_escaped, quoted, render
+from harness.review import exact, is_escaped, is_test, quoted, render
 from harness.text import MAX_SHOW, sanitize
 
 MAX_LINE = 200
@@ -534,6 +534,9 @@ class Console:
     def _step(self):
         self._bus.step()
         self._show_reports()
+        for task_id, hop, limit in self._bus.take_hop_stops():
+            task = sanitize(task_id)
+            self._say(f"task {task} stopped: hop {hop} is over the limit {limit}; resume-task {task} <n> continues it")
         for task_id, used, limit in self._bus.take_call_stops():
             task = sanitize(task_id)
             self._say(f"task {task} stopped: {used}/{limit} calls used; raise-calls {task} <n> continues it")
@@ -625,6 +628,7 @@ class Console:
             self._say(f"ok apply {args[0]} checkpoint={done.checkpoint} files={done.files}")
             if not done.passed:
                 self._say("warning: no passing run on the applied version")
+            self._warn_unverified(done.verified)
             self._warn_leftover(done.cleaned)
         elif name == "discard":
             done = bus.discard_draft(args[0], HUMAN_ID)
@@ -654,6 +658,11 @@ class Console:
         else:
             for _, text in _COMMANDS.values():
                 self._say(text)
+
+    def _warn_unverified(self, verified):
+        # None: policy không có Verifier, không có gì để chờ.
+        if verified is False:
+            self._say("warning: the verifier has not passed this version")
 
     def _warn_leftover(self, cleaned):
         if not cleaned:
@@ -687,8 +696,13 @@ class Console:
         if not review.files:
             self._say(f"no changes in {task_id}")
             return
+        # Người viết code cũng sửa được test, nên test bị sửa phải đập vào mắt trước (threat #5).
+        files = sorted(review.files, key=lambda item: not is_test(item[0].path))
+        tests = sum(is_test(change.path) for change, _, _ in files)
+        if tests:
+            self._say(f"warning: {tests} test file(s) changed; read them before trusting a passing run")
         hidden, escaped = 0, False
-        for change, old, new in review.files:
+        for change, old, new in files:
             lines, partial = render(change, old, new)
             hidden += partial
             escaped = escaped or any(map(is_escaped, lines))
@@ -698,9 +712,11 @@ class Console:
             self._say("note: lines marked |! hold control characters, shown as \\x.. or \\u....; a real backslash there is doubled")
         for run in review.runs:
             outcome = f"exit={run.exit_code}" if run.error is None else f"failed={run.error}"
-            self._say(f"run on this version: {outcome} {sanitize(shlex.join(run.command))}")
+            who = f"{run.role.value} " if run.role else ""
+            self._say(f"{who}run on this version: {outcome} {sanitize(shlex.join(run.command))}")
         if not review.runs:
             self._say("warning: no command has run on this version")
+        self._warn_unverified(review.verified)
         if hidden:
             draft = review.draft
             self._say(f"warning: {hidden} file(s) not shown; new: {sanitize(str(draft.root), 1000)} "

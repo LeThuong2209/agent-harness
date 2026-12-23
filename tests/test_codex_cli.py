@@ -22,8 +22,10 @@ _SYSTEM_ENV = {"__CF_USER_TEXT_ENCODING", "LC_CTYPE"}
 ARGV_HEAD = [
     "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "--ignore-user-config",
     "--disable", "apps", "--disable", "browser_use", "--disable", "browser_use_external",
-    "--disable", "browser_use_full_cdp_access",
+    "--disable", "browser_use_full_cdp_access", "--disable", "shell_tool", "--disable", "view_image", "--disable", "sleep_tool",
     "--config", 'approval_policy="never"', "--config", 'web_search="disabled"',
+    "--config", 'model_instructions_file="instructions.md"', "--config", "agents.enabled=false",
+    "--config", "skills.include_instructions=false", "--config", "include_environment_context=false",
 ]
 
 def message(body="hello", from_="human", type_=MessageType.TASK, trust=TrustLevel.HUMAN, task_id="task_1", hop=0, id_="msg_001"):
@@ -146,12 +148,28 @@ def test_the_subcommand_is_exec_and_the_sandbox_is_read_only(make, fake_codex):
     assert argv[0] == "exec"
     assert argv[argv.index("--sandbox") + 1] == "read-only"
 
-def test_the_schema_file_is_in_the_working_directory_with_private_permissions(make, fake_codex):
+def test_the_schema_and_the_instructions_are_the_only_files_and_are_private(make, fake_codex):
     make().receive(message(), ctx())
     files = fake_codex.calls()[0]["files"]
-    assert list(files) == ["schema.json"]
+    assert sorted(files) == ["instructions.md", "schema.json"]
     assert json.loads(files["schema.json"]["content"]) == OUTPUT_SCHEMA
-    assert files["schema.json"]["mode"] == 0o600
+    assert {file["mode"] for file in files.values()} == {0o600}
+
+def instructions(fake_codex, call=0):
+    return fake_codex.calls()[call]["files"]["instructions.md"]["content"]
+
+def test_the_instructions_are_short_and_ask_for_json_without_tools(make, fake_codex):
+    make().receive(message(), ctx())
+    text = instructions(fake_codex)
+    assert text.strip() and len(text) <= 500
+    assert "JSON" in text and "Do not use any tool" in text
+
+def test_the_instructions_are_the_same_for_every_call_and_hold_nothing_of_the_conversation(make, fake_codex):
+    adapter = make()
+    adapter.receive(message(), ctx())
+    adapter.receive(message(MARKER, task_id="task_2"), ctx("task_2"))
+    assert instructions(fake_codex, 0) == instructions(fake_codex, 1)
+    assert MARKER in fake_codex.calls()[1]["stdin"] and MARKER not in instructions(fake_codex, 1)
 
 def test_the_system_prompt_and_the_message_go_in_through_stdin_never_the_arguments(make, fake_codex):
     make().receive(message(MARKER), ctx())

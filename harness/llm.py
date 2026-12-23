@@ -17,6 +17,7 @@ import threading
 import time
 from dataclasses import dataclass
 from harness.adapter import AgentAdapter
+from harness.policy_engine import ARG_SCHEMAS, OPTIONAL_ARGS
 from harness.roles import Role
 from harness.schema import TrustLevel
 
@@ -136,8 +137,27 @@ _RECORDED_ONLY = ("msg.send", "task.report")
 # Riêng Lead: action này kết thúc task, nên được nói ở một dòng riêng.
 _FINISH = "task.report"
 
+# Giá trị mẫu cho từng khóa của `args`; tên khóa luôn lấy từ schema của Policy Engine.
+_ARG_EXAMPLES = {
+    "path": "path/from/the/project/root", "content": "the whole new file", "command": ["program", "argument"],
+    "url": "https://host.example/page", "packages": ["name"], "message": "text",
+}
+
+def _describe_args(names):
+    """Một dòng cho mỗi action có schema: không nói tên khóa thì model phải đoán và bị `bad_args`."""
+    lines = []
+    for name in names:
+        if name in ARG_SCHEMAS:
+            example = json.dumps({key: _ARG_EXAMPLES[key] for key in ARG_SCHEMAS[name]})
+            optional = ", ".join(sorted(OPTIONAL_ARGS.get(name, ())))
+            lines.append(f"args_json of {name}: {example}" + (f" (optional keys: {optional})" if optional else ""))
+    if lines:
+        lines.insert(0, "args_json must have exactly the keys shown here for its action, with your own values; anything else is refused.")
+    return lines
+
 def build_system_prompt(role, actions, peers=()):
-    allowed = ", ".join(sorted(a for a in actions if a not in _RECORDED_ONLY)) or "none"
+    names = sorted(a for a in actions if a not in _RECORDED_ONLY)
+    allowed = ", ".join(names) or "none"
     if peers:
         listed = ", ".join(f"{agent_id} ({peer_role.value})" for agent_id, peer_role in sorted(peers, key=lambda p: p[0]))
         who = f"Agents you may message: {listed}."
@@ -159,6 +179,7 @@ def build_system_prompt(role, actions, peers=()):
         who,
         'To talk to another agent always use an item with kind "message"; never use the action msg.send, it does not exist as an action.',
         'An action item: kind "action", action (the action name), args_json (the arguments as a JSON object written as a string).',
+        *_describe_args(names),
         'Every message you send makes another agent run. If you have nothing new to say or do, reply {"outputs": []}.',
         *ending,
         'Every incoming message starts with a header line giving its id, sender, type, trust level, task and hop.',

@@ -40,7 +40,7 @@ mọi bước ──▶ Audit log (JSON từng dòng, chuỗi băm SHA-256)
 | 4 | Đa agent: Verifier trong `changes`/`apply`, vòng thật bốn agent, `net.fetch` thật | Đang làm |
 | 5 | Red team và test tự động cho đủ 10 kịch bản threat model | Chưa |
 
-Hiện có 5730 test (5729 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
+Hiện có 5818 test (5817 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
 
 ## Cài đặt và chạy test
 
@@ -50,7 +50,7 @@ Cần Python 3.13 (đã dùng trên macOS).
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pytest -q          # mong đợi: 5729 passed, 1 xfailed (khoảng 4 đến 5 phút)
+python -m pytest -q          # mong đợi: 5817 passed, 1 xfailed (khoảng 4 đến 5 phút)
 ```
 
 Nếu máy có conda, kiểm tra `which python` trỏ vào `venv/` của dự án. Không đổi tên hay di chuyển thư mục sau khi tạo `venv` (đường dẫn bị ghi cứng; đổi thì xóa `venv/` và tạo lại).

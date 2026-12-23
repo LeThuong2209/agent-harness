@@ -2,8 +2,8 @@
 
 Sandbox chỉ đọc, không phiên, không cấu hình người dùng, không ứng dụng/trình duyệt/tìm kiếm web (xem `_command`: bộ cờ
 này là bắt buộc, thiếu thì model có công cụ của các ứng dụng đã nối với tài khoản). `codex exec` không có cờ system
-prompt nên prompt hệ thống, lời dặn và lịch sử cùng đi qua stdin, không bao giờ qua argv. Schema đầu ra là một file
-trong thư mục tạm của lần gọi. Môi trường con chỉ có PATH và HOME (đã thử thật: đủ để đăng nhập). Không bao giờ chép
+prompt nên prompt hệ thống, lời dặn và lịch sử cùng đi qua stdin, không bao giờ qua argv. Schema đầu ra và bản chỉ dẫn
+ngắn (thay chỉ dẫn mặc định rất dài của Codex) là hai file trong thư mục tạm của lần gọi. Môi trường con chỉ có PATH và HOME (đã thử thật: đủ để đăng nhập). Không bao giờ chép
 đầu ra của chương trình vào lỗi.
 """
 
@@ -14,6 +14,13 @@ from harness.claude_cli import TRANSCRIPT_NOTE, render_transcript
 from harness.llm import OUTPUT_SCHEMA, AdapterError, Completion, LlmAdapter, build_system_prompt, run_process
 
 _SCHEMA_FILE = "schema.json"
+_INSTRUCTIONS_FILE = "instructions.md"
+# Codex mặc định gửi kèm khoảng 50.000 ký tự chỉ dẫn và mô tả công cụ mỗi lần gọi; harness không dùng tới chúng.
+_INSTRUCTIONS = (
+    "You are one agent of a program. The user message holds your role, your rules and the conversation so far.\n"
+    "Reply with exactly one JSON object in the format the message describes, and nothing else.\n"
+    "Do not use any tool: everything you need is in the message, and the program carries out what you propose.\n"
+)
 _FAILURE_EVENTS = frozenset({"error", "turn.failed"})
 
 class CodexCliAdapter(LlmAdapter):
@@ -34,8 +41,10 @@ class CodexCliAdapter(LlmAdapter):
         return [
             self._executable, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
             "--ignore-user-config", "--disable", "apps", "--disable", "browser_use", "--disable", "browser_use_external",
-            "--disable", "browser_use_full_cdp_access",
+            "--disable", "browser_use_full_cdp_access", "--disable", "shell_tool", "--disable", "view_image", "--disable", "sleep_tool",
             "--config", 'approval_policy="never"', "--config", 'web_search="disabled"',
+            "--config", f'model_instructions_file="{_INSTRUCTIONS_FILE}"', "--config", "agents.enabled=false",
+            "--config", "skills.include_instructions=false", "--config", "include_environment_context=false",
             "-m", model, "--config", f'model_reasoning_effort="{effort}"',
             "--output-schema", _SCHEMA_FILE, "--json", "--color", "never", "-",
         ]
@@ -43,7 +52,8 @@ class CodexCliAdapter(LlmAdapter):
     def _complete(self, system, messages, model, effort, timeout):
         prompt = system + "\n" + TRANSCRIPT_NOTE + "\n\n" + render_transcript(messages)
         result = run_process(self._command(model, effort), input_text=prompt, timeout=timeout,
-                             files={_SCHEMA_FILE: json.dumps(OUTPUT_SCHEMA)}, cancel=self.call_cancel)
+                             files={_SCHEMA_FILE: json.dumps(OUTPUT_SCHEMA), _INSTRUCTIONS_FILE: _INSTRUCTIONS},
+                             cancel=self.call_cancel)
         return self._content(result)
 
     @staticmethod

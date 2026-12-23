@@ -29,7 +29,7 @@ def src(tmp_path):
 
 def make(tmp_path, fake, **kwargs):
     kwargs.setdefault("timeout", 5)
-    kwargs.setdefault("admin_timeout", 2)
+    kwargs.setdefault("admin_timeout", 10)
     fake.configure(ledger=str(tmp_path / "state" / "sandbox-ledger.jsonl"))
     return sb.DockerSandbox(IMAGE, PROGRAMS, tmp_path / "state", docker=str(fake.path), **kwargs)
 

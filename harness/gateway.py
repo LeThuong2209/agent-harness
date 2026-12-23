@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from types import MappingProxyType
 from harness import checkpoint, snapshot
 from harness.approvals import ApprovalError, TicketStatus, args_hash
 from harness.auditlog import AuditLogError
@@ -78,17 +79,22 @@ class Run:
     command: tuple
     exit_code: int | None
     include: tuple
-    files: dict
+    files: MappingProxyType
     error: str | None = None
+    role: Role | None = None
 
 @dataclass(frozen=True)
 class Review:
-    """Thay đổi của một bản nháp, đúng như chủ dự án được xem. `files`: (Change, nội dung cũ, nội dung mới)."""
+    """Thay đổi của một bản nháp, đúng như chủ dự án được xem. `files`: (Change, nội dung cũ, nội dung mới).
+
+    `verified`: lần chạy gần nhất của Verifier trên đúng bản này thoát 0; None nếu policy không có Verifier.
+    """
     task_id: str
     draft: object
     digest: str
     files: tuple
     runs: tuple
+    verified: bool | None = None
 
 @dataclass(frozen=True)
 class Applied:
@@ -96,6 +102,7 @@ class Applied:
     files: int
     passed: bool
     cleaned: bool
+    verified: bool | None = None
 
 @dataclass(frozen=True)
 class Discarded:
@@ -414,6 +421,12 @@ class ToolGateway:
         """Lệnh gần nhất trên đúng bản này thoát 0. Không có nghĩa là cả bộ test đã đạt."""
         return bool(runs) and runs[-1].exit_code == 0
 
+    def _verified(self, runs):
+        """Như `_passed` nhưng chỉ xét các lần chạy của Verifier; None nếu policy không có role đó."""
+        if Role.VERIFIER not in self._policy.roles:
+            return None
+        return self._passed([run for run in runs if run.role is Role.VERIFIER])
+
     def changes(self, task_id):
         """Mọi thay đổi của bản nháp. Chỉ bản vừa trả về mới áp dụng được."""
         with self._owner() as root_fd:
@@ -427,7 +440,7 @@ class ToolGateway:
                 runs = self._matching_runs(draft, diff)
             os.close(open_work(root_fd, draft))
             self._reviewed[task_id] = (diff.hash, self._passed(runs))
-            return Review(task_id, draft, diff.hash, files, runs)
+            return Review(task_id, draft, diff.hash, files, runs, self._verified(runs))
 
     def apply_changes(self, task_id, digest, by):
         """Đưa đúng bản đã xem vào workspace chính qua một checkpoint, rồi đóng bản nháp. Mỗi lần xem chỉ dùng được một lần."""
@@ -442,7 +455,8 @@ class ToolGateway:
                 diff = self._diff(draft)
                 if diff.hash != digest:
                     raise GatewayError("draft_changed", "the draft changed since it was reviewed")
-                passed = self._passed(self._matching_runs(draft, diff))
+                runs = self._matching_runs(draft, diff)
+                passed, verified = self._passed(runs), self._verified(runs)
                 if seen_passed and not passed:
                     raise GatewayError("runs_changed", "a later command did not pass")
                 base = {"task_id": task_id, "draft": draft.id, "diff": digest, "files": len(diff.changes), "passed": passed, "by": by}
@@ -451,7 +465,7 @@ class ToolGateway:
                 self._append("apply_started", base)
                 made = self._apply(root_fd, work_fd, draft, diff, base)
             self._close("applied", {**base, "checkpoint": made}, effect=True)
-            return Applied(made, len(diff.changes), passed, self._drop_draft(root_fd, draft))
+            return Applied(made, len(diff.changes), passed, self._drop_draft(root_fd, draft), verified)
 
     def _apply(self, root_fd, work_fd, draft, diff, base):
         by_path = {change.path: change for change in diff.changes}
@@ -796,7 +810,7 @@ class ToolGateway:
             # Cả lần không chạy xong cũng được nhớ, để kết quả xanh cũ không che nó.
             role = self._policy.roles[context.role]
             self._runs.setdefault(context.task_id, deque(maxlen=_MAX_RUNS)).append(
-                Run(tuple(action.args["command"]), None if error else result.exit_code, tuple(role.fs_read), seen, error))
+                Run(tuple(action.args["command"]), None if error else result.exit_code, tuple(role.fs_read), MappingProxyType(seen), error, context.role))
         if error:
             if error in ("unsafe_path", "root_changed", "sandbox_unavailable", "cleanup_pending") and not warned:
                 alerts.add(error)

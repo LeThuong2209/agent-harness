@@ -96,6 +96,9 @@ class FakeBus:
     def take_call_stops(self):
         return []
 
+    def take_hop_stops(self):
+        return []
+
     def task_calls(self):
         return []
 

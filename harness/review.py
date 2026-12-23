@@ -11,6 +11,7 @@ MAX_FILE_LINES = 2000
 MAX_LINE_CHARS = 2000
 _PREFIX = "  | "
 _ESCAPED = "  |!"
+_TESTS = "workspace/tests/"
 
 def _mode(value):
     return f"{value:04o}"
@@ -44,6 +45,10 @@ def _title(change):
     elif change.new_mode is not None and change.new_mode != change.old_mode:
         mode = f"mode={_mode(change.old_mode)}->{_mode(change.new_mode)} "
     return f"{change.kind} {mode}{'path!=' if escaped else 'path='}{path}"
+
+def is_test(path):
+    """Tệp trong thư mục test. Không phân biệt hoa thường, vì hệ thống file của macOS cũng vậy."""
+    return path.casefold().startswith(_TESTS)
 
 def is_escaped(line):
     return line.startswith(_ESCAPED)
