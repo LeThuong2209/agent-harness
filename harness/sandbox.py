@@ -41,6 +41,7 @@ _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 _DOCKER_HOST = re.compile(r"unix://(/[A-Za-z0-9_./+-]*)")
 _MISSING = b"error: no such object: "
+_UNKNOWN_HOST = object()
 _POLL = 0.02
 _CHUNK = 4096
 
@@ -58,6 +59,13 @@ class SandboxResult:
     output: str
     oom_killed: bool
     duration: float
+
+@dataclass(frozen=True)
+class PendingEntries:
+    """Tên các container chờ dọn, chia theo endpoint Docker so với sandbox đang hỏi."""
+    same: tuple
+    other: tuple
+    unknown: tuple
 
 class _Stop(Exception):
     """Dừng giữa chừng; `abnormal` nghĩa là container có thể còn chạy, `interrupted` là `create` bị ngắt."""
@@ -105,7 +113,7 @@ def check_docker_host(value):
     match = _DOCKER_HOST.fullmatch(value) if isinstance(value, str) else None
     path = match.group(1) if match else ""
     parts = path.split("/")[1:]
-    if not path or "" in parts or ".." in parts:
+    if not path or any(part in ("", ".", "..") for part in parts):
         _fail("bad_config", "docker_host must be a clean absolute unix socket address")
     return path
 
@@ -209,7 +217,7 @@ class DockerSandbox:
         return self._state / "sandbox-ledger.jsonl"
 
     def _append(self, name, state):
-        line = json.dumps({"name": name, "run": self.run_id, "state": state}, sort_keys=True) + "\n"
+        line = json.dumps({"name": name, "run": self.run_id, "state": state, "host": self._docker_host}, sort_keys=True) + "\n"
         data = b"\n" + line.encode("utf-8")
         try:
             fd = os.open(self._ledger_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -234,7 +242,8 @@ class DockerSandbox:
         for line in text.splitlines():
             try:
                 item = json.loads(line)
-                entries[item["name"]] = {"run": item["run"], "state": item["state"]}
+                # Thiếu `host` thì không đoán: khác mọi endpoint nên `recover` không đụng tới.
+                entries[item["name"]] = {"run": item["run"], "state": item["state"], "host": item.get("host", _UNKNOWN_HOST)}
             except (ValueError, KeyError, TypeError):
                 continue
         return entries
@@ -242,6 +251,21 @@ class DockerSandbox:
     def pending(self):
         """Tên các container đã tạo (hoặc đang tạo) mà chưa xác nhận được là đã mất."""
         return [name for name, entry in self._entries().items() if entry["state"] == "creating"]
+
+    def pending_by_endpoint(self):
+        """Chia các mục chờ dọn theo endpoint; chỉ đọc sổ, không gọi Docker và không cần khóa."""
+        same, other, unknown = [], [], []
+        for name, entry in self._entries().items():
+            if entry["state"] != "creating":
+                continue
+            host = entry["host"]
+            if host is not None and not isinstance(host, str):
+                unknown.append(name)
+            elif host == self._docker_host:
+                same.append(name)
+            else:
+                other.append(name)
+        return PendingEntries(tuple(sorted(same)), tuple(sorted(other)), tuple(sorted(unknown)))
 
     @contextlib.contextmanager
     def _locked(self):
@@ -304,12 +328,15 @@ class DockerSandbox:
             return "gone", None
         return "unknown", None
 
-    def check_backend(self):
-        if self._backend_ok:
-            return
+    def _check_daemon(self):
         code, _, _ = self._admin(["info"])
         if code != 0:
             _fail("sandbox_unavailable", "the docker daemon is not available")
+
+    def check_backend(self):
+        if self._backend_ok:
+            return
+        self._check_daemon()
         code, out, _ = self._admin(["image", "inspect", self._image])
         if code != 0:
             _fail("sandbox_unavailable", "the sandbox image is not available")
@@ -340,7 +367,10 @@ class DockerSandbox:
         with self._locked() as held:
             if not held:
                 _fail("busy", "another run is in progress")
-            if self.pending():
+            waiting = self.pending_by_endpoint()
+            if waiting.other or waiting.unknown:
+                _fail("cleanup_pending", "a container from an earlier run belongs to another or an unknown docker endpoint")
+            if waiting.same:
                 _fail("cleanup_pending", "a container from an earlier run is not confirmed removed")
             self.check_backend()
             return self._execute(self._programs[program], list(args), source, cancel)
@@ -492,16 +522,21 @@ class DockerSandbox:
 
     # ---------- dọn sau sự cố ----------
 
-    def recover(self):
-        """Dọn các container bỏ dở trong sổ, chỉ khi không có lần chạy nào đang sống và nhãn chủ sở hữu khớp."""
+    def recover(self, *, include_unknown=False):
+        """Dọn các container bỏ dở trong sổ, chỉ khi nhãn chủ sở hữu khớp; đang có lần chạy khác thì ném `busy`.
+
+        Mục của endpoint Docker khác giữ nguyên và không được hỏi: daemon này không biết container đó nên sẽ báo nhầm là đã mất.
+        Mục không rõ endpoint chỉ được xử lý khi `include_unknown` (chủ dự án xác nhận). Không cần image, chỉ cần daemon.
+        """
         with self._locked() as held:
             if not held:
-                return []
+                _fail("busy", "another run is in progress")
             entries = self._entries()
-            names = [name for name, entry in entries.items() if entry["state"] == "creating"]
+            waiting = self.pending_by_endpoint()
+            names = [*waiting.same, *(waiting.unknown if include_unknown else ())]
             if not names:
                 return []
-            self.check_backend()
+            self._check_daemon()
             resolved = []
             for name in names:
                 kind, data = self._inspect(name)

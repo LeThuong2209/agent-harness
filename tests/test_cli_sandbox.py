@@ -540,6 +540,7 @@ def test_c3_socket_path_in_a_forbidden_zone_is_allowed(env):
 @pytest.mark.parametrize("value", [
     None, False, True, 42, [], {}, "", "unix://", "unix:///", "unix:/a", "unix://host/a", "unix:////a",
     "unix:///a//b", "unix:///a/../b", "unix:///..", "unix:///a/", "UNIX:///a", "tcp://localhost:2375",
+    "unix:///a/.", "unix:///./a", "unix:///a/./b",
     "ssh://host", "/tmp/docker.sock", "unix:///a b", "unix:///a?b", "unix:///a#b", "unix:///a%2Fb",
     "unix:///é", "unix:///a\n", "unix:///a\x00b", "unix:///a\\b", "unix:///a:b",
 ])

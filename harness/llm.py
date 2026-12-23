@@ -206,6 +206,7 @@ def _count(value):
 
 class LlmAdapter(AgentAdapter):
     """Khung chung: ngân sách số lần gọi, ngắt mạch, lịch sử, log mỗi lần gọi. Lớp con cài `_complete`."""
+    batch_chars = DEFAULT_HISTORY_CHARS
 
     def __init__(self, *, agent_id, role, kind, model, effort, actions, log, max_calls=DEFAULT_MAX_CALLS,
                  timeout=DEFAULT_TIMEOUT, history_chars=DEFAULT_HISTORY_CHARS, max_failures=DEFAULT_MAX_FAILURES,
@@ -298,6 +299,9 @@ class LlmAdapter(AgentAdapter):
         """Lớp con cài nếu cần cắt một lần gọi đang chặn (đóng kết nối...). Cờ đã được đặt trước khi gọi."""
 
     def receive(self, message, context):
+        return self.receive_many([message], context)
+
+    def receive_many(self, messages, context):
         turn = getattr(context, "cancel", None)
         refusal = "bad_config" if turn is not None and not isinstance(turn, threading.Event) else self._refusal()
         if refusal is None and turn is not None and turn.is_set():
@@ -306,9 +310,10 @@ class LlmAdapter(AgentAdapter):
             self._record(context, called=False, ok=False, code=refusal, duration=0, prompt=0, output=0, tokens=(None, None))
             raise AdapterError(refusal, "the call was refused")
         system = build_system_prompt(self._role, self._actions, context.peers)
-        user = render_message(message, context)
-        messages = self._history.messages(context.task_id) + [{"role": "user", "content": user}]
-        prompt_chars = len(system) + sum(len(m["content"]) for m in messages)
+        # Mỗi tin giữ tiêu đề và khung UNTRUSTED (token riêng) của nó.
+        user = "\n\n".join(render_message(message, context) for message in messages)
+        prompt = self._history.messages(context.task_id) + [{"role": "user", "content": user}]
+        prompt_chars = len(system) + sum(len(m["content"]) for m in prompt)
         self._calls += 1
         started = self._clock()
         reply, outputs, error = None, None, None
@@ -318,7 +323,7 @@ class LlmAdapter(AgentAdapter):
         if turn is not None:
             threading.Thread(target=self._watch_turn, args=(turn, finished), daemon=True).start()
         try:
-            reply = self._complete(system, messages, self._model, self._effort, self._timeout)
+            reply = self._complete(system, prompt, self._model, self._effort, self._timeout)
             if isinstance(reply, Completion):
                 tokens = (_count(reply.input_tokens), _count(reply.output_tokens))
                 reply = reply.text

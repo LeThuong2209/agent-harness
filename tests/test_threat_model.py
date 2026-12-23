@@ -1048,7 +1048,7 @@ def test_sandbox_recovery_never_removes_another_live_run(sandbox_case):
             wait_for_fake(fake, "start", running)
             name, = fake.containers()
             recovery = executor.submit(second.recover)
-            assert recovery.result(timeout=5) == []
+            sandbox_error("busy", recovery.result, timeout=5)
             assert fake.containers() == [name]
             assert not running.done()
             assert not {"kill", "rm"}.intersection(fake.subcommands())

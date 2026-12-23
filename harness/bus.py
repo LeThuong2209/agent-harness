@@ -313,7 +313,7 @@ class Bus:
         return steps
 
     def step(self):
-        """Giao đúng một tin (bỏ qua tin đang bị giữ); trả về 0 hoặc 1. Không ghi `max_steps_reached`:
+        """Giao đúng một tin, hoặc một nhóm tin kết quả gom chung (bỏ qua tin đang bị giữ); trả về 0 hoặc 1. Không ghi `max_steps_reached`:
         người gọi (console) chủ động đi từng bước để xen lệnh của chủ dự án vào giữa."""
         return self._drain(1)
 
@@ -326,13 +326,39 @@ class Bus:
                 self._held.append(message)
                 continue
             steps += 1
+            messages = [message, *self._take_results(message)]
             try:
-                self._deliver(message)
+                self._deliver(messages)
             except GatewayError:
                 # Chỉ lỗi log của Gateway lọt tới đây: giữ tin lại đầu hàng đợi, không để mất.
-                self._queue.appendleft(message)
+                self._queue.extendleft(reversed(messages))
                 raise
         return steps
+
+    def _take_results(self, first):
+        """Lấy khỏi hàng đợi các tin kết quả đi chung được với `first`: cùng agent, cùng task, vừa trần của adapter.
+
+        Dừng ở tin đầu tiên của agent này mà không gom được, nên agent luôn nhận tin theo đúng thứ tự.
+        """
+        limit = getattr(self._agents[first.to].adapter, "batch_chars", 0)
+        if not _is_int(limit) or limit < 1 or not self._is_result(first):
+            return []
+        taken, size = [], len(first.body)
+        for message in self._queue:
+            if message.to != first.to:
+                continue
+            size += len(message.body)
+            if not self._is_result(message) or message.task_id != first.task_id or size > limit:
+                break
+            taken.append(message)
+        if taken:
+            chosen = {message.id for message in taken}
+            self._queue = deque(message for message in self._queue if message.id not in chosen)
+        return taken
+
+    @staticmethod
+    def _is_result(message):
+        return message.from_ == HARNESS_ID and message.type is MessageType.RESULT
 
     # ---------- lệnh điều khiển của chủ dự án ----------
     # Agent không có đường nào gọi các hàm này: bus chỉ gọi adapter.receive.
@@ -472,6 +498,15 @@ class Bus:
         self._release()
         return total
 
+    def apply_changes(self, task_id, digest, by):
+        """Đưa thay đổi đã xem của task vào workspace chính. Task còn tin hay yêu cầu chờ duyệt thì từ chối."""
+        self._require_quiet(task_id)
+        return self._gateway.apply_changes(task_id, digest, by)
+
+    def discard_draft(self, task_id, by):
+        self._require_quiet(task_id)
+        return self._gateway.discard(task_id, by)
+
     def approve(self, action_id, by):
         """Duyệt một lần rồi chạy tiếp. Trả về `ToolResult`; kết quả cũng đi về agent."""
         return self._approve(action_id, by, rest=False)
@@ -493,6 +528,13 @@ class Bus:
         self._close_request(action_id, entry, "denied")
 
     # ---------- nội bộ ----------
+
+    def _require_quiet(self, task_id):
+        # Chạy giữa hai bước nên không có lượt nào đang mở; chỉ còn tin chưa giao và yêu cầu chờ duyệt.
+        if any(message.task_id == task_id for message in (*self._queue, *self._held)):
+            raise BusError("task_busy", "the task still has messages to deliver")
+        if any(self._waiting[action_id].task_id == task_id for action_id in self.pending_approvals()):
+            raise BusError("approval_waiting", "the task has a request waiting for approval")
 
     def _require_live_agent(self, agent_id):
         if agent_id not in self._agents:
@@ -607,18 +649,20 @@ class Bus:
             turn.reported = True
             self._alert("turn_cancelled", agent=agent_id, task_id=task_id)
 
-    def _deliver(self, message):
-        agent_id, task_id = message.to, message.task_id
+    def _deliver(self, messages):
+        agent_id, task_id = messages[0].to, messages[0].task_id
         turn = self._open_turn(agent_id, task_id)
         self._turn = turn
         try:
-            self._run_turn(message, turn)
+            self._run_turn(messages, turn)
         finally:
             self._turn = None
             self._close_turn(task_id, turn)
 
-    def _run_turn(self, message, turn):
-        agent_id, task_id = message.to, message.task_id
+    def _run_turn(self, messages, turn):
+        # Câu trả lời cho cả nhóm mang hop cao nhất trong nhóm: gom tin không được nới giới hạn hop.
+        parent = max(messages, key=lambda message: message.hop)
+        agent_id, task_id = parent.to, parent.task_id
         entry = self._agents[agent_id]
         if turn.cancelled():
             self._report_cancelled(agent_id, task_id, turn)
@@ -628,7 +672,10 @@ class Bus:
             tainted=task_id in self._tainted_tasks, peers=self._peers_of(agent_id), cancel=turn.event,
         )
         try:
-            outputs = entry.adapter.receive(message, context)
+            if len(messages) == 1:
+                outputs = entry.adapter.receive(parent, context)
+            else:
+                outputs = entry.adapter.receive_many(messages, context)
         except Exception as exc:
             if turn.cancelled():
                 self._report_cancelled(agent_id, task_id, turn)
@@ -643,7 +690,7 @@ class Bus:
             if self._turn_over(task_id, turn):
                 self._report_cancelled(agent_id, task_id, turn)
                 return
-            self._handle_output(agent_id, message, raw)
+            self._handle_output(agent_id, parent, raw)
         # Hủy đến sau output cuối: tin đã nhận và action đã chạy không thu hồi được; chỉ báo.
         self._report_cancelled(agent_id, task_id, turn)
 

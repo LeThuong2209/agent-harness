@@ -107,7 +107,7 @@ class Session:
 # ---------- chạy và thoát ----------
 
 def test_quit_exits_0_and_leaves_an_intact_log(env):
-    result = run_cli(*args_for(env), stdin="quit\n")
+    result = run_cli(*args_for(env), "--no-draft", stdin="quit\n")
     assert result.returncode == 0
     assert result.stderr == ""
     assert verify(env["log"]) > 0
@@ -149,7 +149,7 @@ def approve_the_pending_request(session):
     return line
 
 def test_a_request_can_be_approved_while_the_bus_is_running(env):
-    session = Session(args_for(env))
+    session = Session([*args_for(env), "--no-draft"])
     try:
         assert "agent=coder_1" in approve_the_pending_request(session)
         session.send("quit")
@@ -161,7 +161,7 @@ def test_a_request_can_be_approved_while_the_bus_is_running(env):
 
 def test_the_workspace_defaults_to_the_current_directory(env):
     session = Session(
-        ["run", POLICY, "--scenario", env["scenario"], "--log", env["log"]],
+        ["run", POLICY, "--scenario", env["scenario"], "--log", env["log"], "--no-draft"],
         cwd=env["workspace"], env_extra={"PYTHONPATH": str(ROOT)},
     )
     try:
@@ -278,7 +278,7 @@ def model_args(env, *extra):
 def test_a_model_agent_runs_the_whole_loop(env, fake_ollama):
     ollama_scenario(env, fake_ollama.port)
     fake_ollama.queue(output_text(schema_action("fs.write", path=HELLO, content="print('hi')\n"), schema_message("lead_1", "report", "done")))
-    result = run_cli(*model_args(env), stdin="")
+    result = run_cli(*model_args(env, "--no-draft"), stdin="")
     assert result.returncode == 0
     assert (env["workspace"] / HELLO).read_text(encoding="utf-8") == "print('hi')\n"
     assert len(fake_ollama.chats()) == 2
@@ -398,7 +398,7 @@ def test_a_claude_cli_agent_runs_the_whole_loop(env, fake_claude):
     claude_scenario(env)
     fake_claude.queue(claude_ok(schema_action("fs.write", path=HELLO, content="print('hi')\n"), schema_message("lead_1", "report", "done")))
     fake_claude.queue()
-    result = run_cli(*model_args(env), stdin="", env_extra=with_claude_first(fake_claude))
+    result = run_cli(*model_args(env, "--no-draft"), stdin="", env_extra=with_claude_first(fake_claude))
     assert result.returncode == 0
     assert (env["workspace"] / HELLO).read_text(encoding="utf-8") == "print('hi')\n"
     assert len(fake_claude.calls()) == 2

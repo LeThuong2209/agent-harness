@@ -1,4 +1,5 @@
 import base64
+import fcntl
 import json
 import math
 import os
@@ -460,7 +461,14 @@ def test_a_cancel_during_the_run_kills_and_removes_the_container(tmp_path, fake,
 def test_a_cancelled_run_keeps_the_output_it_had_already_produced(tmp_path, fake, src):
     fake.configure(start_mode="hang", stdout_b64=b64(b"partial"))
     event = threading.Event()
-    threading.Timer(0.6, event.set).start()
+
+    def cancel_after_output():
+        # Đếm từ lúc `start` đã chạy, không từ lúc gọi `run`: các lệnh Docker giả trước đó có thể khởi động chậm.
+        wait_for(fake, "start", limit=15)
+        time.sleep(1)
+        event.set()
+
+    threading.Thread(target=cancel_after_output).start()
     error = refuse("cancelled", make(tmp_path, fake, timeout=30).run, "pytest", [], src, cancel=event)
     assert error.output == "partial"
 
@@ -506,8 +514,8 @@ def test_a_kill_that_fails_is_harmless_when_the_removal_is_confirmed(tmp_path, f
 def test_a_kill_that_hangs_does_not_block_the_removal(tmp_path, fake, src):
     fake.configure(start_mode="hang", kill_hang=True)
     started = time.monotonic()
-    refuse("timeout", make(tmp_path, fake, timeout=0.4, admin_timeout=0.4).run, "pytest", [], src)
-    assert time.monotonic() - started < 10 and "rm" in fake.subcommands()
+    refuse("timeout", make(tmp_path, fake, timeout=0.4, admin_timeout=3).run, "pytest", [], src)
+    assert time.monotonic() - started < 15 and "rm" in fake.subcommands()
 
 def test_a_container_that_cannot_be_removed_is_cleanup_pending(tmp_path, fake, src):
     fake.configure(start_mode="hang", rm_noop=True)
@@ -629,13 +637,13 @@ def test_a_second_sandbox_on_the_same_state_dir_is_busy_while_a_run_is_in_progre
     thread.join()
     assert [error.code for error in errors] == ["timeout"]
 
-def test_recover_does_nothing_while_another_sandbox_is_running(tmp_path, fake, src):
+def test_recover_is_busy_and_does_nothing_while_another_sandbox_is_running(tmp_path, fake, src):
     fake.configure(start_mode="hang")
     errors = []
     thread = run_in_thread(make(tmp_path, fake, timeout=1.5), src, errors)
     wait_for(fake, "start")
     before = len(fake.calls())
-    assert make(tmp_path, fake).recover() == []
+    refuse("busy", make(tmp_path, fake).recover)
     assert not any(argv[0] in ("kill", "rm") for argv in fake.argvs()[before:])
     thread.join()
 
@@ -911,13 +919,14 @@ def make_host(tmp_path, fake, host=HOST, **kwargs):
 
 @pytest.mark.parametrize("host", [
     HOST, "unix:///var/run/docker.sock", "unix:///Users/someone/.docker/run/docker.sock", "unix:///a", "unix:///a/b-c_d.e+f/s.sock",
+    "unix:///.a/b./c..d/...",
 ])
 def test_a_unix_socket_host_is_accepted(tmp_path, fake, host):
     assert sb.DockerSandbox(IMAGE, PROGRAMS, tmp_path / "state", docker=str(fake.path), docker_host=host)
 
 @pytest.mark.parametrize("host", [
     5, b"unix:///a", [], "", "unix://", "unix:///", "/var/run/docker.sock", "tcp://127.0.0.1:2375", "ssh://user@host", "UNIX:///a",
-    "unix://a", "unix://host/a", "unix:////a", "unix:///a//b", "unix:///a/", "unix:///a/..", "unix:///a/../b", "unix:///a?x=1",
+    "unix://a", "unix://host/a", "unix:////a", "unix:///a//b", "unix:///a/", "unix:///a/..", "unix:///a/../b", "unix:///a/.", "unix:///./a", "unix:///a/./b", "unix:///a?x=1",
     "unix:///a#f", "unix:///a%2Fb", "unix:///a b", "unix:///a\n", "unix:///a\x00", " unix:///a", "unix:///a ", "unix:///é",
 ])
 def test_a_docker_host_that_is_not_a_clean_absolute_unix_socket_is_a_bad_config(tmp_path, fake, host):
@@ -1046,6 +1055,7 @@ def test_strays_lists_a_labelled_container_that_the_ledger_does_not_know(tmp_pat
 # Container tạo ở daemon này mà hỏi daemon khác thì sẽ "không có", nên mục khác endpoint phải giữ pending và không được hỏi.
 
 OTHER_HOST = "unix:///tmp/harness-c3/other.sock"
+OTHER_ENDPOINT = "a container from an earlier run belongs to another or an unknown docker endpoint"
 HOST_CHANGES = [(HOST, OTHER_HOST), (HOST, None), (None, HOST)]
 
 def leave_pending(tmp_path, fake, src, host):
@@ -1101,14 +1111,18 @@ def test_recover_resolves_only_the_entries_of_its_own_endpoint(tmp_path, fake):
     assert box.recover() == ["harness-sbx-b"]
     assert box.pending() == ["harness-sbx-a", "harness-sbx-c"] and fake.containers() == ["harness-sbx-a", "harness-sbx-c"]
 
-def test_an_old_ledger_line_without_an_endpoint_means_the_default_one(tmp_path, fake):
+@pytest.mark.parametrize("host", [HOST, None])
+def test_a_ledger_line_without_an_endpoint_is_never_guessed_and_stays_pending(tmp_path, fake, host):
     seed_pending(tmp_path, fake, [("harness-sbx-a", {})])
-    assert make(tmp_path, fake).recover() == ["harness-sbx-a"]
-
-def test_an_old_ledger_line_without_an_endpoint_is_kept_when_a_host_is_configured(tmp_path, fake):
-    seed_pending(tmp_path, fake, [("harness-sbx-a", {})])
-    box = make(tmp_path, fake, docker_host=HOST)
+    box = make(tmp_path, fake, docker_host=host)
     assert box.recover() == [] and box.pending() == ["harness-sbx-a"]
+    assert fake.calls() == [] and fake.containers() == ["harness-sbx-a"]
+
+@pytest.mark.parametrize("host", [HOST, None])
+def test_a_run_is_refused_while_an_entry_without_an_endpoint_is_pending(tmp_path, fake, src, host):
+    seed_pending(tmp_path, fake, [("harness-sbx-a", {})])
+    error = refuse("cleanup_pending", make(tmp_path, fake, docker_host=host).run, "pytest", [], src)
+    assert error.detail == OTHER_ENDPOINT and fake.calls() == []
 
 @pytest.mark.parametrize("value", [5, False, "", [], {}])
 def test_a_ledger_line_with_a_malformed_endpoint_stays_pending(tmp_path, fake, value):
@@ -1121,10 +1135,117 @@ def test_a_run_is_refused_while_an_entry_of_another_endpoint_is_pending_and_says
     leave_pending(tmp_path, fake, src, old)
     before = len(fake.calls())
     error = refuse("cleanup_pending", make(tmp_path, fake, docker_host=new).run, "pytest", [], src)
-    assert error.detail == "a container from an earlier run belongs to another docker endpoint"
+    assert error.detail == OTHER_ENDPOINT
     assert len(fake.calls()) == before
 
 def test_a_run_refused_for_an_entry_of_the_same_endpoint_keeps_the_usual_reason(tmp_path, fake, src):
     leave_pending(tmp_path, fake, src, HOST)
     error = refuse("cleanup_pending", make(tmp_path, fake, docker_host=HOST).run, "pytest", [], src)
     assert error.detail == "a container from an earlier run is not confirmed removed"
+
+def test_recover_leaves_entries_that_are_already_removed_alone(tmp_path, fake, src):
+    box, _ = run_ok(tmp_path, fake, src, docker_host=HOST)
+    before = len(fake.calls())
+    assert [line["state"] for line in ledger_lines(tmp_path)] == ["creating", "removed"]
+    assert box.recover() == [] and len(fake.calls()) == before
+
+def test_one_entry_of_another_endpoint_among_others_is_enough_for_the_endpoint_reason(tmp_path, fake, src):
+    seed_pending(tmp_path, fake, [("harness-sbx-a", {"host": HOST}), ("harness-sbx-b", {"host": OTHER_HOST})])
+    error = refuse("cleanup_pending", make(tmp_path, fake, docker_host=HOST).run, "pytest", [], src)
+    assert error.detail == OTHER_ENDPOINT
+
+# ---------- `pending_by_endpoint` và `recover` cho lệnh của chủ dự án ----------
+
+def hold_lock(tmp_path):
+    """Giữ khóa như một lần chạy đang sống ở tiến trình khác; đóng tệp trả về để nhả."""
+    handle = open(tmp_path / "state" / "sandbox.lock", "w", encoding="utf-8")
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return handle
+
+MIXED = [("harness-sbx-d", {}), ("harness-sbx-c", {"host": 5}), ("harness-sbx-b", {"host": HOST}), ("harness-sbx-a", {"host": HOST}),
+         ("harness-sbx-f", {"host": OTHER_HOST}), ("harness-sbx-e", {"host": None})]
+
+def groups(box):
+    entries = box.pending_by_endpoint()
+    return entries.same, entries.other, entries.unknown
+
+def test_pending_entries_are_grouped_by_endpoint_and_sorted(tmp_path, fake):
+    seed_pending(tmp_path, fake, MIXED)
+    assert groups(make(tmp_path, fake, docker_host=HOST)) == (
+        ("harness-sbx-a", "harness-sbx-b"), ("harness-sbx-e", "harness-sbx-f"), ("harness-sbx-c", "harness-sbx-d"))
+
+def test_without_a_host_the_null_entries_are_the_same_endpoint(tmp_path, fake):
+    seed_pending(tmp_path, fake, MIXED)
+    assert groups(make(tmp_path, fake)) == (
+        ("harness-sbx-e",), ("harness-sbx-a", "harness-sbx-b", "harness-sbx-f"), ("harness-sbx-c", "harness-sbx-d"))
+
+def test_grouping_never_calls_docker_and_works_while_a_run_holds_the_lock(tmp_path, fake):
+    seed_pending(tmp_path, fake, MIXED)
+    box = make(tmp_path, fake, docker_host=HOST)
+    with hold_lock(tmp_path):
+        assert len(box.pending_by_endpoint().same) == 2
+    assert fake.calls() == []
+
+def test_removed_entries_are_in_no_group(tmp_path, fake, src):
+    box, _ = run_ok(tmp_path, fake, src)
+    assert groups(box) == ((), (), ())
+
+def test_the_groups_of_a_new_ledger_are_empty(tmp_path, fake):
+    assert groups(make(tmp_path, fake)) == ((), (), ())
+
+def test_recover_while_a_run_holds_the_lock_is_busy_and_touches_nothing(tmp_path, fake):
+    seed_pending(tmp_path, fake, [("harness-sbx-a", {"host": None})])
+    box = make(tmp_path, fake)
+    with hold_lock(tmp_path):
+        refuse("busy", box.recover)
+        refuse("busy", box.recover, include_unknown=True)
+    assert fake.calls() == [] and box.pending() == ["harness-sbx-a"]
+
+def test_recover_works_without_the_sandbox_image(tmp_path, fake):
+    seed_pending(tmp_path, fake, [("harness-sbx-a", {"host": None})])
+    fake.configure(image_missing=True)
+    assert make(tmp_path, fake).recover() == ["harness-sbx-a"]
+
+def test_a_recover_without_the_image_does_not_make_the_next_run_skip_the_image_check(tmp_path, fake, src):
+    seed_pending(tmp_path, fake, [("harness-sbx-a", {"host": None})])
+    fake.configure(image_missing=True)
+    box = make(tmp_path, fake)
+    assert box.recover() == ["harness-sbx-a"]
+    refuse("sandbox_unavailable", box.run, "pytest", [], src)
+    assert "create" not in fake.subcommands()
+
+def test_recover_without_a_daemon_is_unavailable_and_keeps_the_entry(tmp_path, fake):
+    seed_pending(tmp_path, fake, [("harness-sbx-a", {"host": None})])
+    fake.configure(info_exit=1)
+    box = make(tmp_path, fake)
+    refuse("sandbox_unavailable", box.recover)
+    assert fake.subcommands() == ["info"] and box.pending() == ["harness-sbx-a"]
+
+@pytest.mark.parametrize("extra", [{}, {"host": 5}, {"host": False}, {"host": []}])
+def test_recover_takes_unknown_entries_only_when_asked(tmp_path, fake, extra):
+    seed_pending(tmp_path, fake, [("harness-sbx-a", extra)])
+    box = make(tmp_path, fake, docker_host=HOST)
+    assert box.recover() == [] and box.pending() == ["harness-sbx-a"]
+    assert box.recover(include_unknown=True) == ["harness-sbx-a"]
+    assert box.pending() == [] and fake.containers() == []
+
+def test_including_unknown_entries_still_leaves_the_other_endpoints_alone(tmp_path, fake):
+    seed_pending(tmp_path, fake, MIXED)
+    box = make(tmp_path, fake, docker_host=HOST)
+    assert sorted(box.recover(include_unknown=True)) == ["harness-sbx-a", "harness-sbx-b", "harness-sbx-c", "harness-sbx-d"]
+    assert groups(box) == ((), ("harness-sbx-e", "harness-sbx-f"), ())
+    assert fake.containers() == ["harness-sbx-e", "harness-sbx-f"]
+
+@pytest.mark.parametrize("label", [{"label_run": "r2"}, {"label_sandbox": "0"}])
+def test_including_unknown_entries_still_requires_the_owner_labels(tmp_path, fake, label):
+    seed_pending(tmp_path, fake, [("harness-sbx-a", {})])
+    fake.configure(**label)
+    box = make(tmp_path, fake)
+    assert box.recover(include_unknown=True) == [] and box.pending() == ["harness-sbx-a"]
+    assert fake.containers() == ["harness-sbx-a"] and "rm" not in fake.subcommands()
+
+def test_include_unknown_must_be_given_by_name(tmp_path, fake):
+    seed_pending(tmp_path, fake, [("harness-sbx-a", {})])
+    with pytest.raises(TypeError):
+        make(tmp_path, fake).recover(True)
+    assert fake.calls() == []

@@ -9,12 +9,14 @@ import json
 import os
 import queue
 import re
+import shlex
 import stat
 import threading
 from dataclasses import dataclass, field
 import yaml
 from harness.approvals import ApprovalError
 from harness.auditlog import AuditLogError
+from harness.checkpoint import CheckpointError
 from harness.bus import ALL_ID, HARNESS_ID, HUMAN_ID, MAX_TASK_SECONDS
 from harness.gateway import GatewayError
 from harness.llm import DEFAULT_MAX_CALLS, DEFAULT_TIMEOUT, EFFORTS, AdapterError, LlmAdapter, check_effort, check_model
@@ -25,12 +27,14 @@ from harness.codex_cli import CodexCliAdapter
 from harness.policy import _StrictLoader
 from harness.roles import Role
 from harness.schema import MAX_BODY_CHARS, MessageType
+from harness.review import exact, is_escaped, render
+from harness.text import MAX_SHOW, sanitize
 
 MAX_LINE = 200
-MAX_SHOW = 200
 MAX_SCENARIO_BYTES = 1_000_000
 _IDENT = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _COUNT = re.compile(r"[0-9]+")
+_HASH = re.compile(r"[0-9a-f]{64}")
 _ROLES = frozenset(role.value for role in Role)
 _KINDS = frozenset({"mock", "ollama", "claude-cli", "codex-cli"})
 _MODEL_TOKEN = re.compile(r"[A-Za-z0-9._:-]{1,64}")
@@ -52,6 +56,13 @@ _COMMANDS = {
     "extend": (("id", "count"), "extend <task> <giây>: gia hạn thời gian cho task đã hết giờ"),
     "resume-task": (("id", "count"), "resume-task <task> <n>: nới giới hạn hop thêm n"),
     "raise-budget": (("role", "id", "count"), "raise-budget <role> <task> <n>: nới ngân sách tool thêm n"),
+    "changes": (("id",), "changes <task>: xem mọi thay đổi trong bản nháp của task và hash để áp dụng"),
+    "apply": (("id", "hash"), "apply <task> <hash>: đưa đúng bản vừa xem vào workspace chính, một lần"),
+    "discard": (("id",), "discard <task>: xóa bản nháp của task (hoặc bản nháp cùng tên của phiên cũ)"),
+    "checkpoints": ((), "checkpoints: các lần đã áp dụng, trạng thái và dung lượng"),
+    "rollback": (("id",), "rollback <checkpoint>: đưa các tệp của lần áp dụng đó về bản cũ"),
+    "rollback-task": (("id",), "rollback-task <task>: rollback mọi lần áp dụng của task, mới trước"),
+    "drop-checkpoint": (("id",), "drop-checkpoint <checkpoint>: xóa hẳn checkpoint; sau đó không rollback được lần đó"),
     "pending": ((), "pending: liệt kê yêu cầu đang chờ duyệt"),
     "state": (("id",), "state <task>: trạng thái task"),
     "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: xem hoặc đổi model của agent (từ lần gọi kế tiếp)"),
@@ -115,6 +126,8 @@ def _argument(kind, token, position):
         return token
     if kind == "text":
         return token
+    if kind == "hash" and _HASH.fullmatch(token):
+        return token
     if kind == "role" and token in _ROLES:
         return token
     if kind == "count" and _COUNT.fullmatch(token) and int(token) >= 1:
@@ -124,30 +137,6 @@ def _argument(kind, token, position):
     if kind == "effort" and (token in EFFORTS or token == "ultra"):
         return token
     raise ConsoleError("bad_arguments", f"argument {position} is not valid")
-
-def _escape(char):
-    if char.isprintable():
-        return char
-    code = ord(char)
-    if code <= 0xFF:
-        return f"\\x{code:02x}"
-    if code <= 0xFFFF:
-        return f"\\u{code:04x}"
-    return f"\\U{code:08x}"
-
-def sanitize(text, limit=MAX_SHOW):
-    """Chữ an toàn để in ra terminal: ký tự không in được bị escape, quá dài thì cắt."""
-    if not isinstance(text, str):
-        return "<non-text>"
-    out, used = [], 0
-    for i, char in enumerate(text):
-        piece = _escape(char)
-        if used + len(piece) > limit:
-            out.append(f"...[+{len(text) - i}]")
-            break
-        out.append(piece)
-        used += len(piece)
-    return "".join(out)
 
 def render_args(args, limit=MAX_SHOW):
     try:
@@ -404,6 +393,15 @@ def _skip_rest_of_line(stream):
 
 # ---------- console ----------
 
+def error_lines(exc):
+    """Mã lỗi, rồi các tệp hoặc checkpoint liên quan. Không bao giờ in thông báo gốc của lỗi."""
+    code = getattr(exc, "code", None)
+    lines = [f"error {code}" if isinstance(code, str) and _IDENT.fullmatch(code) else "error internal"]
+    if isinstance(exc, CheckpointError):
+        lines += ["  " + exact(path)[0] for path in exc.paths]
+        lines += [f"  roll back or drop {name} first" for name in exc.checkpoints]
+    return lines
+
 class Console:
     def __init__(self, bus, gateway, log, out, adapters=None, turns=None):
         self._bus = bus
@@ -441,8 +439,8 @@ class Console:
             self._say(f"error {exc.code}")
         except ValueError as exc:
             # BusError mang `code`; ValueError khác là lỗi bất ngờ.
-            code = getattr(exc, "code", None)
-            self._say(f"error {code}" if isinstance(code, str) and _IDENT.fullmatch(code) else "error internal")
+            for text in error_lines(exc):
+                self._say(text)
         except Exception:
             self._say("error internal")
         return True
@@ -529,7 +527,9 @@ class Console:
         try:
             self._log.append("control", {"command": "shutdown", "reason": reason})
         except (AuditLogError, OSError):
+            self._show_unapplied()
             return 1
+        self._show_unapplied()
         # Neo lấy từ trạng thái trong bộ nhớ của log, không đọc lại file; chỉ in khi dòng shutdown đã ghi xong.
         seq, digest = self._log.head
         try:
@@ -537,6 +537,18 @@ class Console:
         except (OSError, ValueError):
             pass
         return code
+
+    def _show_unapplied(self):
+        """Phiên sau chỉ bỏ được bản nháp của phiên này, nên lúc thoát phải nói rõ cái nào chưa áp dụng."""
+        try:
+            drafts = self._gateway.unapplied()
+            if drafts:
+                self._say(f"note: {len(drafts)} draft(s) not applied; a later session can only discard them")
+            for task_id, root in drafts:
+                self._say(f"  {task_id} {sanitize(str(root), 1000)}")
+        except Exception:
+            # Chỉ để nhắc: không được đổi mã thoát hay chặn dòng neo.
+            pass
 
     def _say(self, text):
         self._out.write(text + "\n")
@@ -570,6 +582,27 @@ class Console:
             self._say(f"ok raise-budget {args[0]} {args[1]} total={total}")
         elif name == "state":
             self._say(f"ok state {args[0]} {bus.task_state(args[0])}")
+        elif name == "changes":
+            self._changes(args[0])
+        elif name == "apply":
+            done = bus.apply_changes(args[0], args[1], HUMAN_ID)
+            self._say(f"ok apply {args[0]} checkpoint={done.checkpoint} files={done.files}")
+            if not done.passed:
+                self._say("warning: no passing run on the applied version")
+            self._warn_leftover(done.cleaned)
+        elif name == "discard":
+            done = bus.discard_draft(args[0], HUMAN_ID)
+            self._say(f"ok discard {args[0]} removed={done.removed}")
+            self._warn_leftover(done.cleaned)
+        elif name == "checkpoints":
+            self._checkpoints()
+        elif name == "rollback":
+            self._say(f"ok rollback {args[0]} files={self._gateway.rollback(args[0], HUMAN_ID)}")
+        elif name == "rollback-task":
+            self._rollback_task(args[0])
+        elif name == "drop-checkpoint":
+            self._gateway.drop_checkpoint(args[0], HUMAN_ID)
+            self._say(f"ok drop-checkpoint {args[0]}")
         elif name == "pending":
             self._pending()
         elif name == "model":
@@ -585,6 +618,58 @@ class Console:
         else:
             for _, text in _COMMANDS.values():
                 self._say(text)
+
+    def _warn_leftover(self, cleaned):
+        if not cleaned:
+            self._say("warning: some draft files could not be removed from .harness/drafts")
+
+    def _checkpoints(self):
+        items = self._gateway.checkpoints()
+        for item, size in items:
+            known = item.state != "damaged"
+            self._say(f"{item.id} task={sanitize(item.task_id) if known else '?'} files={len(item.changes) if known else '?'} "
+                      f"state={item.state} size={size}")
+        if not items:
+            self._say("no checkpoints")
+
+    def _rollback_task(self, task_id):
+        names = self._gateway.task_checkpoints(task_id)
+        if not names:
+            self._say(f"nothing to roll back in {task_id}")
+            return
+        for done, name in enumerate(names):
+            try:
+                files = self._gateway.rollback(name, HUMAN_ID)
+            except ValueError:
+                self._say(f"stopped at {name} done={done}/{len(names)}")
+                raise
+            self._say(f"ok rollback {name} files={files}")
+        self._say(f"ok rollback-task {task_id} done={len(names)}/{len(names)}")
+
+    def _changes(self, task_id):
+        review = self._gateway.changes(task_id)
+        if not review.files:
+            self._say(f"no changes in {task_id}")
+            return
+        hidden, escaped = 0, False
+        for change, old, new in review.files:
+            lines, partial = render(change, old, new)
+            hidden += partial
+            escaped = escaped or any(map(is_escaped, lines))
+            for line in lines:
+                self._say(line)
+        if escaped:
+            self._say("note: lines marked |! hold control characters, shown as \\x.. or \\u....; a real backslash there is doubled")
+        for run in review.runs:
+            outcome = f"exit={run.exit_code}" if run.error is None else f"failed={run.error}"
+            self._say(f"run on this version: {outcome} {sanitize(shlex.join(run.command))}")
+        if not review.runs:
+            self._say("warning: no command has run on this version")
+        if hidden:
+            draft = review.draft
+            self._say(f"warning: {hidden} file(s) not shown; new: {sanitize(str(draft.root), 1000)} "
+                      f"old: {sanitize(str(draft.store / draft.base_id / 'files'), 1000)}")
+        self._say(f"to apply: apply {task_id} {review.digest}")
 
     def _model(self, args):
         adapter, problem = _model_adapter(self._adapters, args[0])

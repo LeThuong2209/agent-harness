@@ -147,12 +147,18 @@ def test_the_adapter_can_be_used_again_after_a_turn_was_cancelled(rig):
     rig.slow()
     event = threading.Event()
     adapter = rig.adapter(timeout=30)
-    timer = threading.Timer(0.5, event.set)
-    timer.start()
-    try:
-        code_of(adapter, ctx(event))
-    finally:
-        timer.cancel()
+
+    def cancel_once_started():
+        # Hủy trước khi chương trình giả ghi nhận lần gọi thì lượt sau sẽ lấy nhầm phản hồi chậm.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not rig.started():
+            time.sleep(0.02)
+        event.set()
+
+    canceller = threading.Thread(target=cancel_once_started)
+    canceller.start()
+    code_of(adapter, ctx(event))
+    canceller.join()
     rig.fast()
     assert adapter.receive(message(), ctx(threading.Event(), task="task_2")) == []
 

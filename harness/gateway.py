@@ -1,6 +1,7 @@
 import contextlib
 import dataclasses
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -8,12 +9,15 @@ import re
 import secrets
 import stat
 import threading
+import weakref
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from harness import snapshot
+from harness import checkpoint, snapshot
 from harness.approvals import ApprovalError, TicketStatus, args_hash
 from harness.auditlog import AuditLogError
+from harness.draft import DraftError, create_draft, hold_run, list_old, open_work, remove_draft, remove_old
 from harness.normalize import NormalizeError, path_matches, resolve_path, split_command, system_resolver
 from harness.policy import Policy
 from harness.policy_engine import REASONS, EngineContext, Rule, Verdict, decide
@@ -38,6 +42,8 @@ _CHUNK = 65536
 _UNDO_DEPTH = 8
 _SAFE_ID = re.compile(r"[A-Za-z0-9_]{1,64}")
 _UNTRUSTED = "untrusted_data"
+_GIT = ("**/.git", "**/.git/**")
+_MAX_RUNS = 20
 
 class GatewayError(ValueError):
     def __init__(self, code, detail):
@@ -66,11 +72,51 @@ class ToolResult:
     taints: bool = False
     meta: dict | None = None
 
+@dataclass(frozen=True)
+class Run:
+    """Một lần `shell.run` trên bản nháp: lệnh, mã thoát (None nếu không chạy xong, lý do ở `error`), và đúng các tệp nó đã thấy."""
+    command: tuple
+    exit_code: int | None
+    include: tuple
+    files: dict
+    error: str | None = None
+
+@dataclass(frozen=True)
+class Review:
+    """Thay đổi của một bản nháp, đúng như chủ dự án được xem. `files`: (Change, nội dung cũ, nội dung mới)."""
+    task_id: str
+    draft: object
+    digest: str
+    files: tuple
+    runs: tuple
+
+@dataclass(frozen=True)
+class Applied:
+    checkpoint: str
+    files: int
+    passed: bool
+    cleaned: bool
+
+@dataclass(frozen=True)
+class Discarded:
+    removed: int
+    cleaned: bool
+
+@dataclass(frozen=True)
+class Leftovers:
+    """Thứ các phiên trước để lại: tên task của từng bản nháp (có thể lặp), số bản nháp không rõ tên, checkpoint dở dang."""
+    drafts: tuple
+    unknown: int
+    checkpoints: tuple
+
 class _Refused(Exception):
     """Việc thực thi bị từ chối ở lớp I/O; `code` là mã ghi vào log và trả cho người gọi."""
     def __init__(self, code):
         super().__init__(code)
         self.code = code
+
+class _NoDraft(_Refused):
+    """Không mở được bản nháp; đã cảnh báo rồi."""
 
 @contextlib.contextmanager
 def _owned(fd):
@@ -240,7 +286,7 @@ class ToolGateway:
     def __init__(self, policy, workspace_root, queue, log, *, resolver=system_resolver,
                  max_read_bytes=MAX_READ_BYTES, max_write_bytes=MAX_WRITE_BYTES,
                  max_undo_run_bytes=MAX_UNDO_RUN_BYTES, max_undo_total_bytes=MAX_UNDO_TOTAL_BYTES,
-                 min_free_bytes=MIN_FREE_BYTES, sandbox=None):
+                 min_free_bytes=MIN_FREE_BYTES, sandbox=None, drafts=False):
         if not isinstance(policy, Policy):
             raise GatewayError("bad_config", "policy must be a Policy")
         for name, value in (("max_read_bytes", max_read_bytes), ("max_write_bytes", max_write_bytes),
@@ -248,6 +294,8 @@ class ToolGateway:
                             ("max_undo_total_bytes", max_undo_total_bytes), ("min_free_bytes", min_free_bytes)):
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise GatewayError("bad_config", f"{name} must be an integer >= 1")
+        if not isinstance(drafts, bool):
+            raise GatewayError("bad_config", "drafts must be a bool")
         try:
             real_root = Path(workspace_root).resolve(strict=True)
             if not real_root.is_dir():
@@ -264,6 +312,13 @@ class ToolGateway:
             # Vùng undo của harness luôn bị cấm với agent, dù policy có quên liệt kê.
             policy = dataclasses.replace(policy, forbidden_paths=(*policy.forbidden_paths, HARNESS_ZONE))
         self._policy = policy
+        self._draft_mode = drafts
+        self._drafts = {}
+        # Task có `fs.write` hoặc `fs.delete` đã chạy; `unapplied` chỉ xét task còn bản nháp mở.
+        self._touched = set()
+        self._reviewed = {}
+        self._runs = {}
+        self._run_lock = None
         self._root_input = workspace_root
         self._root = real_root
         self._root_id = (info.st_dev, info.st_ino)
@@ -284,6 +339,230 @@ class ToolGateway:
     @property
     def halted(self):
         return self._halted
+
+    def draft(self, task_id):
+        """Bản nháp của task, hoặc None nếu chưa có."""
+        return self._drafts.get(task_id)
+
+    def unapplied(self):
+        """(task_id, thư mục làm việc) của các bản nháp đang mở đã có thay đổi. Chỉ đọc bộ nhớ, gọi được cả khi đã dừng."""
+        return tuple((task_id, self._drafts[task_id].root) for task_id in sorted(self._touched & self._drafts.keys()))
+
+    def close(self):
+        """Kết thúc phiên: ngừng nhận việc rồi nhả khóa thư mục nháp để phiên sau dọn được. Tiến trình thoát thì cũng tự nhả."""
+        self._halted = True
+        if self._run_lock is not None:
+            self._run_lock()
+
+    # ---------- thay đổi của một task: chỉ chủ dự án gọi ----------
+
+    @contextlib.contextmanager
+    def _owner(self):
+        """fd của workspace; lỗi I/O thành `GatewayError`."""
+        self._require_running()
+        try:
+            with _owned(self._open_root()) as root_fd:
+                yield root_fd
+        except _Refused as refused:
+            raise GatewayError(refused.code, "the workspace is not usable") from None
+        except OSError:
+            raise GatewayError("io_error", "the file system refused an operation") from None
+
+    def _require_draft(self, task_id):
+        draft = self._drafts.get(task_id)
+        if draft is None:
+            raise GatewayError("no_draft", "the task has no draft")
+        return draft
+
+    @staticmethod
+    def _require_by(by):
+        if not isinstance(by, str) or not by.strip():
+            raise GatewayError("bad_approver", "approver must be a non-empty string")
+
+    def _alert_owner(self, reason, task_id, **fields):
+        with contextlib.suppress(AuditLogError, OSError):
+            self._log.append("alert", {"reason": reason, "task_id": task_id, **fields})
+
+    def _diff(self, draft):
+        """Diff của bản nháp; đường dẫn ngoài mọi vùng ghi của role thì từ chối, vì agent không thể tạo ra nó."""
+        diff = snapshot.compute_diff(draft.store, draft.base_id, draft.root)
+        writable = [pattern for role in self._policy.roles.values() for pattern in role.fs_write]
+        if not all(path_matches(change.path, writable) for change in diff.changes):
+            raise GatewayError("unsafe_path", "a change is outside every write zone")
+        return diff
+
+    @staticmethod
+    def _read_new(work_fd, change):
+        data, _ = snapshot._load(work_fd, change.path, snapshot.MAX_SNAPSHOT_FILE_BYTES, ("source_changed", "the draft changed"))
+        if hashlib.sha256(data).hexdigest() != change.new_sha256:
+            raise GatewayError("source_changed", "the draft changed while it was read")
+        return data
+
+    def _matching_runs(self, draft, diff):
+        """Các lần chạy đã thấy đúng bản này: mọi tệp trong tầm đọc của nó giống hệt và mọi thay đổi nằm trong tầm đọc đó."""
+        state = {file.path: (file.sha256, file.mode) for file in snapshot.verify_snapshot(draft.store, draft.base_id).files}
+        for change in diff.changes:
+            state.pop(change.path, None)
+            if change.new_sha256 is not None:
+                state[change.path] = (change.new_sha256, change.new_mode)
+        return tuple(run for run in self._runs.get(draft.task_id, ())
+                     if all(path_matches(change.path, run.include) for change in diff.changes)
+                     and run.files == {path: value for path, value in state.items() if path_matches(path, run.include)})
+
+    @staticmethod
+    def _passed(runs):
+        """Lệnh gần nhất trên đúng bản này thoát 0. Không có nghĩa là cả bộ test đã đạt."""
+        return bool(runs) and runs[-1].exit_code == 0
+
+    def changes(self, task_id):
+        """Mọi thay đổi của bản nháp. Chỉ bản vừa trả về mới áp dụng được."""
+        with self._owner() as root_fd:
+            draft = self._require_draft(task_id)
+            self._reviewed.pop(task_id, None)
+            with _owned(open_work(root_fd, draft)) as work_fd:
+                diff = self._diff(draft)
+                files = tuple((change,
+                               None if change.old_sha256 is None else snapshot.read_snapshot_file(draft.store, draft.base_id, change.path),
+                               None if change.new_sha256 is None else self._read_new(work_fd, change)) for change in diff.changes)
+                runs = self._matching_runs(draft, diff)
+            os.close(open_work(root_fd, draft))
+            self._reviewed[task_id] = (diff.hash, self._passed(runs))
+            return Review(task_id, draft, diff.hash, files, runs)
+
+    def apply_changes(self, task_id, digest, by):
+        """Đưa đúng bản đã xem vào workspace chính qua một checkpoint, rồi đóng bản nháp. Mỗi lần xem chỉ dùng được một lần."""
+        self._require_by(by)
+        with self._owner() as root_fd:
+            draft = self._require_draft(task_id)
+            seen, seen_passed = self._reviewed.get(task_id, (None, False))
+            if seen is None or seen != digest:
+                raise GatewayError("not_reviewed", "look at the changes first")
+            del self._reviewed[task_id]
+            with _owned(open_work(root_fd, draft)) as work_fd:
+                diff = self._diff(draft)
+                if diff.hash != digest:
+                    raise GatewayError("draft_changed", "the draft changed since it was reviewed")
+                passed = self._passed(self._matching_runs(draft, diff))
+                if seen_passed and not passed:
+                    raise GatewayError("runs_changed", "a later command did not pass")
+                base = {"task_id": task_id, "draft": draft.id, "diff": digest, "files": len(diff.changes), "passed": passed, "by": by}
+                if not diff.changes:
+                    raise GatewayError("no_changes", "there is nothing to apply")
+                self._append("apply_started", base)
+                made = self._apply(root_fd, work_fd, draft, diff, base)
+            self._close("applied", {**base, "checkpoint": made}, effect=True)
+            return Applied(made, len(diff.changes), passed, self._drop_draft(root_fd, draft))
+
+    def _apply(self, root_fd, work_fd, draft, diff, base):
+        by_path = {change.path: change for change in diff.changes}
+        made = None
+        try:
+            made = checkpoint.create(root_fd, draft.task_id, diff, lambda path: self._read_new(work_fd, by_path[path]),
+                                     (*self._policy.forbidden_paths, *_GIT), min_free_bytes=self._min_free).id
+            # Log phải nối được checkpoint với bản đã duyệt trước lần ghi đầu tiên vào workspace.
+            self._append("checkpoint_created", {**base, "checkpoint": made})
+            checkpoint.apply(root_fd, made)
+            return made
+        except ValueError as exc:
+            code = getattr(exc, "code", "internal")
+            partial = code == "restore_needed"
+            if partial:
+                self._alert_owner(code, draft.task_id, checkpoint=made)
+            self._close("apply_failed", {**base, "checkpoint": made, "error": code}, effect=partial)
+            raise
+
+    def _drop_draft(self, root_fd, draft):
+        """Quên bản nháp trước rồi mới xóa: xóa dở thì task cũng không dùng lại phần còn sót."""
+        for known in (self._drafts, self._reviewed, self._runs):
+            known.pop(draft.task_id, None)
+        self._touched.discard(draft.task_id)
+        cleaned = remove_draft(root_fd, draft)
+        if not cleaned:
+            self._alert_owner("cleanup_pending", draft.task_id, draft=draft.id)
+        return cleaned
+
+    def discard(self, task_id, by):
+        """Xóa bản nháp của task trong phiên này; không có thì xóa bản nháp cùng tên của các phiên đã kết thúc."""
+        self._require_by(by)
+        with self._owner() as root_fd:
+            draft = self._drafts.get(task_id)
+            # Chốt danh sách ngay từ đầu: bản nháp của phiên vừa kết thúc sau lúc này không bị xóa lây.
+            chosen = [] if draft is not None else [old for old in list_old(root_fd) if old.task_id == task_id]
+            if draft is None and not chosen:
+                raise GatewayError("no_draft", "the task has no draft")
+            self._append("discard_started", {"task_id": task_id, "draft": draft and draft.id, "by": by})
+            if draft is not None:
+                cleaned = self._drop_draft(root_fd, draft)
+                removed = int(cleaned)
+            else:
+                removed = [remove_old(root_fd, old) for old in chosen].count(True)
+                cleaned = removed == len(chosen)
+                if not cleaned:
+                    self._alert_owner("cleanup_pending", task_id)
+            self._close("draft_discarded", {"task_id": task_id, "removed": removed, "cleaned": cleaned, "by": by}, effect=True)
+            return Discarded(removed, cleaned)
+
+    # ---------- checkpoint: chỉ chủ dự án gọi, có hay không có chế độ nháp ----------
+
+    def checkpoints(self):
+        """Mọi (checkpoint, số byte), cũ trước. Chỉ đọc."""
+        with self._owner() as root_fd:
+            return tuple(checkpoint.sizes(root_fd))
+
+    def task_checkpoints(self, task_id):
+        """ID các checkpoint của task còn rollback được, mới trước."""
+        with self._owner() as root_fd:
+            return tuple(item.id for item in reversed(checkpoint.list_all(root_fd))
+                         if item.task_id == task_id and item.state not in ("prepared", "restored"))
+
+    def rollback(self, checkpoint_id, by):
+        """Đưa các tệp của một checkpoint về bản cũ. Trả về số tệp đã đổi. Không đụng tới bản nháp đang mở."""
+        self._require_by(by)
+        with self._owner() as root_fd:
+            made = checkpoint.load(root_fd, checkpoint_id)
+            if any(snapshot._in_zone((*self._policy.forbidden_paths, *_GIT), change.path) for change in made.changes):
+                raise GatewayError("unsafe_path", "the checkpoint has a path in a forbidden zone")
+            base = {"checkpoint": made.id, "task_id": made.task_id, "by": by}
+            self._append("rollback_started", base)
+            try:
+                files = len(checkpoint.restore(root_fd, made.id))
+            except checkpoint.CheckpointError as exc:
+                partial = self._is_partial(root_fd, made.id)
+                if partial:
+                    self._alert_owner("restore_needed", made.task_id, checkpoint=made.id)
+                self._close("rollback_failed", {**base, "error": exc.code}, effect=partial)
+                raise
+            self._close("rolled_back", {**base, "files": files}, effect=True)
+            return files
+
+    @staticmethod
+    def _is_partial(root_fd, checkpoint_id):
+        try:
+            return checkpoint.load(root_fd, checkpoint_id).state in checkpoint.UNFINISHED
+        except checkpoint.CheckpointError:
+            return True
+
+    def drop_checkpoint(self, checkpoint_id, by):
+        """Xóa hẳn một checkpoint đã xong. Workspace không đổi, nhưng lần áp dụng đó không rollback được nữa."""
+        self._require_by(by)
+        with self._owner() as root_fd:
+            if checkpoint_id not in [item.id for item in checkpoint.list_all(root_fd)]:
+                raise GatewayError("unknown_checkpoint", "no such checkpoint")
+            base = {"checkpoint": checkpoint_id, "by": by}
+            self._append("checkpoint_drop_started", base)
+            try:
+                checkpoint.drop(root_fd, checkpoint_id)
+            except checkpoint.CheckpointError as exc:
+                self._close("checkpoint_drop_failed", {**base, "error": exc.code}, effect=False)
+                raise
+            self._close("checkpoint_dropped", base, effect=True)
+
+    def leftovers(self):
+        """Chỉ đọc: thứ các phiên trước để lại. Không tạo gì, không tự khôi phục."""
+        with self._owner() as root_fd:
+            names = [old.task_id for old in list_old(root_fd)]
+            unfinished = tuple(item.id for item in checkpoint.list_all(root_fd) if item.state in checkpoint.UNFINISHED)
+            return Leftovers(tuple(sorted(name for name in names if name)), names.count(None), unfinished)
 
     # ---------- giao diện ----------
 
@@ -462,9 +741,9 @@ class ToolGateway:
             self._try_alert("unknown_verdict", context, action_id)
             return ToolResult(Status.DENIED, None, action_id, error="unknown_verdict")
         try:
-            data, extra, taints, meta = self._fs(context, action, action_id)
+            data, extra, taints, meta = self._fs(context, action, base)
         except _Refused as refused:
-            if refused.code in ("unsafe_path", "root_changed", "undo_quota"):
+            if refused.code in ("unsafe_path", "root_changed", "undo_quota") and not isinstance(refused, _NoDraft):
                 self._try_alert(refused.code, context, action_id)
             self._close("failed", {**base, "error": refused.code}, effect=False)
             return ToolResult(Status.FAILED, Rule.ALLOWED, action_id, error=refused.code)
@@ -491,18 +770,21 @@ class ToolGateway:
             self._active[context.task_id] = (context.agent_id, cancel)
         error = None
         invoked = False
+        warned = False
+        seen = None
         alerts = set()
         try:
             if cancel.is_set():
                 raise _Refused("cancelled")
             program, args = split_command(action.args["command"])
-            with self._shell_input(context.role, base, alerts) as files:
+            with self._shell_input(context, base, alerts) as (files, seen):
                 if cancel.is_set():
                     raise _Refused("cancelled")
                 invoked = True
                 result = self._sandbox.run(program, args, files, cancel=cancel)
         except (_Refused, NormalizeError, snapshot.SnapshotError, SandboxError) as exc:
             error = exc.code
+            warned = isinstance(exc, _NoDraft)
         except OSError:
             error = "sandbox_unavailable"
         finally:
@@ -510,8 +792,13 @@ class ToolGateway:
                 del self._active[context.task_id]
         if error is None and alerts:
             error = "cleanup_pending"
+        if self._draft_mode and invoked:
+            # Cả lần không chạy xong cũng được nhớ, để kết quả xanh cũ không che nó.
+            role = self._policy.roles[context.role]
+            self._runs.setdefault(context.task_id, deque(maxlen=_MAX_RUNS)).append(
+                Run(tuple(action.args["command"]), None if error else result.exit_code, tuple(role.fs_read), seen, error))
         if error:
-            if error in ("unsafe_path", "root_changed", "sandbox_unavailable", "cleanup_pending"):
+            if error in ("unsafe_path", "root_changed", "sandbox_unavailable", "cleanup_pending") and not warned:
                 alerts.add(error)
             for reason in sorted(alerts):
                 self._try_alert(reason, context, action_id)
@@ -526,15 +813,18 @@ class ToolGateway:
         return ToolResult(Status.EXECUTED, Rule.ALLOWED, action_id, data, _UNTRUSTED, taints=True)
 
     @contextlib.contextmanager
-    def _shell_input(self, role_id, base, alerts):
+    def _shell_input(self, context, base, alerts):
         """Một store riêng cho mỗi lần chạy, kể cả khi nội dung snapshot trùng nhau."""
-        role = self._policy.roles.get(role_id)
+        role = self._policy.roles.get(context.role)
         include = tuple(role.fs_read) if role and "fs.read" in role.actions else ()
-        forbidden = (*self._policy.forbidden_paths, "**/.git", "**/.git/**")
+        forbidden = (*self._policy.forbidden_paths, *_GIT)
         with contextlib.ExitStack() as stack:
             parent = stack.enter_context(_owned(self._open_root()))
             if not _valid_state(self._sandbox, self._root):
                 raise _Refused("unsafe_path")
+            source = self._root
+            if self._draft_mode:
+                source = self._draft_for(context, base, parent).root
             try:
                 for part in (".harness", "sandbox", "inputs"):
                     parent = stack.enter_context(_owned(_ensure_dir(parent, part)))
@@ -548,9 +838,11 @@ class ToolGateway:
             fd = stack.enter_context(_owned(_open_dir(parent, nonce)))
             try:
                 _check_store(store, fd)
-                snap = snapshot.take_snapshot(self._root, store, forbidden, include=include, min_free_bytes=self._min_free)
+                snap = snapshot.take_snapshot(source, store, forbidden, include=include, min_free_bytes=self._min_free)
                 base["snapshot_id"] = snap.id
-                stack.enter_context(_owned(self._open_root()))
+                again = stack.enter_context(_owned(self._open_root()))
+                if self._draft_mode:
+                    stack.enter_context(_owned(self._open_draft(context, base, again)))
                 _check_store(store, fd)
                 verified = snapshot.verify_snapshot(store, snap.id)
                 for entry in verified.files:
@@ -559,7 +851,7 @@ class ToolGateway:
                 _check_store(store, fd)
                 if not _valid_state(self._sandbox, self._root):
                     raise _Refused("unsafe_path")
-                yield store / snap.id / "files"
+                yield store / snap.id / "files", {entry.path: (entry.sha256, entry.mode) for entry in verified.files}
             finally:
                 try:
                     _check_store(store, fd)
@@ -569,9 +861,9 @@ class ToolGateway:
                 except (OSError, _Refused, snapshot.SnapshotError):
                     alerts.add("cleanup_pending")
 
-    def _fs(self, context, action, action_id):
+    def _fs(self, context, action, base):
         """Chạy fs.read, fs.write hoặc fs.delete. Trả về (dữ liệu, trường ghi log, taint, metadata đọc)."""
-        name, args = action.action, action.args
+        name, args, action_id = action.action, action.args, base["action_id"]
         body = None
         if name == "fs.write":
             try:
@@ -583,7 +875,15 @@ class ToolGateway:
         try:
             with _owned(self._open_root()) as root_fd:
                 rel = self._checked_path(context, name, args["path"])
-                with self._parent(root_fd, rel.split("/")) as (parent_fd, leaf):
+                if name != "fs.read" and not self._draft_mode:
+                    # Ghi thẳng vào workspace chính: không xen vào giữa lúc một phiên khác áp dụng hay rollback. Đóng fd thì nhả khóa.
+                    try:
+                        fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        raise _Refused("busy") from None
+                # Undo luôn ở workspace chính; chỉ nơi đọc và ghi tệp là bản nháp.
+                work = _owned(self._open_draft(context, base, root_fd)) if self._draft_mode else contextlib.nullcontext(root_fd)
+                with work as work_fd, self._parent(work_fd, rel.split("/")) as (parent_fd, leaf):
                     if name == "fs.read":
                         taints = path_matches(rel, self._policy.taint_on_read, case_sensitive=False)
                         data, extra, meta = self._read(parent_fd, leaf, args)
@@ -592,9 +892,45 @@ class ToolGateway:
                         data, extra = self._write(root_fd, parent_fd, leaf, rel, action_id, body)
                     else:
                         data, extra = self._delete(root_fd, parent_fd, leaf, rel, action_id)
+                    self._touched.add(context.task_id)
                     return data, extra, False, None
         except OSError:
             raise _Refused("io_error") from None
+
+    def _draft_for(self, context, base, root_fd):
+        """Bản nháp của task, tạo ở lần chạm tệp đầu tiên. Không có bản nháp thì dừng, không bao giờ dùng workspace chính."""
+        draft = self._drafts.get(context.task_id)
+        if draft is None:
+            try:
+                if self._run_lock is None:
+                    self._run_lock = weakref.finalize(self, os.close, hold_run(root_fd, self.run_id))
+                draft = create_draft(self._root, root_fd, self.run_id, context.task_id, self._policy.forbidden_paths,
+                                     self._reachable(), self._min_free)
+            except DraftError as exc:
+                self._try_alert("draft_failed", context, base["action_id"])
+                if exc.leftover:
+                    self._try_alert("cleanup_pending", context, base["action_id"])
+                raise _NoDraft(exc.code) from None
+            try:
+                self._append("draft_opened", {"action_id": base["action_id"], "agent_id": context.agent_id, "task_id": context.task_id,
+                                              "draft": draft.id, "base": draft.base_id, "files": draft.files})
+            except BaseException:
+                if not remove_draft(root_fd, draft):
+                    self._try_alert("cleanup_pending", context, base["action_id"])
+                raise
+            self._drafts[context.task_id] = draft
+        base["draft"] = draft.id
+        return draft
+
+    def _open_draft(self, context, base, root_fd):
+        try:
+            return open_work(root_fd, self._draft_for(context, base, root_fd))
+        except DraftError as exc:
+            raise _Refused(exc.code) from None
+
+    def _reachable(self):
+        """Mọi mẫu đường dẫn mà ít nhất một role được đọc hoặc ghi (policy chỉ nhận mẫu khi role có hành động tương ứng)."""
+        return tuple(sorted({pattern for role in self._policy.roles.values() for pattern in (*role.fs_read, *role.fs_write)}))
 
     def _open_root(self):
         try:

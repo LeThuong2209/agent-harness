@@ -14,6 +14,9 @@ class AgentContext:
     cancel: object = None
 
 class AgentAdapter(ABC):
+    # Tổng số ký tự `body` tối đa của các tin kết quả nhận gom trong một lần (`receive_many`); 0 là nhận từng tin.
+    batch_chars = 0
+
     @abstractmethod
     def receive(self, message, context):
         """Nhận một Message, trả về list dữ liệu thô (dict) agent đề xuất.
@@ -21,3 +24,7 @@ class AgentAdapter(ABC):
         Adapter không thực thi gì. Dữ liệu trả về chưa được tin: bus phải
         đưa qua parse_agent_output trước khi dùng.
         """
+
+    def receive_many(self, messages, context):
+        """Nhận nhiều tin kết quả của cùng một task trong một lần. Bus chỉ gọi khi `batch_chars` > 0."""
+        raise NotImplementedError

@@ -93,7 +93,7 @@ if cmd == "info":
 elif cmd == "image":
     if cfg.get("image_missing"):
         fail("MARKER no such image")
-    print(json.dumps([{"Id": cfg.get("image_id", "sha256:" + "c" * 64), "Config": {"Volumes": cfg.get("volumes")}}]))
+    print(json.dumps([{"Id": cfg.get("image_id", "sha256:" + "c" * 64), "Config": {"Volumes": cfg.get("volumes"), "User": cfg.get("user", "")}}]))
 elif cmd == "create":
     if cfg.get("create_sleep"):
         time.sleep(cfg["create_sleep"])
@@ -159,7 +159,7 @@ elif cmd == "inspect":
     if cfg.get("label_sandbox"):
         labels["harness-sandbox"] = cfg["label_sandbox"]
     print(json.dumps([{"Name": "/" + name, "Id": hashlib.sha256(name.encode()).hexdigest(), "Config": {"Labels": labels}, "State": {
-        "Status": status, "ExitCode": code, "OOMKilled": cfg.get("oom", False), "Error": "", "Running": False}}]))
+        "StartedAt": box.get("started_at"), "Status": status, "ExitCode": code, "OOMKilled": cfg.get("oom", False), "Error": "", "Running": False}}]))
 elif cmd == "kill":
     if cfg.get("kill_hang"):
         time.sleep(30)
@@ -180,6 +180,10 @@ elif cmd == "rm":
         fail("No such container")
     del containers[name]
     save_state(state)
+elif argv == ["ps", "-a", "--no-trunc", "--format={{.ID}} {{.Names}} {{.State}}"]:
+    # Chỉ `tools/sandbox_check.py` hỏi dạng này: mọi container, kể cả không có nhãn của harness.
+    for name, box in containers.items():
+        print(hashlib.sha256(name.encode()).hexdigest(), name, "exited" if box["killed"] else "running" if box["started"] else "created")
 elif cmd == "ps":
     if argv != ["ps", "-a", "--filter=label=harness-sandbox=1", "--format={{.Names}}"]:
         fail("unexpected ps arguments", 2)

@@ -1,9 +1,12 @@
+import fcntl
 import os
+import stat
 import sys
+import weakref
 from harness.approvals import ApprovalError, ApprovalQueue
 from harness.auditlog import AuditLog, AuditLogError, chain_summary, parse_anchor
-from harness.bus import Bus, BusError, TurnCancels
-from harness.console import Console, ScenarioError, apply_overrides, build_adapter, load_scenario, start_reader
+from harness.bus import HUMAN_ID, Bus, BusError, TurnCancels
+from harness.console import Console, ScenarioError, apply_overrides, build_adapter, error_lines, load_scenario, start_reader
 from harness.gateway import GatewayError, ToolGateway
 from harness.llm import AdapterError
 from harness.policy import PolicyError, load_policy
@@ -14,12 +17,19 @@ from harness.schema import SchemaError
 USAGE = (
     "usage: python -m harness verify <log> [--anchor <N>:<HASH>] [--milestones]\n"
     "       python -m harness run <policy> --scenario <file> [--log <file>] [--workspace <dir>]\n"
-    "                             [--model <agent>=<model>]... [--effort <agent>=<level>]... [--log-content] [--sandbox]"
+    "                             [--model <agent>=<model>]... [--effort <agent>=<level>]... [--log-content] [--sandbox] [--draft | --no-draft]\n"
+    "       python -m harness sandbox-status <policy> [--workspace <dir>]\n"
+    "       python -m harness sandbox-recover <policy> [--workspace <dir>] [--log <file>] [--include-unknown]\n"
+    "       python -m harness rollback <policy> <checkpoint> [--workspace <dir>] [--log <file>]"
 )
 DEFAULT_LOG = "audit/run.log"
+_RECOVER_LOG = "audit/sandbox-recover.log"
+_ROLLBACK_LOG = "audit/rollback.log"
 _OPTIONS = ("--scenario", "--log", "--workspace")
 _LOG_CONTENT = "--log-content"
 _SANDBOX = "--sandbox"
+_DRAFT = "--draft"  # mặc định; vẫn nhận để lệnh cũ chạy được
+_NO_DRAFT = "--no-draft"
 _OVERRIDES = {"--model": "models", "--effort": "efforts"}
 
 def _override(text, seen):
@@ -36,7 +46,7 @@ def _parse_run(argv):
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg in (_LOG_CONTENT, _SANDBOX):
+        if arg in (_LOG_CONTENT, _SANDBOX, _DRAFT, _NO_DRAFT):
             if arg in options:
                 return None
             options[arg] = True
@@ -58,7 +68,7 @@ def _parse_run(argv):
         else:
             policy = arg
             i += 1
-    if policy is None or "--scenario" not in options:
+    if policy is None or "--scenario" not in options or (_DRAFT in options and _NO_DRAFT in options):
         return None
     return policy, options, overrides
 
@@ -123,7 +133,203 @@ def _open_log(path):
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    return AuditLog(path, on_milestone=_print_milestone)
+    # Giữ khóa tới hết phiên: hai tiến trình cùng ghi một log sẽ làm hỏng chuỗi hash.
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        log = AuditLog(path, on_milestone=_print_milestone)
+    except BaseException as exc:
+        os.close(fd)
+        if isinstance(exc, BlockingIOError):
+            raise AuditLogError("busy", "the log is in use by another process") from None
+        raise
+    weakref.finalize(log, os.close, fd)
+    return log
+
+def _parse_sandbox(argv):
+    recovering = argv[0] == "sandbox-recover"
+    options = {}
+    policy = None
+    args = iter(argv[1:])
+    for arg in args:
+        if arg in options:
+            return None
+        if arg == "--workspace" or (recovering and arg == "--log"):
+            value = next(args, None)
+            if not value or value.startswith("-"):
+                return None
+            options[arg] = value
+        elif recovering and arg == "--include-unknown":
+            options[arg] = True
+        elif not arg or arg.startswith("-") or policy is not None:
+            return None
+        else:
+            policy = arg
+    return (policy, options) if policy else None
+
+def _counts(entries):
+    return {"same": len(entries.same), "other": len(entries.other), "unknown": len(entries.unknown)}
+
+def _print_names(group, names):
+    print(group, len(names))
+    for name in names:
+        print("  " + "".join(c if c.isprintable() else ascii(c)[1:-1] for c in name))
+
+def _sandbox_status(sandbox):
+    entries = sandbox.pending_by_endpoint()
+    print("note: pending entries may include an active run", file=sys.stderr)
+    for group in _counts(entries):
+        _print_names(group, getattr(entries, group))
+    try:
+        names = sandbox.strays()
+    except (SandboxError, OSError):
+        print("strays unavailable")
+    else:
+        _print_names("strays", names)
+    return 0
+
+def _recover_logged(sandbox, log, include_unknown):
+    before = sandbox.pending_by_endpoint()
+    log.append("sandbox_recover_started", {"include_unknown": include_unknown, **_counts(before)})
+    error = None
+    try:
+        sandbox.recover(include_unknown=include_unknown)
+    except SandboxError as exc:
+        error = exc.code
+    except OSError:
+        error = "sandbox_unavailable"
+    # Backend có thể dừng giữa chừng. Đối chiếu sổ để thấy cả phần đã dọn trước lỗi.
+    try:
+        after = sandbox.pending_by_endpoint()
+    except (OSError, SandboxError, ValueError):
+        counts = dict.fromkeys(_counts(before))
+        resolved = None
+        error = error or "sandbox_unavailable"
+    else:
+        counts = _counts(after)
+        eligible = set(before.same)
+        if include_unknown:
+            eligible.update(before.unknown)
+        resolved = [] if error == "busy" else sorted(eligible.difference(after.same, after.other, after.unknown))
+        if not error and any(counts.values()):
+            error = "cleanup_pending"
+    failed_log = False
+    try:
+        log.append("sandbox_recover_finished", {"include_unknown": include_unknown, **counts,
+                                               "resolved": resolved, "error": error})
+    except (AuditLogError, OSError, ValueError):
+        failed_log = True
+        print("log error after recovery: final event may be missing", file=sys.stderr)
+    print("resolved", len(resolved) if resolved is not None else "unavailable")
+    for group, count in counts.items():
+        print(group, count if count is not None else "unavailable")
+    if error:
+        print(error, file=sys.stderr)
+    return 1 if failed_log or error else 0
+
+def _with_log(path, run):
+    """Chạy `run(AuditLog)` khi giữ khóa của tệp log. Lỗi thì in lý do và trả 1."""
+    # Khóa trước khi AuditLog đọc đầu chuỗi và giữ đến khi ghi xong sự kiện cuối.
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("not a regular log file")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("busy: the log is in use", file=sys.stderr)
+                return 1
+            return run(AuditLog(path))
+        finally:
+            os.close(fd)
+    except (OSError, AuditLogError, ValueError):
+        print("error: cannot read or write the log or the harness state", file=sys.stderr)
+        return 1
+
+def _sandbox_command(argv):
+    parsed = _parse_sandbox(argv)
+    if parsed is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    policy_path, options = parsed
+    try:
+        policy = load_policy(policy_path)
+        sandbox = load_sandbox(policy_path, options.get("--workspace", "."), policy.forbidden_paths)
+    except (PolicyError, SandboxError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    except OSError:
+        print("error: cannot read sandbox configuration", file=sys.stderr)
+        return 2
+    try:
+        if argv[0] == "sandbox-status":
+            return _sandbox_status(sandbox)
+        return _with_log(options.get("--log", _RECOVER_LOG),
+                         lambda log: _recover_logged(sandbox, log, "--include-unknown" in options))
+    except (SandboxError, OSError, ValueError):
+        print("error: cannot read sandbox ledger", file=sys.stderr)
+        return 1
+
+def _parse_rollback(argv):
+    """Trả về (policy, checkpoint, {option: giá trị}) hoặc None nếu dòng lệnh sai."""
+    names, options = [], {}
+    args = iter(argv)
+    for arg in args:
+        if arg in ("--workspace", "--log"):
+            value = next(args, None)
+            if arg in options or not value or value.startswith("-"):
+                return None
+            options[arg] = value
+        elif not arg or arg.startswith("-"):
+            return None
+        else:
+            names.append(arg)
+    return (*names, options) if len(names) == 2 else None
+
+def _rollback(argv):
+    """Rollback ngoài phiên, ví dụ khi phiên trước đã chết. Cùng đường đi và cùng kiểm tra như lệnh trong phiên."""
+    parsed = _parse_rollback(argv)
+    if parsed is None:
+        print(USAGE, file=sys.stderr)
+        return 2
+    policy_path, checkpoint_id, options = parsed
+    try:
+        policy = load_policy(policy_path)
+    except PolicyError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    except OSError:
+        print("error: cannot read the policy", file=sys.stderr)
+        return 2
+    workspace = options.get("--workspace", ".")
+
+    def run(log):
+        try:
+            files = ToolGateway(policy, workspace, ApprovalQueue(log, workspace), log).rollback(checkpoint_id, HUMAN_ID)
+        except ValueError as exc:
+            print("\n".join(error_lines(exc)), file=sys.stderr)
+            return 1
+        print(f"ok rollback {checkpoint_id} files={files}")
+        return 0
+
+    return _with_log(options.get("--log", _ROLLBACK_LOG), run)
+
+def _announce(gateway):
+    """Báo thứ phiên trước để lại. Chỉ cảnh báo: không tự khôi phục, không tự xóa."""
+    try:
+        left = gateway.leftovers()
+    except ValueError:
+        print("warning: cannot read what earlier sessions left in .harness", file=sys.stderr)
+        return
+    if left.drafts:
+        names = ", ".join(f"{name} ({left.drafts.count(name)})" for name in sorted(set(left.drafts)))
+        print(f"note: drafts of earlier sessions: {names}; remove with discard <task>", file=sys.stderr)
+    if left.unknown:
+        print(f"note: {left.unknown} unnamed drafts of earlier sessions in .harness/drafts", file=sys.stderr)
+    if left.checkpoints:
+        print(f"warning: unfinished checkpoints: {', '.join(left.checkpoints)}; apply is blocked, use rollback <checkpoint>", file=sys.stderr)
 
 def _build(policy_path, options, overrides):
     """Dựng log, gateway, bus và đăng ký agent theo scenario. Lỗi cấu hình ném ra cho `_run` báo."""
@@ -132,8 +338,19 @@ def _build(policy_path, options, overrides):
     workspace = options.get("--workspace", ".")
     # Sandbox dựng trước khi mở log: cấu hình sai thì dừng, không để lại gì và không bao giờ chạy lệnh trên máy.
     sandbox = load_sandbox(policy_path, workspace, policy.forbidden_paths) if _SANDBOX in options else None
+    if sandbox is not None:
+        try:
+            count = len(sandbox.pending())
+        except (OSError, ValueError):
+            raise SandboxError("sandbox_unavailable", "the ledger cannot be read") from None
+        if count:
+            print(f"warning: {count} sandbox entries pending; see sandbox-status", file=sys.stderr)
+    drafts = _NO_DRAFT not in options
+    if drafts:
+        print("note: draft mode, agents write to .harness/drafts; use changes, apply and discard (--no-draft turns it off)", file=sys.stderr)
     log = _open_log(options.get("--log", DEFAULT_LOG))
-    gateway = ToolGateway(policy, workspace, ApprovalQueue(log, workspace), log, sandbox=sandbox)
+    gateway = ToolGateway(policy, workspace, ApprovalQueue(log, workspace), log, sandbox=sandbox, drafts=drafts)
+    _announce(gateway)
     turns = TurnCancels()
     bus = Bus(log, gateway=gateway, log_content=_LOG_CONTENT in options, turns=turns)
     adapters = {}
@@ -170,6 +387,10 @@ def _run(argv):
     return console.serve(start_reader(sys.stdin, console.urgent))
 
 def main(argv):
+    if argv and argv[0] in ("sandbox-status", "sandbox-recover"):
+        return _sandbox_command(argv)
+    if argv and argv[0] == "rollback":
+        return _rollback(argv[1:])
     if len(argv) >= 2 and argv[0] == "verify":
         return _verify(argv[1:])
     if argv and argv[0] == "run":

@@ -1024,3 +1024,38 @@ def test_urgent_ignores_killtask(line):
     _, _, console = urgent_console(coder_1=coder)
     console.urgent(line)
     assert not coder.cancel_event.is_set()
+
+# ---------- bản nháp chưa áp dụng lúc thoát ----------
+
+class DraftGateway(FakeGateway):
+    def __init__(self, drafts):
+        super().__init__()
+        self._drafts = drafts
+
+    def unapplied(self):
+        if isinstance(self._drafts, Exception):
+            raise self._drafts
+        return self._drafts
+
+def finish_with(drafts, fail=False):
+    lines, out = queue.Queue(), io.StringIO()
+    lines.put("quit")
+    code = Console(FakeBus(), DraftGateway(drafts), FakeLog(fail), out).serve(lines)
+    return code, out.getvalue().splitlines()
+
+def test_the_exit_lists_every_unapplied_draft_before_the_anchor():
+    code, lines = finish_with((("task_1", "/w/one"), ("task_2", "/w/two")))
+    assert code == 0 and lines[:3] == ["note: 2 draft(s) not applied; a later session can only discard them", "  task_1 /w/one", "  task_2 /w/two"]
+    assert lines[3].startswith("anchor ") and len(lines) == 4
+
+def test_the_folder_of_an_unapplied_draft_is_escaped():
+    _, lines = finish_with((("task_1", "/w/\x1b[31m\nx"),))
+    assert len(lines) == 3 and "\x1b" not in lines[1]
+
+def test_the_exit_lists_drafts_even_when_the_log_fails():
+    code, lines = finish_with((("task_1", "/w/one"),), fail=True)
+    assert code == 1 and "  task_1 /w/one" in lines and not any(line.startswith("anchor") for line in lines)
+
+def test_a_failure_to_list_drafts_does_not_change_the_exit():
+    code, lines = finish_with(RuntimeError(MARKER))
+    assert code == 0 and len(lines) == 1 and lines[0].startswith("anchor ")
