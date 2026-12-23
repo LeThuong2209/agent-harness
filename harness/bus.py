@@ -675,7 +675,7 @@ class Bus:
             if len(messages) == 1:
                 outputs = entry.adapter.receive(parent, context)
             else:
-                outputs = entry.adapter.receive_many(messages, context)
+                outputs = entry.adapter.receive_many(list(messages), context)  # bản sao: `_drain` còn cần danh sách gốc
         except Exception as exc:
             if turn.cancelled():
                 self._report_cancelled(agent_id, task_id, turn)

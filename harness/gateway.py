@@ -888,10 +888,17 @@ class ToolGateway:
                         taints = path_matches(rel, self._policy.taint_on_read, case_sensitive=False)
                         data, extra, meta = self._read(parent_fd, leaf, args)
                         return data, extra, taints, meta
-                    if name == "fs.write":
-                        data, extra = self._write(root_fd, parent_fd, leaf, rel, action_id, body)
-                    else:
-                        data, extra = self._delete(root_fd, parent_fd, leaf, rel, action_id)
+                    try:
+                        if name == "fs.write":
+                            data, extra = self._write(root_fd, parent_fd, leaf, rel, action_id, body)
+                        else:
+                            data, extra = self._delete(root_fd, parent_fd, leaf, rel, action_id)
+                    except _Refused:
+                        raise
+                    except BaseException:
+                        # Ctrl-C hay lỗi I/O: có thể tệp đã đổi. Thà nhắc thừa lúc thoát còn hơn bỏ sót.
+                        self._touched.add(context.task_id)
+                        raise
                     self._touched.add(context.task_id)
                     return data, extra, False, None
         except OSError:
@@ -1006,13 +1013,14 @@ class ToolGateway:
             source, info = _open_regular(parent_fd, leaf)
             with _owned(source):
                 self._save_undo(root_fd, action_id, "fs.write", rel, (source, info), len(body))
-        mode = 0o600 if existing is None else stat.S_IMODE(existing.st_mode)
         temp = f".hw-{action_id}.tmp"
         # Mở ngoài `try`: nếu tên đã có sẵn (O_EXCL thất bại) thì không được xóa file không phải của mình.
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        # Tệp mới: 0o644, hệ điều hành tự trừ umask. Đè tệp có sẵn: riêng tư cho tới khi trả lại đúng quyền cũ.
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644 if existing is None else 0o600, dir_fd=parent_fd)
         try:
             _write_all(fd, body)
-            os.fchmod(fd, mode)
+            if existing is not None:
+                os.fchmod(fd, stat.S_IMODE(existing.st_mode))
             os.fsync(fd)
             os.close(fd)
             fd = None
