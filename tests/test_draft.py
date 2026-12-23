@@ -378,6 +378,26 @@ def test_a_refused_write_does_not_list_the_draft(dgw):
     assert dgw.execute(ctx(), delete("workspace/src/missing.py")).status is not Status.EXECUTED
     assert dgw.unapplied() == ()
 
+@pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
+@pytest.mark.parametrize("call, action", [("replace", write(A)), ("unlink", delete(A))])
+def test_a_change_that_is_cut_off_right_after_it_happened_is_still_listed(dgw, monkeypatch, call, action, error):
+    dgw.execute(ctx(), read(A))
+    target, real, hit = dgw.draft("task_1").root / A, getattr(os, call), []
+
+    def cut_off(*args, **kwargs):
+        real(*args, **kwargs)
+        if not hit and (not target.exists() or target.read_text() != "old"):
+            hit.append(call)
+            raise error()
+
+    monkeypatch.setattr(os, call, cut_off)
+    if error is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt):
+            dgw.execute(ctx(), action)
+    else:
+        assert dgw.execute(ctx(), action).error == "io_error"
+    assert hit == [call] and [task for task, _ in dgw.unapplied()] == ["task_1"]
+
 def test_unapplied_drafts_are_sorted_by_task(dgw):
     for task in ("task_2", "task_1"):
         dgw.execute(ctx(task=task), write(A))

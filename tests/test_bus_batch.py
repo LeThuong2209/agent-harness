@@ -201,6 +201,21 @@ def test_a_log_error_of_the_gateway_puts_the_whole_batch_back_in_order(world):
         bus.step()
     assert [m.id for m in bus._queue] == ["msg_002", "msg_003", "msg_004"]
 
+@pytest.mark.parametrize("change", [lambda messages: messages.clear(), lambda messages: messages.reverse()])
+def test_an_adapter_that_changes_its_list_cannot_lose_or_reorder_messages(world, change):
+    class Careless(BatchAgent):
+        def receive_many(self, messages, context):
+            outputs = self._answer(messages, context)
+            change(messages)
+            return outputs
+
+    bus, _, _, gateway = world([], coder=Careless([READS, [act("fs.read", path="d.py")]]))
+    bus.step()
+    gateway.results = [GatewayError("log_failed", "x")]
+    with pytest.raises(GatewayError):
+        bus.step()
+    assert [m.id for m in bus._queue] == ["msg_002", "msg_003", "msg_004"]
+
 # ---------- adapter model thật ----------
 
 def result(number, body="{}", trust=TrustLevel.AGENT):

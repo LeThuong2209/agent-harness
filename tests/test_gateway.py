@@ -1035,9 +1035,31 @@ def test_write_creates_a_new_file(open_gw, ws):
     assert (result.status, result.rule, result.data, result.trust, result.error) == (Status.EXECUTED, Rule.ALLOWED, None, None, None)
     assert (ws / "workspace" / "src" / "new.py").read_text(encoding="utf-8") == "hello"
 
-def test_new_file_is_private_to_the_owner(open_gw, ws):
-    open_gw.execute(ctx(), write("workspace/src/new.py"))
-    assert stat.S_IMODE(os.stat(ws / "workspace" / "src" / "new.py").st_mode) == 0o600
+@pytest.fixture
+def umask():
+    """Đặt umask cho riêng một test rồi trả lại."""
+    before = os.umask(0o022)
+    yield os.umask
+    os.umask(before)
+
+@pytest.mark.parametrize("mask, expected", [(0o022, 0o644), (0o002, 0o644), (0o027, 0o640), (0o077, 0o600)])
+def test_new_file_mode_is_0644_minus_the_umask(open_gw, ws, umask, mask, expected):
+    umask(mask)
+    assert open_gw.execute(ctx(), write("workspace/src/new.py")).status is Status.EXECUTED
+    assert stat.S_IMODE(os.stat(ws / "workspace" / "src" / "new.py").st_mode) == expected
+
+def test_overwriting_a_private_file_does_not_open_it_up(open_gw, ws, umask):
+    target = ws / "workspace" / "src" / "a.py"
+    os.chmod(target, 0o600)
+    open_gw.execute(ctx(), write("workspace/src/a.py", "fresh"))
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
+
+def test_temporary_file_of_a_private_file_is_never_readable_by_others(open_gw, ws, umask, monkeypatch):
+    os.chmod(ws / "workspace" / "src" / "a.py", 0o600)
+    seen, real = [], gateway_module._write_all
+    monkeypatch.setattr(gateway_module, "_write_all", lambda fd, data: (seen.append(stat.S_IMODE(os.fstat(fd).st_mode)), real(fd, data)))
+    open_gw.execute(ctx(), write("workspace/src/a.py", "fresh"))
+    assert seen and set(seen) == {0o600}
 
 def test_overwrite_replaces_the_content(open_gw, ws):
     open_gw.execute(ctx(), write("workspace/src/a.py", "fresh"))
