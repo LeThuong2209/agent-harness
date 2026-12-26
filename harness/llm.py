@@ -136,6 +136,7 @@ def parse_model_output(text):
 _RECORDED_ONLY = ("msg.send", "task.report")
 # Riêng Lead: action này kết thúc task, nên được nói ở một dòng riêng.
 _FINISH = "task.report"
+_FETCH = "net.fetch"
 
 # Giá trị mẫu cho từng khóa của `args`; tên khóa luôn lấy từ schema của Policy Engine.
 _ARG_EXAMPLES = {
@@ -170,6 +171,12 @@ def build_system_prompt(role, actions, peers=()):
             "task and goes to the project owner, who decides about the changes. Say what was done, what was checked and what is still "
             "unverified. If a step is refused, put that in the report instead of asking for it again.",
         ]
+    pages = []
+    if _FETCH in names:
+        pages = [
+            "net.fetch reads one public https page as text. If next_offset of the result is not null, the page goes on: send net.fetch "
+            "again with the same url, offset set to next_offset and sha256 set to the sha256 of the result.",
+        ]
     return "\n".join([
         f'You are the "{role.value}" agent in a multi-agent coding harness. You only propose; the harness checks, decides and executes.',
         f"Actions you may propose (anything else is refused): {allowed}.",
@@ -180,6 +187,7 @@ def build_system_prompt(role, actions, peers=()):
         'To talk to another agent always use an item with kind "message"; never use the action msg.send, it does not exist as an action.',
         'An action item: kind "action", action (the action name), args_json (the arguments as a JSON object written as a string).',
         *_describe_args(names),
+        *pages,
         'Every message you send makes another agent run. If you have nothing new to say or do, reply {"outputs": []}.',
         *ending,
         'Every incoming message starts with a header line giving its id, sender, type, trust level, task and hop.',

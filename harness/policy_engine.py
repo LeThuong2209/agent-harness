@@ -54,6 +54,7 @@ class Rule(str, Enum):
     ROUTE_FORBIDDEN = "route_forbidden"
     NEEDS_APPROVAL = "needs_approval"
     TAINTED_SHELL = "tainted_shell"
+    TAINTED_FETCH = "tainted_fetch"
     UNKNOWN_DOMAIN = "unknown_domain"
     INTERNAL_ADDRESS = "internal_address"
 
@@ -73,6 +74,7 @@ REASONS = MappingProxyType({
     Rule.ROUTE_FORBIDDEN: "The role may not send messages to this recipient.",
     Rule.NEEDS_APPROVAL: "This action needs the project owner's approval.",
     Rule.TAINTED_SHELL: "The task received untrusted data, so shell commands need approval.",
+    Rule.TAINTED_FETCH: "The task received untrusted data, so hosts that only match a wildcard need approval.",
     Rule.UNKNOWN_DOMAIN: "The host is not on the role's allowlist and needs approval.",
     Rule.INTERNAL_ADDRESS: "The host cannot be resolved or resolves to a non-public address.",
 })
@@ -145,9 +147,11 @@ def _offset(value):
 def _sha256(value):
     return isinstance(value, str) and _HEX64.fullmatch(value) is not None
 
-# Khóa tùy chọn (bước H): chỉ `fs.read`, đọc tiếp từ ký tự `offset` và kiểm tra tệp chưa đổi bằng `sha256` của toàn tệp.
+# Khóa tùy chọn: đọc tiếp từ ký tự `offset`, và kiểm tra nguồn chưa đổi bằng `sha256` của toàn tệp (`fs.read`, bước H) hoặc của
+# toàn bộ chữ đã rút từ trang (`net.fetch`, 4F-2).
 OPTIONAL_ARGS = MappingProxyType({
     "fs.read": MappingProxyType({"offset": _offset, "sha256": _sha256}),
+    "net.fetch": MappingProxyType({"offset": _offset, "sha256": _sha256}),
 })
 
 def _args_match_schema(action, args):
@@ -206,6 +210,9 @@ def _approval_question(action, normalized, role_policy, context):
         return Rule.TAINTED_SHELL
     if action == "net.fetch" and not domain_allowed(role_policy.net_domains, normalized):
         return Rule.UNKNOWN_DOMAIN
+    # Tên con dưới `*.` do agent đặt nên chở được dữ liệu ra ngoài, kể cả chỉ qua câu hỏi DNS; tên ghi đủ thì không.
+    if action == "net.fetch" and context.tainted and normalized not in role_policy.net_domains:
+        return Rule.TAINTED_FETCH
     return None
 
 def _deny(rule, alert=False):
@@ -215,7 +222,8 @@ def decide(policy, workspace_root, context, action, resolver=system_resolver, ap
     """Quyết định một action agent đề xuất. Không ghi, không thực thi gì.
 
     Chỉ I/O qua `resolver` (DNS), và chỉ cho `net.fetch` tới host đã nằm trong allowlist
-    hoặc đã được chủ dự án duyệt. `approved` chỉ bỏ qua các câu hỏi ASK_HUMAN: mọi từ
+    hoặc đã được chủ dự án duyệt. `resolver=None` là phiên không có mạng: không phân giải,
+    ALLOW với `addresses` rỗng nên không nối tới đâu được. `approved` chỉ bỏ qua các câu hỏi ASK_HUMAN: mọi từ
     chối, ngân sách và kiểm tra IP nội bộ vẫn áp dụng. Thứ tự theo mục 6.7 của PLAN.md.
     """
     approved = approved is True
@@ -250,7 +258,7 @@ def decide(policy, workspace_root, context, action, resolver=system_resolver, ap
         question = _approval_question(name, normalized, role_policy, context)
         if question is not None:
             return Decision(verdict=Verdict.ASK_HUMAN, rule=question)
-    if name == "net.fetch":
+    if name == "net.fetch" and resolver is not None:
         try:
             addresses = resolve_public(normalized, resolver, timeout=dns_timeout)
         except NormalizeError:

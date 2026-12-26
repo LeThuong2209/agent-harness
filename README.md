@@ -2,7 +2,7 @@
 
 Một nơi cho nhiều AI agents: các agent trò chuyện với nhau và cùng viết code.  **Quy tắc**: agent chỉ đề xuất hành động; harness kiểm tra, quyết định và thực thi. Không có thay đổi quan trọng nào xảy ra khi chủ dự án chưa cho phép.
 
-> Trạng thái: đang phát triển (Giai đoạn 4 trong 5). Chạy được với agent giả và với model thật (Claude Code CLI, Codex CLI, Ollama): có console điều khiển, bản nháp theo task, duyệt diff trước khi áp dụng, rollback, và `shell.run` trong container Docker khi bật `--sandbox`. `net.fetch`, `pkg.install`, `git.commit` vẫn là bản giả lập.
+> Trạng thái: đang phát triển (Giai đoạn 4 trong 5). Chạy được với agent giả và với model thật (Claude Code CLI, Codex CLI, Ollama): có console điều khiển, bản nháp theo task, duyệt diff trước khi áp dụng, rollback, và `shell.run` trong container Docker khi bật `--sandbox`. `net.fetch` chỉ tải thật khi bật `--net`; `pkg.install`, `git.commit` vẫn là bản giả lập.
 
 ## Bối cảnh
 
@@ -36,11 +36,10 @@ mọi bước ──▶ Audit log (JSON từng dòng, chuỗi băm SHA-256)
 | 1 | Lõi với agent giả: schema, audit log, bus, mock, hop limit, pause/kill, lệnh `verify` | Xong |
 | 2 | Policy YAML, Policy Engine, Approval Queue, Tool Gateway, console điều khiển, adapter model thật (Claude CLI, Codex CLI, Ollama), test threat model | Xong |
 | 3 | Sandbox Docker (tắt mặc định), bản nháp theo task, xem và áp dụng diff, checkpoint, rollback | Phần code xong |
-| 4 | Đa agent: Lead kết thúc task, trần số lần gọi theo task | Xong |
-| 4 | Đa agent: Verifier trong `changes`/`apply`, vòng thật bốn agent, `net.fetch` thật | Đang làm |
+| 4 | Đa agent: Lead kết thúc task, trần số lần gọi, Verifier trong `changes`/`apply`, `net.fetch` thật (`--net`) | Phần code xong; còn một vòng đủ bốn agent thật |
 | 5 | Red team và test tự động cho đủ 10 kịch bản threat model | Chưa |
 
-Hiện có 5818 test (5817 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
+Hiện có 6177 test (6176 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
 
 ## Cài đặt và chạy test
 
@@ -50,7 +49,7 @@ Cần Python 3.13 (đã dùng trên macOS).
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pytest -q          # mong đợi: 5817 passed, 1 xfailed (khoảng 4 đến 5 phút)
+python -m pytest -q          # mong đợi: 6176 passed, 1 xfailed (khoảng 4 đến 5 phút)
 ```
 
 Nếu máy có conda, kiểm tra `which python` trỏ vào `venv/` của dự án. Không đổi tên hay di chuyển thư mục sau khi tạo `venv` (đường dẫn bị ghi cứng; đổi thì xóa `venv/` và tạo lại).
@@ -192,6 +191,8 @@ python -m harness run policy/team.yaml --scenario harness-demo/scenario.yaml --w
 
 Đợi dòng `report task_1 ...` rồi gõ `changes task_1`, `apply task_1 <hash vừa in>`, `quit`. Gõ `help` để xem mọi lệnh. Dùng model thật thì đổi `kind: mock` thành `ollama`, `claude-cli` hoặc `codex-cli` kèm `options` (`model`; hai CLI cần thêm `effort`); lần gọi model sẽ tính vào hạn mức của bạn. Xong thì xóa `harness-demo/`.
 
+Hai cờ bật hành động thật: `--sandbox` cho `shell.run` chạy trong Docker (cần `sandbox.yaml` cạnh file policy), `--net` cho `net.fetch` tải trang web (trong `policy/team.yaml` chỉ Doc Reader có quyền, chỉ với `docs.python.org`).
+
 ## Cấu trúc thư mục
 
 ```
@@ -210,12 +211,14 @@ harness/
   llm.py ollama.py claude_cli.py codex_cli.py   adapter model thật
   snapshot.py draft.py review.py checkpoint.py  bản nháp, diff, áp dụng, rollback
   sandbox.py sandbox_config.py                  chạy lệnh trong container Docker
+  fetch.py         tải một trang web cho net.fetch (chỉ https, chỉ chữ)
   text.py          làm sạch chữ trước khi in ra terminal
   __main__.py      python -m harness verify | run | rollback | sandbox-status | sandbox-recover
 policy/default.yaml   quyền của từng role, vùng cấm, taint_on_read (deny-by-default)
 policy/dev-review.yaml  policy cho hai agent (Coder, Lead)      policy/team.yaml  policy cho bốn agent
 sandbox/              Dockerfile của image chạy test
 tests/                mỗi chủ đề một file test_*.py
+tools/fetch_check.py  kiểm chứng net.fetch với mạng thật (chạy tay)      tools/sandbox_check.py  kiểm chứng Docker thật
 tools/mutate.py       phá cố ý: sửa một dòng, test phải đỏ, tự khôi phục
 ```
 
@@ -243,8 +246,8 @@ Có test tự động cho: giả danh `from` hoặc gửi tin `control` (agent k
 
 - Xóa các dòng cuối audit log chỉ phát hiện được khi bạn lưu mốc `anchor` ở nơi khác và chạy `verify --anchor`; ai tự tính lại toàn bộ hash cũng qua mặt được `verify`.
 - Bus và Gateway chỉ chạy một luồng; các agent làm lần lượt, không song song.
-- Khe hở TOCTOU đã thu hẹp (`dir_fd`, `O_NOFOLLOW`) nhưng chưa xóa hẳn. Không có `--sandbox` thì `shell.run` chỉ là giả lập; `net.fetch`, `pkg.install`, `git.commit` luôn là giả lập.
-- Adapter Codex CLI vẫn đọc được mọi file mà tài khoản của bạn đọc được (chỉ đọc, không ghi).
+- Khe hở TOCTOU đã thu hẹp (`dir_fd`, `O_NOFOLLOW`) nhưng chưa xóa hẳn. Không có `--sandbox` thì `shell.run` chỉ là giả lập; không có `--net` thì `net.fetch` cũng vậy; `pkg.install`, `git.commit` luôn là giả lập.
+- Adapter Codex CLI đã tắt công cụ shell; các công cụ phụ còn lại của Codex chưa được kiểm chứng có đọc được file của bạn hay không.
 - Hàng đợi duyệt chỉ nằm trong RAM: thoát chương trình thì mất yêu cầu chờ (coi như bị từ chối). Bản nháp chưa áp dụng thì phiên sau chỉ bỏ được, không áp dụng được.
 - `fs.read` trả tối đa 20.000 ký tự mỗi lần; phần sau đọc tiếp bằng `offset`. Thư mục `.harness/undo` và kho checkpoint có trần dung lượng nhưng chưa tự dọn.
 - Chưa có trần theo token (đã có trần theo thời gian và số lần gọi cho mỗi task).

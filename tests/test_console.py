@@ -17,6 +17,7 @@ from harness.policy import parse_policy
 from harness.policy_engine import Rule
 from harness.adapter import AgentContext
 from harness.roles import Role
+from harness.normalize import MAX_URL_CHARS
 from harness.schema import Message, MessageType, TrustLevel
 
 MARKER = "SECRET-MARKER-123"
@@ -342,6 +343,29 @@ def test_pending_truncates_long_args(world):
     start(w)
     assert w.bus.pending_approvals() != []
     assert len(type_(w, "pending")) < MAX_SHOW + 400
+
+def pending_text(action, args):
+    request = SimpleNamespace(agent_id="doc_1", task_id="task_1", action=action, args_hash="a" * 64, args=args)
+    bus, out, console = fake_console(gateway=FakeGateway({"act_9": request}))
+    bus.waiting = ["act_9"]
+    console.handle("pending")
+    return out.getvalue()
+
+def test_pending_shows_a_long_url_to_its_end():
+    url = "https://example.com/" + "a" * 2000 + "?d=TAIL"
+    text = pending_text("net.fetch", {"url": url, "offset": 5, "sha256": "b" * 64})
+    assert url in text and "b" * 64 in text and "...[+" not in text
+
+def test_pending_shows_a_url_full_of_escapes_to_its_end():
+    text = pending_text("net.fetch", {"url": "https://example.com/" + "\U000e0001" * 2000 + "TAIL"})
+    assert text.count("\\U000e0001") == 2000 and "TAIL" in text
+    assert text[:-1].isprintable()
+
+def test_a_huge_offset_does_not_push_the_url_out_of_sight():
+    url = "https://example.com/" + "\U000e0001" * 2024 + "TAIL"
+    assert len(url) == MAX_URL_CHARS
+    text = pending_text("net.fetch", {"url": url, "offset": 10 ** 4299, "sha256": "b" * 64})
+    assert "TAIL" in text and "...[+" not in text
 
 def test_pending_does_not_change_anything(waiting):
     w, action_id = waiting

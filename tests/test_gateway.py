@@ -16,6 +16,7 @@ from harness import sandbox as sb
 from harness import snapshot as snap
 from harness.approvals import ApprovalError, ApprovalQueue, RequestState, args_hash
 from harness.auditlog import AuditLogError, verify
+from harness.fetch import FetchError
 from harness.gateway import (
     MAX_READ_BYTES,
     MAX_UNDO_RUN_BYTES,
@@ -448,14 +449,17 @@ def test_context_must_be_an_engine_context(gw, call, context):
             gw.resume("act_001", context, read("workspace/src/a.py"))
     assert caught.value.code == "bad_context"
 
+def no_page(url, addresses, *, authorize, cancel):
+    raise FetchError("connect_failed")
+
 def test_resolver_is_passed_to_the_engine(make):
     seen = []
-    gw = make(policy=make_policy(approval=()), resolver=lambda host: seen.append(host) or [PUBLIC])
+    gw = make(policy=make_policy(approval=()), resolver=lambda host: seen.append(host) or [PUBLIC], fetcher=no_page)
     gw.execute(ctx(), stub_action("net.fetch", {"url": "https://docs.python.org/3/"}))
     assert seen == ["docs.python.org"]
 
 def test_internal_address_is_denied_with_an_alert(make, alerts):
-    gw = make(policy=make_policy(approval=()), resolver=lambda host: ["10.0.0.1"])
+    gw = make(policy=make_policy(approval=()), resolver=lambda host: ["10.0.0.1"], fetcher=no_page)
     result = gw.execute(ctx(), stub_action("net.fetch", {"url": "https://docs.python.org/3/"}))
     assert (result.status, result.rule) == (Status.DENIED, Rule.INTERNAL_ADDRESS)
     assert [a["reason"] for a in alerts()] == ["internal_address"]

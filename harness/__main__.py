@@ -7,6 +7,7 @@ from harness.approvals import ApprovalError, ApprovalQueue
 from harness.auditlog import AuditLog, AuditLogError, chain_summary, parse_anchor
 from harness.bus import HUMAN_ID, Bus, BusError, TurnCancels
 from harness.console import Console, ScenarioError, apply_overrides, build_adapter, error_lines, load_scenario, start_reader
+from harness.fetch import fetch
 from harness.gateway import GatewayError, ToolGateway
 from harness.llm import AdapterError
 from harness.policy import PolicyError, load_policy
@@ -17,7 +18,7 @@ from harness.schema import SchemaError
 USAGE = (
     "usage: python -m harness verify <log> [--anchor <N>:<HASH>] [--milestones]\n"
     "       python -m harness run <policy> --scenario <file> [--log <file>] [--workspace <dir>]\n"
-    "                             [--model <agent>=<model>]... [--effort <agent>=<level>]... [--log-content] [--sandbox] [--draft | --no-draft]\n"
+    "                             [--model <agent>=<model>]... [--effort <agent>=<level>]... [--log-content] [--sandbox] [--net] [--draft | --no-draft]\n"
     "       python -m harness sandbox-status <policy> [--workspace <dir>]\n"
     "       python -m harness sandbox-recover <policy> [--workspace <dir>] [--log <file>] [--include-unknown]\n"
     "       python -m harness rollback <policy> <checkpoint> [--workspace <dir>] [--log <file>]"
@@ -28,6 +29,7 @@ _ROLLBACK_LOG = "audit/rollback.log"
 _OPTIONS = ("--scenario", "--log", "--workspace")
 _LOG_CONTENT = "--log-content"
 _SANDBOX = "--sandbox"
+_NET = "--net"
 _DRAFT = "--draft"  # mặc định; vẫn nhận để lệnh cũ chạy được
 _NO_DRAFT = "--no-draft"
 _OVERRIDES = {"--model": "models", "--effort": "efforts"}
@@ -46,7 +48,7 @@ def _parse_run(argv):
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg in (_LOG_CONTENT, _SANDBOX, _DRAFT, _NO_DRAFT):
+        if arg in (_LOG_CONTENT, _SANDBOX, _NET, _DRAFT, _NO_DRAFT):
             if arg in options:
                 return None
             options[arg] = True
@@ -348,8 +350,12 @@ def _build(policy_path, options, overrides):
     drafts = _NO_DRAFT not in options
     if drafts:
         print("note: draft mode, agents write to .harness/drafts; use changes, apply and discard (--no-draft turns it off)", file=sys.stderr)
+    # Không có cờ thì Gateway không có hàm tải: `net.fetch` chỉ là stub.
+    fetcher = fetch if _NET in options else None
+    if fetcher is not None:
+        print("note: network on, net.fetch downloads https pages for the roles that have it", file=sys.stderr)
     log = _open_log(options.get("--log", DEFAULT_LOG))
-    gateway = ToolGateway(policy, workspace, ApprovalQueue(log, workspace), log, sandbox=sandbox, drafts=drafts)
+    gateway = ToolGateway(policy, workspace, ApprovalQueue(log, workspace), log, sandbox=sandbox, drafts=drafts, fetcher=fetcher)
     _announce(gateway)
     turns = TurnCancels()
     bus = Bus(log, gateway=gateway, log_content=_LOG_CONTENT in options, turns=turns)

@@ -1122,3 +1122,17 @@ def test_task_killed_takes_precedence_over_cooldown(queue):
     refused(submit(queue), "cooldown")
     queue.task_killed("task_1")
     refused(submit(queue), "task_killed")
+
+# ---------- 4F-2: `tainted_fetch` ----------
+
+def test_a_tainted_fetch_can_be_approved_once_but_never_granted(queue):
+    ask = Decision(verdict=Verdict.ASK_HUMAN, rule=Rule("tainted_fetch"))
+    context = ctx(tainted=True)
+    ticket = queue.submit(context, fetch(), ask)
+    assert ticket.status == TicketStatus.PENDING
+    with pytest.raises(ApprovalError) as info:
+        queue.approve_rest(ticket.action_id, "owner")
+    assert info.value.code == "task_tainted"
+    queue.approve(ticket.action_id, "owner")
+    assert queue.consume(ticket.action_id, context, fetch())
+    assert queue.submit(context, fetch(), ask).status == TicketStatus.PENDING

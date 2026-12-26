@@ -1,5 +1,5 @@
 # File này nằm ngoài tầm với của agent: chỉ chủ dự án sửa.
-# Nhóm bốn role. Verifier đọc bản nháp, Doc Reader chỉ đọc tài liệu.
+# Nhóm bốn role. Verifier đọc bản nháp, Doc Reader chỉ đọc tài liệu và là role duy nhất có mạng.
 version: 1
 
 forbidden_paths:
@@ -38,6 +38,7 @@ roles:
     max_tool_calls: 100
 
   doc_reader:
-    actions: [msg.send, task.report, fs.read]
+    actions: [msg.send, task.report, fs.read, net.fetch]   # net.fetch chỉ tải thật khi `run --net`
     fs_read: ["docs/**"]
+    net_domains: ["docs.python.org"]   # ghi đích danh, không dùng `*.`; host khác phải hỏi chủ dự án
     max_tool_calls: 100

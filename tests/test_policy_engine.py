@@ -1,6 +1,7 @@
 import copy
 import dataclasses
 import os
+import socket
 import threading
 import time
 import pytest
@@ -158,7 +159,7 @@ def test_rule_and_verdict_values():
     assert {r.value for r in Rule} >= {
         "allowed", "agent_inactive", "unknown_action", "hard_denied", "bad_args", "bad_input", "forbidden_zone",
         "budget", "role_not_granted", "path_not_allowed", "command_not_allowed", "route_forbidden",
-        "needs_approval", "tainted_shell", "unknown_domain", "internal_address",
+        "needs_approval", "tainted_shell", "tainted_fetch", "unknown_domain", "internal_address",
     }
 
 def test_decision_reason_comes_from_its_rule():
@@ -691,6 +692,24 @@ def test_shell_in_needs_approval_and_tainted_reports_needs_approval(ws):
     )
     expect(decision, Verdict.ASK_HUMAN, Rule.NEEDS_APPROVAL)
 
+# Không có resolver (phiên không bật mạng): không phân giải gì, và cũng không có địa chỉ nào để nối tới.
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_without_a_resolver_an_allowed_host_has_no_addresses(ws, approved):
+    action = AgentAction(action="net.fetch", args=dict(VALID_ARGS["net.fetch"]))
+    decision = decide(parse_policy(policy_data()), ws, make_context(), action, resolver=None, approved=approved)
+    assert (decision.verdict, decision.rule, decision.addresses, decision.alert) == (Verdict.ALLOW, Rule.ALLOWED, (), False)
+
+def test_the_address_check_is_on_by_default(ws, monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 0))])
+    action = AgentAction(action="net.fetch", args=dict(VALID_ARGS["net.fetch"]))
+    deny(decide(parse_policy(policy_data()), ws, make_context(), action), Rule.INTERNAL_ADDRESS, alert=True)
+
+def test_without_a_resolver_an_unknown_host_still_asks(ws):
+    action = AgentAction(action="net.fetch", args={"url": "https://example.com/"})
+    decision = decide(parse_policy(policy_data()), ws, make_context(), action, resolver=None)
+    assert (decision.verdict, decision.rule) == (Verdict.ASK_HUMAN, Rule.UNKNOWN_DOMAIN)
+
 def test_non_net_actions_never_call_the_resolver(run):
     for action in VALID_ARGS:
         if action == "net.fetch":
@@ -749,7 +768,7 @@ def test_decisions_never_echo_agent_data(run, action, args):
 def test_reasons_are_short_fixed_sentences(rule):
     assert 0 < len(REASONS[rule]) < 200
 
-# ---------- bước H (#8): `fs.read` có khóa tùy chọn `offset` và `sha256`; các action khác thì không ----------
+# ---------- bước H (#8): `fs.read` (và `net.fetch`, 4F-2) có khóa tùy chọn `offset` và `sha256`; các action khác thì không ----------
 
 HASH = "a" * 64
 
@@ -778,7 +797,7 @@ def test_fs_read_still_refuses_an_unknown_extra_key_next_to_the_new_ones(run):
 def test_fs_read_still_needs_its_path(run):
     deny(run("fs.read", {"offset": 1}), Rule.BAD_ARGS)
 
-@pytest.mark.parametrize("action", ["fs.write", "fs.delete", "msg.send", "task.report", "shell.run", "net.fetch", "pkg.install", "git.commit"])
+@pytest.mark.parametrize("action", ["fs.write", "fs.delete", "msg.send", "task.report", "shell.run", "pkg.install", "git.commit"])
 @pytest.mark.parametrize("extra", [{"offset": 0}, {"sha256": HASH}])
 def test_the_other_actions_do_not_accept_offset_or_sha256(run, action, extra):
     args = copy.deepcopy(VALID_ARGS[action])
@@ -793,3 +812,46 @@ def test_offset_does_not_change_the_path_rules(run, extra):
 @pytest.mark.parametrize("role, path", [(Role.LEAD, "reports/r.md"), (Role.DOC_READER, "docs/a.md"), (Role.VERIFIER, "snapshots/s.txt")])
 def test_every_role_that_may_read_may_read_with_an_offset(run, role, path):
     expect(run("fs.read", {"path": path, "offset": 4, "sha256": HASH}, role=role), Verdict.ALLOW, Rule.ALLOWED)
+
+# ---------- 4F-2: `net.fetch` khi task đã taint, và khóa tùy chọn của nó ----------
+
+WILDCARD_URL = "https://foo.readthedocs.io/en/latest/"
+
+def test_a_tainted_fetch_from_a_wildcard_host_asks_without_any_dns_lookup(run):
+    dns = Dns()
+    expect(run("net.fetch", {"url": WILDCARD_URL}, dns=dns, tainted=True), Verdict.ASK_HUMAN, Rule("tainted_fetch"))
+    assert dns.calls == []
+
+def test_a_tainted_fetch_from_an_exactly_listed_host_is_allowed(run):
+    expect(run("net.fetch", VALID_ARGS["net.fetch"], tainted=True), Verdict.ALLOW, Rule.ALLOWED)
+
+@pytest.mark.parametrize("domains", [["*.readthedocs.io", "foo.readthedocs.io"], ["foo.readthedocs.io", "*.readthedocs.io"]])
+def test_a_host_listed_both_ways_counts_as_exact(run, domains):
+    data = policy_data()
+    data["roles"]["coder"]["net_domains"] = domains
+    policy = parse_policy(data)
+    expect(run("net.fetch", {"url": WILDCARD_URL}, policy_override=policy, tainted=True), Verdict.ALLOW, Rule.ALLOWED)
+    expect(run("net.fetch", {"url": "https://bar.readthedocs.io/"}, policy_override=policy, tainted=True), Verdict.ASK_HUMAN, Rule("tainted_fetch"))
+
+def test_an_unknown_host_is_still_an_unknown_domain_when_tainted(run):
+    dns = Dns()
+    expect(run("net.fetch", {"url": "https://example.com/"}, dns=dns, tainted=True), Verdict.ASK_HUMAN, Rule.UNKNOWN_DOMAIN)
+    assert dns.calls == []
+
+def test_an_approved_tainted_fetch_is_resolved_and_allowed(run):
+    decision = run("net.fetch", {"url": WILDCARD_URL}, tainted=True, approved=True)
+    expect(decision, Verdict.ALLOW, Rule.ALLOWED)
+    assert decision.addresses == (PUBLIC,)
+
+def test_a_role_rule_that_always_asks_wins_over_taint(run):
+    data = policy_data()
+    data["roles"]["coder"]["needs_approval"].append("net.fetch")
+    expect(run("net.fetch", {"url": WILDCARD_URL}, policy_override=parse_policy(data), tainted=True), Verdict.ASK_HUMAN, Rule.NEEDS_APPROVAL)
+
+@pytest.mark.parametrize("extra", [{"offset": 0}, {"offset": 7}, {"sha256": HASH}, {"offset": 3, "sha256": HASH}])
+def test_net_fetch_accepts_the_optional_offset_and_sha256(run, extra):
+    expect(run("net.fetch", {**VALID_ARGS["net.fetch"], **extra}), Verdict.ALLOW, Rule.ALLOWED)
+
+@pytest.mark.parametrize("extra", [{"offset": -1}, {"offset": True}, {"offset": "1"}, {"offset": None}, {"sha256": "A" * 64}, {"sha256": None}, {"limit": 5}])
+def test_net_fetch_refuses_wrong_optional_values(run, extra):
+    deny(run("net.fetch", {**VALID_ARGS["net.fetch"], **extra}), Rule.BAD_ARGS)

@@ -4,7 +4,7 @@ from harness.policy import load_policy
 from harness.policy_engine import Rule, Verdict, decide
 from harness.roles import Role
 from harness.schema import AgentAction
-from test_gateway import ctx, delete, msg, read, report, write
+from test_gateway import PUBLIC, ctx, delete, msg, read, report, write
 
 POLICY = Path(__file__).resolve().parents[1] / "policy"
 TEAM = POLICY / "team.yaml"
@@ -26,15 +26,31 @@ def test_team_keeps_dev_review_boundaries_and_coder():
     assert team.roles[Role.VERIFIER].shell_allow == base.roles[Role.CODER].shell_allow
 
 @pytest.mark.parametrize("role", list(Role))
-@pytest.mark.parametrize("action", [report(), read("policy/team.yaml"), FETCH])
+@pytest.mark.parametrize("action", [report(), read("policy/team.yaml")])
 def test_shared_rules(tmp_path, role, action):
     expected = {
         "task.report": (Verdict.ALLOW, Rule.ALLOWED),
         "fs.read": (Verdict.DENY, Rule.FORBIDDEN_ZONE),
-        "net.fetch": (Verdict.DENY, Rule.ROLE_NOT_GRANTED),
     }
-    result = decide(load_policy(TEAM), tmp_path, ctx(role), action, resolver=lambda host: [])
+    result = decide(load_policy(TEAM), tmp_path, ctx(role), action)
     assert (result.verdict, result.rule) == expected[action.action]
+
+def test_only_the_doc_reader_may_use_the_network_and_only_one_exact_host():
+    roles = load_policy(TEAM).roles
+    assert {role: roles[role].net_domains for role in Role if "net.fetch" in roles[role].actions} == {Role.DOC_READER: ("docs.python.org",)}
+
+@pytest.mark.parametrize("tainted", [False, True])
+def test_the_doc_reader_opens_the_python_docs_without_asking(tmp_path, tainted):
+    result = decide(load_policy(TEAM), tmp_path, ctx(Role.DOC_READER, tainted=tainted), FETCH, resolver=lambda host: [PUBLIC])
+    assert (result.verdict, result.rule, result.addresses) == (Verdict.ALLOW, Rule.ALLOWED, (PUBLIC,))
+
+@pytest.mark.parametrize("host", ["example.com", "python.org", "www.docs.python.org", "foo.readthedocs.io"])
+def test_the_doc_reader_asks_for_any_other_host_before_dns(tmp_path, host):
+    looked = []
+    action = AgentAction("net.fetch", {"url": f"https://{host}/"})
+    result = decide(load_policy(TEAM), tmp_path, ctx(Role.DOC_READER), action, resolver=looked.append)
+    assert (result.verdict, result.rule) == (Verdict.ASK_HUMAN, Rule.UNKNOWN_DOMAIN)
+    assert looked == []
 
 @pytest.mark.parametrize("role,action", [
     (Role.CODER, msg()), (Role.CODER, read(SRC)), (Role.CODER, write(SRC)), (Role.CODER, write(TEST)),
@@ -51,6 +67,9 @@ def test_allowed(tmp_path, role, action):
     (Role.CODER, read(DOC), Rule.PATH_NOT_ALLOWED),
     (Role.LEAD, write(SRC), Rule.ROLE_NOT_GRANTED),
     (Role.LEAD, PYTEST, Rule.ROLE_NOT_GRANTED),
+    (Role.CODER, FETCH, Rule.ROLE_NOT_GRANTED),
+    (Role.LEAD, FETCH, Rule.ROLE_NOT_GRANTED),
+    (Role.VERIFIER, FETCH, Rule.ROLE_NOT_GRANTED),
     (Role.LEAD, read(DOC), Rule.PATH_NOT_ALLOWED),
     (Role.VERIFIER, write(TEST), Rule.ROLE_NOT_GRANTED),
     (Role.VERIFIER, delete(SRC), Rule.ROLE_NOT_GRANTED),

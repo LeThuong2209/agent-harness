@@ -19,12 +19,13 @@ from harness import checkpoint, snapshot
 from harness.approvals import ApprovalError, TicketStatus, args_hash
 from harness.auditlog import AuditLogError
 from harness.draft import DraftError, create_draft, hold_run, list_old, open_work, remove_draft, remove_old
-from harness.normalize import NormalizeError, path_matches, resolve_path, split_command, system_resolver
+from harness.fetch import FetchError
+from harness.normalize import NormalizeError, parse_fetch_url, path_matches, resolve_path, split_command, system_resolver
 from harness.policy import Policy
 from harness.policy_engine import REASONS, EngineContext, Rule, Verdict, decide
 from harness.roles import Role
 from harness.sandbox import SandboxError
-from harness.schema import ACTION_CATALOG, MAX_BODY_CHARS
+from harness.schema import ACTION_CATALOG, MAX_BODY_CHARS, AgentAction
 
 MAX_READ_BYTES = 1_048_576
 MAX_WRITE_BYTES = 1_048_576
@@ -35,7 +36,7 @@ UNDO_ENTRY_BYTES = 4096
 HARNESS_ZONE = ".harness/**"
 # Nhắn tin và báo cáo không phải gọi tool (giống policy_engine): không tính vào ngân sách.
 _NOT_TOOL_CALLS = frozenset({"msg.send", "task.report"})
-# shell.run chỉ chạy khi bên khởi tạo cấp sandbox.
+# shell.run chỉ chạy khi bên khởi tạo cấp `sandbox`, net.fetch chỉ khi cấp `fetcher`.
 _STUBBED = frozenset({"shell.run", "net.fetch", "pkg.install", "git.commit"})
 _FS_ACTIONS = frozenset({"fs.read", "fs.write", "fs.delete"})
 _SYMLINK_ERRNOS = (errno.ELOOP, errno.EMLINK)
@@ -140,6 +141,15 @@ def _safe_id(value):
 
 def _digest(data):
     return {"length": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+def _part(text, sha256, args):
+    """Phần từ ký tự `offset` và metadata đọc. Nguồn bị rút ngắn phải báo changed trước bad_offset."""
+    if "sha256" in args and args["sha256"] != sha256:
+        raise _Refused("changed")
+    offset = args.get("offset", 0)
+    if offset > len(text):
+        raise _Refused("bad_offset")
+    return text[offset:], {"offset": offset, "total_chars": len(text), "sha256": sha256}
 
 def _shell_data(result):
     """Chừa 512 ký tự cho các trường của Bus, tính cả lần escape chuỗi data bên ngoài."""
@@ -293,7 +303,7 @@ class ToolGateway:
     def __init__(self, policy, workspace_root, queue, log, *, resolver=system_resolver,
                  max_read_bytes=MAX_READ_BYTES, max_write_bytes=MAX_WRITE_BYTES,
                  max_undo_run_bytes=MAX_UNDO_RUN_BYTES, max_undo_total_bytes=MAX_UNDO_TOTAL_BYTES,
-                 min_free_bytes=MIN_FREE_BYTES, sandbox=None, drafts=False):
+                 min_free_bytes=MIN_FREE_BYTES, sandbox=None, drafts=False, fetcher=None):
         if not isinstance(policy, Policy):
             raise GatewayError("bad_config", "policy must be a Policy")
         for name, value in (("max_read_bytes", max_read_bytes), ("max_write_bytes", max_write_bytes),
@@ -312,7 +322,10 @@ class ToolGateway:
             raise GatewayError("bad_config", "workspace root is not usable") from None
         if sandbox is not None and (not callable(getattr(sandbox, "run", None)) or not _valid_state(sandbox, real_root)):
             raise GatewayError("bad_config", "sandbox must have run and a private state directory")
+        if fetcher is not None and not callable(fetcher):
+            raise GatewayError("bad_config", "fetcher must be callable")
         self._sandbox = sandbox
+        self._fetcher = fetcher
         self._cancel_lock = threading.Lock()
         self._active = {}
         if HARNESS_ZONE not in policy.forbidden_paths:
@@ -331,7 +344,8 @@ class ToolGateway:
         self._root_id = (info.st_dev, info.st_ino)
         self._queue = queue
         self._log = log
-        self._resolver = resolver
+        # Không có hàm tải thì không hỏi DNS: tên miền con chở được dữ liệu ra ngoài qua chính truy vấn đó.
+        self._resolver = None if fetcher is None else resolver
         self._max_read = max_read_bytes
         self._max_write = max_write_bytes
         self._undo_run_cap = max_undo_run_bytes
@@ -731,7 +745,7 @@ class ToolGateway:
     def _conclude(self, context, action, decision, action_id, approved_by, cancel):
         self._append("decided", self._decided(context, action, action_id, decision, approved_by))
         if decision.verdict is Verdict.ALLOW:
-            return self._perform(context, action, action_id, cancel)
+            return self._perform(context, action, decision, action_id, cancel)
         if decision.alert:
             self._try_alert(decision.rule.value, context, action_id)
         status = Status.PAUSED if decision.verdict is Verdict.PAUSED_BUDGET else Status.DENIED
@@ -739,11 +753,13 @@ class ToolGateway:
 
     # ---------- thực thi ----------
 
-    def _perform(self, context, action, action_id, cancel):
+    def _perform(self, context, action, decision, action_id, cancel):
         name = action.action
         base = {"action_id": action_id, "agent_id": context.agent_id, "task_id": context.task_id, "action": name}
         if name == "shell.run" and self._sandbox is not None:
             return self._shell(context, action, base, cancel)
+        if name == "net.fetch" and self._fetcher is not None:
+            return self._fetch(context, action, base, decision.addresses, cancel)
         if name in _STUBBED:
             self._close("stubbed", {**base, "stub": True}, effect=False)
             return ToolResult(Status.STUBBED, Rule.ALLOWED, action_id)
@@ -874,6 +890,65 @@ class ToolGateway:
                     os.rmdir(nonce, dir_fd=parent)
                 except (OSError, _Refused, snapshot.SnapshotError):
                     alerts.add("cleanup_pending")
+
+    def _fetch(self, context, action, base, addresses, cancel):
+        """Tải một trang. Mỗi redirect hỏi lại `decide()`; đã nối được tới máy chủ nào thì task bị taint, kể cả khi lỗi."""
+        action_id, url = base["action_id"], action.args["url"]
+        first = parse_fetch_url(url)
+        trip = {"host": first, "http_status": None, "redirects": 0, "address": None}
+        redirect_rule = None
+
+        def authorize(target):
+            nonlocal redirect_rule
+            step = AgentAction(action="net.fetch", args={"url": target})
+            # Redirect không phải một lần gọi tool nên không xét ngân sách.
+            decision, _ = self._decide(context, step, action_id, 0, approved=False)
+            if decision is not None and decision.verdict is Verdict.ASK_HUMAN and parse_fetch_url(target) == first:
+                # Còn phải hỏi về chính host đầu tiên nghĩa là chủ dự án đã duyệt nó cho lần tải này.
+                decision, _ = self._decide(context, step, action_id, 0, approved=True)
+            if decision is None:
+                return None
+            if decision.verdict is not Verdict.ALLOW:
+                redirect_rule = decision.rule.value
+                if decision.alert:
+                    self._try_alert(redirect_rule, context, action_id)
+                return None
+            trip["host"] = parse_fetch_url(target)
+            return decision.addresses
+
+        if cancel is None:
+            cancel = threading.Event()
+        with self._cancel_lock:
+            self._active[context.task_id] = (context.agent_id, cancel)
+        error = None
+        connected = True
+        try:
+            if cancel.is_set():
+                raise FetchError("cancelled")
+            page = self._fetcher(url, addresses, authorize=authorize, cancel=cancel)
+            trip.update(host=page.host, http_status=page.status, redirects=page.redirects, address=page.address)
+            # Băm chữ đã rút, không băm byte gốc: agent chỉ thấy chữ.
+            data, meta = _part(page.text, hashlib.sha256(page.text.encode("utf-8")).hexdigest(), action.args)
+        except FetchError as exc:
+            error, connected = exc.code, exc.connected
+            trip.update(http_status=exc.status, redirects=exc.redirects, address=exc.address)
+        except NormalizeError as exc:
+            # Chỉ URL đầu tiên gây lỗi này, trước khi nối đi đâu.
+            error, connected = exc.code, False
+        except _Refused as refused:
+            error = refused.code
+        except Exception:
+            # Không rõ đã nối hay chưa: coi như đã nối.
+            error = "fetch_error"
+            self._try_alert(error, context, action_id)
+        finally:
+            with self._cancel_lock:
+                del self._active[context.task_id]
+        if error is not None:
+            self._close("failed", {**base, **trip, "error": error, "redirect_rule": redirect_rule}, effect=connected)
+            return ToolResult(Status.FAILED, Rule.ALLOWED, action_id, error=error, taints=connected)
+        self._close("executed", {**base, **trip, "length": page.length, "sha256": page.sha256}, effect=True)
+        return ToolResult(Status.EXECUTED, Rule.ALLOWED, action_id, data, _UNTRUSTED, taints=True, meta=meta)
 
     def _fs(self, context, action, base):
         """Chạy fs.read, fs.write hoặc fs.delete. Trả về (dữ liệu, trường ghi log, taint, metadata đọc)."""
@@ -1006,15 +1081,10 @@ class ToolGateway:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             raise _Refused("bad_encoding") from None
-        # Băm toàn bộ byte trước khi cắt theo ký tự. Tệp bị rút ngắn phải báo changed trước bad_offset.
+        # Băm toàn bộ byte trước khi cắt theo ký tự.
         extra = _digest(data)
-        if "sha256" in args and args["sha256"] != extra["sha256"]:
-            raise _Refused("changed")
-        offset = args.get("offset", 0)
-        if offset > len(text):
-            raise _Refused("bad_offset")
-        meta = {"offset": offset, "total_chars": len(text), "sha256": extra["sha256"]}
-        return text[offset:], extra, meta
+        part, meta = _part(text, extra["sha256"], args)
+        return part, extra, meta
 
     def _write(self, root_fd, parent_fd, leaf, rel, action_id, body):
         try:

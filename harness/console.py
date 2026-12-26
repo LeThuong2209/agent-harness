@@ -21,6 +21,7 @@ from harness.bus import ALL_ID, HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_S
 from harness.gateway import GatewayError
 from harness.llm import DEFAULT_MAX_CALLS, DEFAULT_TIMEOUT, EFFORTS, AdapterError, LlmAdapter, check_effort, check_model
 from harness.mock import MockAgent
+from harness.normalize import MAX_URL_CHARS
 from harness.ollama import DEFAULT_PORT, OllamaAdapter
 from harness.claude_cli import ClaudeCliAdapter
 from harness.codex_cli import CodexCliAdapter
@@ -31,6 +32,9 @@ from harness.review import exact, is_escaped, is_test, quoted, render
 from harness.text import MAX_SHOW, sanitize
 
 MAX_LINE = 200
+# Đủ chỗ cho một URL dài nhất mà mọi ký tự đều bị escape (10 ký tự mỗi chữ), cùng các khóa còn lại
+# (`offset` là số nguyên dài tới 4.300 chữ số, giới hạn của Python).
+_MAX_SHOW_FETCH = 10 * MAX_URL_CHARS + 5_000
 MAX_SCENARIO_BYTES = 1_000_000
 _IDENT = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _COUNT = re.compile(r"[0-9]+")
@@ -763,9 +767,11 @@ class Console:
             if request is None:
                 continue
             shown += 1
+            # Dữ liệu tuồn ra có thể nằm ở đuôi URL: chủ dự án phải thấy hết trước khi duyệt.
+            limit = _MAX_SHOW_FETCH if request.action == "net.fetch" else MAX_SHOW
             self._say(
                 f"{sanitize(action_id)} agent={sanitize(request.agent_id)} task={sanitize(request.task_id)} "
-                f"action={sanitize(request.action)} hash={request.args_hash[:16]} args={render_args(request.args)}"
+                f"action={sanitize(request.action)} hash={request.args_hash[:16]} args={render_args(request.args, limit)}"
             )
         if shown == 0:
             self._say("no pending requests")

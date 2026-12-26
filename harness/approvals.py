@@ -14,7 +14,7 @@ from harness.policy_engine import Rule, Verdict
 from harness.schema import ACTION_CATALOG
 
 # Chỉ các rule mà Policy Engine trả kèm ASK_HUMAN mới được vào hàng đợi.
-_ASK_RULES = frozenset({Rule.NEEDS_APPROVAL, Rule.TAINTED_SHELL, Rule.UNKNOWN_DOMAIN})
+_ASK_RULES = frozenset({Rule.NEEDS_APPROVAL, Rule.TAINTED_SHELL, Rule.TAINTED_FETCH, Rule.UNKNOWN_DOMAIN})
 
 class ApprovalError(ValueError):
     def __init__(self, code, detail):
