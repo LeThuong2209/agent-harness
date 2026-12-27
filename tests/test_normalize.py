@@ -392,9 +392,14 @@ def test_resolver_receives_the_host():
     "::1", "::", "fe80::1", "fc00::1", "fd00::1", "ff02::1",
     "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::ffff:93.184.216.34",
     "64:ff9b::7f00:1", "2002:7f00:1::",
+    "::7f00:1", "::ffff:0:7f00:1", "1fff::1", "4000::1", "5f00::1", "fec0::1",
 ])
 def test_internal_addresses_are_blocked(address):
     assert code_of(resolve_public, "a.com", lambda host: [address]) == "blocked_host"
+
+@pytest.mark.parametrize("address", ["2003::1", "2a00:1450:4001:81b::200e", "3000::1"])
+def test_the_whole_ipv6_unicast_range_is_public(address):
+    assert resolve_public("a.com", lambda host: [address]) == (address,)
 
 def test_one_internal_address_blocks_the_whole_host():
     assert code_of(resolve_public, "a.com", lambda host: [PUBLIC_V4, "10.0.0.1"]) == "blocked_host"

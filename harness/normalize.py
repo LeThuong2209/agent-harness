@@ -21,6 +21,7 @@ HTTPS_PORT = 443
 _HOST = re.compile(rf"{HOST_LABEL}(?:\.{HOST_LABEL})+")
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _SIX_TO_FOUR = ipaddress.ip_network("2002::/16")
+_UNICAST_V6 = ipaddress.ip_network("2000::/3")
 
 class NormalizeError(ValueError):
     def __init__(self, code, detail):
@@ -209,6 +210,9 @@ def _is_public(address):
     # Địa chỉ IPv4-mapped (::ffff:a.b.c.d) và NAT64/6to4 nhúng IPv4 vào IPv6: chặn hết,
     # vì DNS công cộng không có lý do trả về chúng.
     if address.version == 6 and (address.ipv4_mapped is not None or address in _NAT64 or address in _SIX_TO_FOUR):
+        return False
+    # `is_global` coi mọi dải chưa cấp hoặc đã bỏ (`::a.b.c.d`, `fec0::/10`) là công cộng; IPv6 công cộng chỉ nằm trong 2000::/3.
+    if address.version == 6 and address not in _UNICAST_V6:
         return False
     return address.is_global and not address.is_multicast
 

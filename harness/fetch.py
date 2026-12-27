@@ -39,7 +39,7 @@ _CELLS = frozenset({"td", "th"})
 _RAW = frozenset({"script", "style"})
 
 class FetchError(ValueError):
-    """`connected`: đã nối được tới một máy chủ ở bất kỳ chặng nào. `address`: địa chỉ nối được gần nhất."""
+    """`connected`: đã nối được tới một máy chủ ở bất kỳ chặng nào. `address`: địa chỉ đã nối của host hiện tại, nếu có."""
     def __init__(self, code, *, status=None, redirects=0, address=None, connected=False):
         super().__init__(code)
         self.code = code
@@ -99,7 +99,8 @@ class _TextParser(HTMLParser):
             self._separate(tag)
 
     def handle_data(self, data):
-        if self._raw is not None or self._templates:
+        # Rỗng khi đoạn chữ chỉ gồm mã ký tự không hợp lệ, ví dụ `&#1;`.
+        if not data or self._raw is not None or self._templates:
             return
         if self._pre:
             self._emit(data)
@@ -172,6 +173,7 @@ class _Trip:
         self.status = None
         self.redirects = 0
         self.address = None
+        self.connected = False
         self._deadline = time.monotonic() + FETCH_TIMEOUT
         self._sock = None
         self._lock = threading.Lock()
@@ -188,7 +190,7 @@ class _Trip:
         return self._deadline - time.monotonic()
 
     def error(self, code):
-        return FetchError(code, status=self.status, redirects=self.redirects, address=self.address, connected=self.address is not None)
+        return FetchError(code, status=self.status, redirects=self.redirects, address=self.address, connected=self.connected)
 
     def check(self):
         if self.cancel.is_set():
@@ -216,13 +218,15 @@ class _Trip:
             time.sleep(_POLL)
 
 def _connect(trip, addresses):
-    for address in addresses:
+    for index, address in enumerate(addresses):
         trip.check()
         try:
-            sock = _dial(address, trip.left(), trip.cancel)
+            # Chia đều thời gian còn lại: một địa chỉ không trả lời không được dùng hết phần của các địa chỉ sau.
+            sock = _dial(address, trip.left() / (len(addresses) - index), trip.cancel)
         except OSError:
             continue
         trip.address = address
+        trip.connected = True
         return sock
     trip.check()
     raise trip.error("connect_failed")
@@ -344,6 +348,9 @@ def fetch(url, addresses, *, authorize, cancel=None):
             except ValueError:
                 raise trip.error("redirect_refused") from None
             addresses = authorize(url)
+            if addresses:
+                # Từ đây là host mới: địa chỉ của host cũ không được đứng cạnh tên nó trong log.
+                trip.address = None
             trip.check()
             if not addresses:
                 raise trip.error("redirect_refused")

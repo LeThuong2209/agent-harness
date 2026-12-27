@@ -5,11 +5,13 @@ import threading
 import pytest
 import harness.gateway as gateway_module
 from harness.fetch import FetchError, Page
+from harness.fetch import fetch as real_fetch
 from harness.gateway import GatewayError, Status
 from harness.normalize import NormalizeError
 from harness.policy import parse_policy
 from harness.policy_engine import Rule
 from harness.schema import AgentAction
+from test_fetch import moved, site
 from test_gateway import PUBLIC, FlakyLog, clock, ctx, kinds, make, policy_data, queue, ws
 
 EXACT = "docs.python.org"
@@ -310,6 +312,15 @@ def test_a_failure_after_a_redirect_names_the_host_that_was_reached(net, events)
     gw, _ = net(run)
     gw.execute(ctx(), fetch())
     assert events("failed")[0]["data"]["host"] == OTHER
+
+def test_the_log_never_pairs_a_host_with_the_address_of_another(make, queue, events, site):
+    site.serve(moved(url(OTHER)))
+    site.refuse(ConnectionRefusedError())
+    gw = make(policy=net_policy(), queue=queue, fetcher=real_fetch, resolver=Dns(pypi_org=["93.184.216.35"]))
+    result = gw.execute(ctx(), fetch())
+    assert (result.error, result.taints) == ("connect_failed", True)
+    data = events("failed")[0]["data"]
+    assert (data["host"], data["address"], data["redirects"]) == (OTHER, None, 1)
 
 def test_a_redirect_to_an_internal_address_is_refused_with_an_alert(net, events, alerts):
     run = hops(url(OTHER))

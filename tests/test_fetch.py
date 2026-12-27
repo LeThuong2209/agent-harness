@@ -309,10 +309,32 @@ def test_every_address_shares_one_time_limit(site, short):
     assert 2 <= len(given) <= 4
     assert given == sorted(given, reverse=True) and given[0] <= 0.3 and given[1] <= 0.21
 
+def hang(timeout, cancel):
+    time.sleep(timeout)
+    raise TimeoutError
+
+def test_an_address_that_never_answers_leaves_time_for_the_next(site, monkeypatch):
+    monkeypatch.setattr(web, "FETCH_TIMEOUT", 1.0)
+    site.on_dial(hang)
+    site.serve(reply())
+    assert get(addresses=(IP, IP2)).address == IP2
+    assert site.addresses == [IP, IP2]
+
+def test_addresses_that_never_answer_get_equal_shares(site, monkeypatch):
+    monkeypatch.setattr(web, "FETCH_TIMEOUT", 0.9)
+    for _ in range(3):
+        site.on_dial(hang)
+    fails("timeout", addresses=(IP,) * 3)
+    assert [timeout for _, timeout in site.dials] == pytest.approx([0.3] * 3, abs=0.1)
+
+def test_time_an_address_did_not_use_goes_to_the_next(site):
+    site.refuse(ConnectionRefusedError())
+    site.serve(reply())
+    get(addresses=(IP, IP2))
+    limit = web.FETCH_TIMEOUT
+    assert [timeout for _, timeout in site.dials] == pytest.approx([limit / 2, limit], abs=1)
+
 def test_a_connection_that_hangs_is_a_timeout(site, short):
-    def hang(timeout, cancel):
-        time.sleep(timeout)
-        raise TimeoutError
     site.on_dial(hang)
     assert fails("timeout").connected is False
 
@@ -758,11 +780,24 @@ def test_cancel_wins_over_a_refused_redirect(site):
     site.serve(moved("/new"))
     fails("cancelled", authorize=lambda url: cancel.set(), cancel=cancel)
 
-def test_a_failed_connection_after_a_redirect_still_counts_as_connected(site):
+def test_a_failed_connection_after_a_redirect_still_counts_as_connected_but_has_no_address(site):
     site.serve(moved("/new"))
     site.refuse(ConnectionRefusedError())
     error = fails("connect_failed", authorize=allow())
-    assert (error.connected, error.address, error.redirects, error.status) == (True, IP, 1, None)
+    assert (error.connected, error.address, error.redirects, error.status) == (True, None, 1, None)
+
+def test_a_failure_at_the_redirect_target_carries_its_address(site):
+    site.serve(moved("/new"))
+    site.serve(head(404))
+    error = fails("http_status", authorize=allow())
+    assert (error.connected, error.address) == (True, IP2)
+
+@pytest.mark.parametrize("granted, address", [((IP2,), None), (None, IP)])
+def test_a_cancel_while_authorizing_keeps_the_address_only_if_the_host_stays(site, granted, address):
+    cancel = threading.Event()
+    site.serve(moved("/new"))
+    error = fails("cancelled", authorize=lambda url: cancel.set() or granted, cancel=cancel)
+    assert (error.connected, error.address) == (True, address)
 
 def test_an_error_from_authorize_is_not_hidden(site):
     class Broken(Exception):
@@ -852,6 +887,15 @@ def test_hidden_parts_are_dropped_and_the_rest_is_kept(source):
 @pytest.mark.parametrize("opening", ["<script>", "<style>", "<template>", "<!--"])
 def test_an_unclosed_hidden_part_hides_the_rest(opening):
     assert html_text(f"<p>a</p>{opening}hidden") == "a"
+
+@pytest.mark.parametrize("source, text", [
+    ("&#1;", ""),
+    ("<p>a</p><p>&#x1;</p><p>b</p>", "a\nb"),
+    ("a<b>&#11;</b>c", "ac"),
+    ("a <b>&#1;</b>c", "a c"),
+])
+def test_text_that_unescapes_to_nothing_is_skipped(source, text):
+    assert html_text(source) == text
 
 def test_deeply_nested_html_does_not_break_the_parser():
     assert html_text("<div>" * 50_000 + "deep" + "</div>" * 50_000) == "deep"
