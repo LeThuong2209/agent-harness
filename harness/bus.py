@@ -44,6 +44,7 @@ MAX_TASK_SECONDS = 86400
 _CALLS = "calls"
 # Trần cứng của tổng số lần gọi một task, tính cả các lần nới.
 MAX_TASK_CALLS = 100_000
+MAX_TASK_HOPS = 100
 # Action Lead dùng để kết thúc task (Giai đoạn 4, bước 4A); role khác gửi thì chỉ được ghi lại.
 _FINISH = "task.report"
 # Task đã có báo cáo cuối, chờ chủ dự án; hoặc đã được chủ dự án đóng.
@@ -91,6 +92,8 @@ def _result_body(result):
         "rule": None if result.rule is None else result.rule.value,
         "status": result.status.value, "truncated": False,
     }
+    if result.detail is not None:
+        body["detail"] = result.detail
     start = None
     if result.meta is not None:
         start = result.meta["offset"]
@@ -234,6 +237,7 @@ class Bus:
         self._hop_limits = {}
         self._pause_reasons = {}
         self._waiting = {}
+        self._new_approvals = []
         self._paused_agents = set()
         self._all_paused = False
         self._killed_agents = set()
@@ -249,6 +253,9 @@ class Bus:
         self._calls_used = Counter()
         self._call_stops = []
         self._hop_stops = []
+        # Task đã dừng mà chưa báo, theo thứ tự dừng; giữ tới khi báo được (xem `_take_stops`).
+        self._time_stops = {}
+        self._tool_stops = {}
         self._turn = None
 
     @property
@@ -466,6 +473,20 @@ class Bus:
         })
         self._release()
 
+    def set_task_hop_limit(self, task_id, hops):
+        """Đặt trần hop riêng cho một task thay cho `max_hop` chung; `resume_task` cộng thêm vào trần này."""
+        if task_id not in self._tasks:
+            raise BusError("unknown_task", "task is not known")
+        if task_id in self._killed_tasks:
+            raise BusError("task_killed", "task was killed")
+        if not _is_int(hops) or not 1 <= hops <= MAX_TASK_HOPS:
+            raise BusError("bad_config", "hops must be an integer from 1 to 100")
+        if self._paused_for(task_id, _HOP):
+            # Đặt lại ở đây sẽ đổi trần mà không thả tin: chỉ `resume_task` mới cho task chạy tiếp.
+            raise BusError("bad_state", "task is paused for hops")
+        self._hop_limits[task_id] = hops
+        self._log.append("control", {"command": "set_task_hop_limit", "task_id": task_id, "hops": hops})
+
     def raise_tool_budget(self, role, task_id, extra, by):
         """Nới ngân sách lời gọi tool của (role, task) rồi gỡ lý do dừng `tool`. Trả về tổng đã nới."""
         if task_id not in self._tasks:
@@ -514,6 +535,8 @@ class Bus:
         # Thời gian đã dùng có thể vượt trần mới (lượt bị hủy còn tốn thời gian dọn): khi đó task vẫn dừng, chờ gia hạn tiếp.
         if self._time_used.get(task_id, 0.0) < total:
             self._unpause_task(task_id, _TIME)
+        else:
+            self._time_stops[task_id] = None
         self._log.append("control", {
             "command": "extend", "task_id": task_id, "seconds": seconds, "total": total, "by": by,
         })
@@ -559,6 +582,24 @@ class Bus:
         """`(task_id, số lần đã gọi, trần hoặc None)` của mọi task, đã sắp xếp. Chỉ đọc."""
         return [(task_id, self._calls_used[task_id], self._call_limits.get(task_id)) for task_id in sorted(self._tasks)]
 
+    def _take_stops(self, stops, reason):
+        """Lấy các lần dừng còn hiệu lực. Bỏ task đã hủy hoặc đã được gỡ; task đã báo cáo thì giữ lại, chờ chủ dự án mở lại."""
+        taken = []
+        for task_id in list(stops):
+            if task_id in self._killed_tasks or not self._paused_for(task_id, reason):
+                del stops[task_id]
+            elif task_id not in self._ended:
+                taken.append((task_id, stops.pop(task_id)))
+        return taken
+
+    def take_time_stops(self):
+        """Các lần dừng vì hết giờ chưa báo cho chủ dự án: `(task_id, trần giây)`. Mỗi lần dừng chỉ trả một lần."""
+        return [(task_id, self._limit_of(task_id)) for task_id, _ in self._take_stops(self._time_stops, _TIME)]
+
+    def take_tool_stops(self):
+        """Các lần dừng vì hết ngân sách tool chưa báo: `(task_id, role, đã dùng, trần)`. Mỗi lần dừng chỉ trả một lần."""
+        return [(task_id, *stop) for task_id, stop in self._take_stops(self._tool_stops, _TOOL)]
+
     def take_hop_stops(self):
         """Các lần dừng vì vượt hop chưa báo cho chủ dự án: `(task_id, hop, trần)`. Mỗi lần chỉ trả về một lần."""
         stops, self._hop_stops = self._hop_stops, []
@@ -568,6 +609,12 @@ class Bus:
         """Các lần dừng vì hết số lần gọi chưa lấy: `(task_id, đã gọi, trần)`. Mỗi lần dừng chỉ trả một lần."""
         stops, self._call_stops = self._call_stops, []
         return stops
+
+    def take_new_approvals(self):
+        """Id các yêu cầu chờ duyệt chưa báo, theo thứ tự gửi; mỗi yêu cầu chỉ trả một lần, đã trả lời rồi thì bỏ."""
+        new, self._new_approvals = self._new_approvals, []
+        live = self.pending_approvals()
+        return [action_id for action_id in new if action_id in live]
 
     def apply_changes(self, task_id, digest, by):
         """Đưa thay đổi đã xem của task vào workspace chính. Task còn tin hay yêu cầu chờ duyệt thì từ chối."""
@@ -622,10 +669,11 @@ class Bus:
 
     def _require_quiet(self, task_id):
         # Chạy giữa hai bước nên không có lượt nào đang mở; chỉ còn tin chưa giao và yêu cầu chờ duyệt.
-        if any(message.task_id == task_id for message in (*self._queue, *self._held)):
-            raise BusError("task_busy", "the task still has messages to deliver")
+        # Xét yêu cầu trước: nó giữ lại tin của agent, nên trả lời nó mới là việc chủ dự án cần làm.
         if any(self._waiting[action_id].task_id == task_id for action_id in self.pending_approvals()):
             raise BusError("approval_waiting", "the task has a request waiting for approval")
+        if any(message.task_id == task_id for message in (*self._queue, *self._held)):
+            raise BusError("task_busy", "the task still has messages to deliver")
 
     def _require_live_agent(self, agent_id):
         if agent_id not in self._agents:
@@ -640,7 +688,13 @@ class Bus:
         return len(self._queue) + len(self._held) >= self._max_queue
 
     def _blocked(self, message):
-        return self._all_paused or message.task_id in self._pause_reasons or message.to in self._paused_agents
+        return (self._all_paused or message.task_id in self._pause_reasons or message.to in self._paused_agents
+                or self._waits(message))
+
+    def _waits(self, message):
+        """Agent còn yêu cầu chờ duyệt trong task thì chưa được gọi tiếp, kẻo nó báo cáo khi chưa có kết quả. Lời của chủ dự án vẫn tới ngay."""
+        return message.from_ != HUMAN_ID and any(
+            entry.agent_id == message.to and entry.task_id == message.task_id for entry in self._waiting.values())
 
     def _out_of_calls(self, task_id):
         limit = self._call_limits.get(task_id)
@@ -738,6 +792,7 @@ class Bus:
         limit = self._limit_of(task_id)
         if limit is not None and self._time_used.get(task_id, 0.0) >= limit and self._pause_task(task_id, _TIME):
             self._alert("time_limit_exceeded", task_id=task_id, limit=limit)
+            self._time_stops[task_id] = None
 
     def _turn_over(self, task_id, turn):
         """Lượt phải dừng: bị hủy, hoặc thời gian đã dùng (kể cả lượt đang chạy) chạm trần."""
@@ -930,6 +985,7 @@ class Bus:
                 self._alert("gateway_error", agent=sender_id, task_id=task_id, code="bad_result")
                 return
             self._waiting[result.action_id] = _Waiting(sender_id, task_id, action, parent)
+            self._new_approvals.append(result.action_id)
             return
         self._settle(sender_id, parent, action, result)
 
@@ -979,6 +1035,8 @@ class Bus:
         """Gửi kết quả cho agent; hết ngân sách tool thì task dừng (tin kết quả bị giữ cùng task)."""
         if result.status is Status.PAUSED and self._pause_task(parent.task_id, _TOOL):
             self._alert("tool_budget_exceeded", agent=agent_id, task_id=parent.task_id)
+            if result.budget is not None:
+                self._tool_stops[parent.task_id] = (self._agents[agent_id].role.value, *result.budget)
         self._send_result(agent_id, parent, result)
 
     # ---------- yêu cầu chờ duyệt ----------
@@ -1015,11 +1073,13 @@ class Bus:
             raise BusError("bad_result", "the gateway did not return a tool result")
         del self._waiting[action_id]
         self._settle(entry.agent_id, entry.parent, entry.action, result)
+        self._release()
         return result
 
     def _close_request(self, action_id, entry, error):
         del self._waiting[action_id]
         self._finish_result(entry.agent_id, entry.parent, ToolResult(Status.DENIED, None, action_id, error=error))
+        self._release()
 
     def _sweep_approvals(self):
         """Dọn các yêu cầu không còn hiệu lực; hết hạn thì báo cho agent."""
@@ -1032,6 +1092,7 @@ class Bus:
             entry = self._waiting.pop(action_id)
             if state is RequestState.EXPIRED:
                 self._finish_result(entry.agent_id, entry.parent, ToolResult(Status.DENIED, None, action_id, error="expired"))
+            self._release()
 
     def _send_result(self, agent_id, parent, result):
         task_id = parent.task_id

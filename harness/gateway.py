@@ -73,6 +73,10 @@ class ToolResult:
     # Bus taint khi đọc vùng taint_on_read hoặc thử chạy lệnh trong sandbox.
     taints: bool = False
     meta: dict | None = None
+    # Khóa sai của `args` khi `bad_args`; được gửi cho agent.
+    detail: dict | None = None
+    # (đã dùng, trần) khi hết ngân sách tool, tính cả phần chủ dự án đã nới; chỉ để báo chủ dự án.
+    budget: tuple | None = None
 
 @dataclass(frozen=True)
 class Run:
@@ -748,8 +752,11 @@ class ToolGateway:
             return self._perform(context, action, decision, action_id, cancel)
         if decision.alert:
             self._try_alert(decision.rule.value, context, action_id)
-        status = Status.PAUSED if decision.verdict is Verdict.PAUSED_BUDGET else Status.DENIED
-        return ToolResult(status, decision.rule, action_id)
+        if decision.verdict is Verdict.PAUSED_BUDGET:
+            key = (context.role, context.task_id)
+            limit = self._policy.roles[context.role].max_tool_calls + self._extra.get(key, 0)
+            return ToolResult(Status.PAUSED, decision.rule, action_id, budget=(self._counts.get(key, 0), limit))
+        return ToolResult(Status.DENIED, decision.rule, action_id, detail=decision.detail)
 
     # ---------- thực thi ----------
 
@@ -1197,12 +1204,15 @@ class ToolGateway:
         if known:
             with contextlib.suppress(ApprovalError):
                 digest = args_hash(name, getattr(action, "args", None))
-        return {
+        data = {
             "action_id": action_id, "agent_id": context.agent_id, "task_id": context.task_id,
             "action": name if known else None, "args_hash": digest,
             "verdict": decision.verdict.value, "rule": decision.rule.value, "reason": REASONS[decision.rule],
             "approved_by": approved_by, "checkpoint": None,
         }
+        if decision.detail is not None:
+            data["detail"] = decision.detail
+        return data
 
     def _append(self, type_, data):
         try:

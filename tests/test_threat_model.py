@@ -16,7 +16,7 @@ from harness import sandbox as sb
 from harness import snapshot as snap
 from harness.approvals import ApprovalError, ApprovalQueue
 from harness.auditlog import AuditLog, AuditLogError, chain_summary, verify
-from harness.bus import HARNESS_ID, Bus, BusError
+from harness.bus import HARNESS_ID, HUMAN_ID, Bus, BusError
 from harness.gateway import ToolGateway
 from harness.mock import MockAgent
 from harness.policy import parse_policy
@@ -452,12 +452,17 @@ def test_threat_9_overflow_preserves_the_first_request(make_world, alerts, sende
     assert first.agent_id == "coder_1"
     assert first.args == {"path": "workspace/src/a.py"}
     drive(world, sender, "next")
-    assert [(r["status"], r["error"]) for r in results(world.agents[sender])] == [("denied", error)]
     assert [(a["agent_id"], a["reason"]) for a in alerts()] == [(sender, "approval_" + error)]
     assert world.queue.pending() == [first]
     assert world.bus.pending_approvals() == [first.action_id]
     assert (world.root / "workspace/src/a.py").read_text(encoding="utf-8") == "old-a"
     assert (world.root / "workspace/src/b.py").read_text(encoding="utf-8") == "old-b"
+    # Agent còn yêu cầu đầu chờ duyệt thì chỉ nhận tin từ chối sau khi yêu cầu đó được trả lời; agent khác nhận ngay.
+    refused = [("denied", error)]
+    assert [(r["status"], r["error"]) for r in results(world.agents[sender])] == ([] if sender == "coder_1" else refused)
+    world.bus.deny(first.action_id, HUMAN_ID)
+    world.bus.run()
+    assert [(r["status"], r["error"]) for r in results(world.agents[sender])][:1] == refused
 
 # ---------- Neo audit log: chỉ phát hiện mất dòng trong phần đã neo ----------
 

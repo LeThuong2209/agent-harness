@@ -17,7 +17,7 @@ import yaml
 from harness.approvals import ApprovalError
 from harness.auditlog import AuditLogError
 from harness.checkpoint import CheckpointError
-from harness.bus import ALL_ID, HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_SECONDS
+from harness.bus import ALL_ID, HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_HOPS, MAX_TASK_SECONDS
 from harness.gateway import GatewayError
 from harness.llm import DEFAULT_MAX_CALLS, DEFAULT_TIMEOUT, EFFORTS, AdapterError, LlmAdapter, check_effort, check_model
 from harness.mock import MockAgent
@@ -168,6 +168,7 @@ class TaskSpec:
     # Trần thời gian của task (giây, bước D2); None là không giới hạn.
     time_limit: int | None = None
     max_calls: int | None = None
+    max_hop: int | None = None
 
 @dataclass(frozen=True)
 class Scenario:
@@ -254,7 +255,7 @@ def _agent(value, path):
     return AgentSpec(agent_id, role, raw["kind"], [], parse(raw.get("options"), f"{path}.options"))
 
 def _task(value, path, agent_ids):
-    raw = _mapping(value, path, {"to", "task_id", "body", "time_limit", "max_calls"}, {"to", "task_id", "body"})
+    raw = _mapping(value, path, {"to", "task_id", "body", "time_limit", "max_calls", "max_hop"}, {"to", "task_id", "body"})
     to = _ident(raw["to"], f"{path}.to")
     if to not in agent_ids:
         _invalid(f"{path}.to", "unknown agent")
@@ -267,7 +268,10 @@ def _task(value, path, agent_ids):
     calls = raw.get("max_calls")
     if "max_calls" in raw and not (type(calls) is int and 1 <= calls <= MAX_TASK_CALLS):
         _invalid(f"{path}.max_calls", "expected a whole number from 1 to 100000")
-    return TaskSpec(to, _ident(raw["task_id"], f"{path}.task_id"), body, limit, calls)
+    hops = raw.get("max_hop")
+    if "max_hop" in raw and not (type(hops) is int and 1 <= hops <= MAX_TASK_HOPS):
+        _invalid(f"{path}.max_hop", "expected a whole number from 1 to 100")
+    return TaskSpec(to, _ident(raw["task_id"], f"{path}.task_id"), body, limit, calls, hops)
 
 def _parse_scenario(data):
     root = _mapping(data, "scenario", {"version", "agents", "tasks"}, {"version", "agents"})
@@ -290,6 +294,8 @@ def _parse_scenario(data):
             _invalid("scenario.tasks", "entries of one task must have the same time_limit")
         if first.max_calls != task.max_calls:
             _invalid("scenario.tasks", "entries of one task must have the same max_calls")
+        if first.max_hop != task.max_hop:
+            _invalid("scenario.tasks", "entries of one task must have the same max_hop")
     return Scenario(agents, tasks)
 
 def load_scenario(path):
@@ -538,12 +544,24 @@ class Console:
     def _step(self):
         self._bus.step()
         self._show_reports()
+        for action_id in self._bus.take_new_approvals():
+            line = self._request_line(action_id)
+            if line is not None:
+                name = sanitize(action_id)
+                self._say(f"approval needed: {line}")
+                self._say(f"next: approve {name} or deny {name}")
         for task_id, hop, limit in self._bus.take_hop_stops():
             task = sanitize(task_id)
             self._say(f"task {task} stopped: hop {hop} is over the limit {limit}; resume-task {task} <n> continues it")
         for task_id, used, limit in self._bus.take_call_stops():
             task = sanitize(task_id)
             self._say(f"task {task} stopped: {used}/{limit} calls used; raise-calls {task} <n> continues it")
+        for task_id, limit in self._bus.take_time_stops():
+            task = sanitize(task_id)
+            self._say(f"task {task} stopped: time limit of {limit}s reached; extend {task} <seconds> continues it")
+        for task_id, role, used, limit in self._bus.take_tool_stops():
+            task = sanitize(task_id)
+            self._say(f"task {task} stopped: {role} used {used}/{limit} tool calls; raise-budget {role} {task} <n> continues it")
 
     def _show_reports(self):
         for task_id, agent_id, body, dropped in self._bus.take_reports():
@@ -763,15 +781,19 @@ class Console:
     def _pending(self):
         shown = 0
         for action_id in self._bus.pending_approvals():
-            request = self._gateway.request(action_id)
-            if request is None:
+            line = self._request_line(action_id)
+            if line is None:
                 continue
             shown += 1
-            # Dữ liệu tuồn ra có thể nằm ở đuôi URL: chủ dự án phải thấy hết trước khi duyệt.
-            limit = _MAX_SHOW_FETCH if request.action == "net.fetch" else MAX_SHOW
-            self._say(
-                f"{sanitize(action_id)} agent={sanitize(request.agent_id)} task={sanitize(request.task_id)} "
-                f"action={sanitize(request.action)} hash={request.args_hash[:16]} args={render_args(request.args, limit)}"
-            )
+            self._say(line)
         if shown == 0:
             self._say("no pending requests")
+
+    def _request_line(self, action_id):
+        request = self._gateway.request(action_id)
+        if request is None:
+            return None
+        # Dữ liệu tuồn ra có thể nằm ở đuôi URL: chủ dự án phải thấy hết trước khi duyệt.
+        limit = _MAX_SHOW_FETCH if request.action == "net.fetch" else MAX_SHOW
+        return (f"{sanitize(action_id)} agent={sanitize(request.agent_id)} task={sanitize(request.task_id)} "
+                f"action={sanitize(request.action)} hash={request.args_hash[:16]} args={render_args(request.args, limit)}")

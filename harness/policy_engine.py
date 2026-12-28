@@ -90,6 +90,8 @@ class Decision:
     rule: Rule
     alert: bool = False
     addresses: tuple[str, ...] = ()
+    # Chỉ có khi `bad_args`: khóa nào của `args` sai (xem `_args_problem`).
+    detail: dict | None = None
 
     @property
     def reason(self):
@@ -154,16 +156,21 @@ OPTIONAL_ARGS = MappingProxyType({
     "net.fetch": MappingProxyType({"offset": _offset, "sha256": _sha256}),
 })
 
-def _args_match_schema(action, args):
-    if not isinstance(args, dict):
-        return False
-    # Khóa không phải chuỗi không bao giờ nằm trong schema nên cũng bị loại ở so sánh tập khóa.
+def _args_problem(action, args):
+    """`None` nếu `args` đúng schema, ngược lại nói khóa nào sai.
+
+    Kết quả tới được agent và audit log nên chỉ nêu tên khóa của schema; khóa lạ do agent đặt thì chỉ đếm.
+    """
     schema = ARG_SCHEMAS[action]
-    optional = OPTIONAL_ARGS.get(action, {})
-    keys = set(args)
-    if not set(schema) <= keys <= set(schema) | set(optional):
-        return False
-    return all(schema[key](args[key]) for key in schema) and all(optional[key](args[key]) for key in keys & set(optional))
+    if not isinstance(args, dict):
+        return {"missing": sorted(schema), "invalid": [], "unknown_keys": 0}
+    checks = {**schema, **OPTIONAL_ARGS.get(action, {})}
+    missing = sorted(schema.keys() - args.keys())
+    invalid = sorted(key for key in checks.keys() & args.keys() if not checks[key](args[key]))
+    unknown = len(args.keys() - checks.keys())
+    if not missing and not invalid and not unknown:
+        return None
+    return {"missing": missing, "invalid": invalid, "unknown_keys": unknown}
 
 # ---------- chuẩn hóa ----------
 
@@ -236,8 +243,9 @@ def decide(policy, workspace_root, context, action, resolver=system_resolver, ap
         # Không chạm vào args của action cấm tuyệt đối.
         return _deny(Rule.HARD_DENIED, alert=name in _ALERTING_HARD_DENIED)
     args = action.args
-    if not _args_match_schema(name, args):
-        return _deny(Rule.BAD_ARGS)
+    problem = _args_problem(name, args)
+    if problem is not None:
+        return Decision(verdict=Verdict.DENY, rule=Rule.BAD_ARGS, detail=problem)
     try:
         normalized = _normalize(name, args, workspace_root)
     except NormalizeError as exc:

@@ -100,6 +100,15 @@ class FakeBus:
     def take_hop_stops(self):
         return []
 
+    def take_time_stops(self):
+        return []
+
+    def take_tool_stops(self):
+        return []
+
+    def take_new_approvals(self):
+        return []
+
     def task_calls(self):
         return []
 

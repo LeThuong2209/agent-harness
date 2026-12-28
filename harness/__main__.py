@@ -372,6 +372,8 @@ def _build(policy_path, options, overrides):
             bus.set_task_time_limit(task.task_id, task.time_limit)
         if task.max_calls is not None:
             bus.set_task_call_limit(task.task_id, task.max_calls)
+        if task.max_hop is not None:
+            bus.set_task_hop_limit(task.task_id, task.max_hop)
     return bus, gateway, log, adapters, turns
 
 def _run(argv):

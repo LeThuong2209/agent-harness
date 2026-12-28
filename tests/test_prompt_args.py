@@ -5,7 +5,7 @@ from harness.bus import _result_body
 from harness.gateway import Status, ToolResult
 from harness.llm import build_system_prompt
 from harness.policy import load_policy
-from harness.policy_engine import ARG_SCHEMAS, OPTIONAL_ARGS, _args_match_schema
+from harness.policy_engine import ARG_SCHEMAS, OPTIONAL_ARGS, _args_problem
 from harness.roles import Role
 from test_team_policy import TEAM
 
@@ -33,7 +33,7 @@ def test_the_example_of_every_action_has_exactly_the_required_keys(action):
 @pytest.mark.parametrize("action", SHOWN)
 def test_the_policy_engine_accepts_the_example(action):
     example, _ = arg_lines((action,))[action]
-    assert _args_match_schema(action, example)
+    assert _args_problem(action, example) is None
 
 @pytest.mark.parametrize("action", SHOWN)
 def test_optional_keys_are_named_only_where_they_exist(action):
