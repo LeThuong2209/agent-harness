@@ -1,6 +1,6 @@
 """Adapter `codex-cli` (Bước 7b-3): gọi `codex exec` bằng gói thuê bao, ở chế độ chỉ trả lời.
 
-Sandbox chỉ đọc, không phiên, không cấu hình người dùng, không ứng dụng/trình duyệt/tìm kiếm web (xem `_command`: bộ cờ
+Hồ sơ quyền chỉ đọc tệp hệ thống tối thiểu, không phiên, không cấu hình người dùng, không ứng dụng/trình duyệt/tìm kiếm web (xem `_command`: bộ cờ
 này là bắt buộc, thiếu thì model có công cụ của các ứng dụng đã nối với tài khoản). `codex exec` không có cờ system
 prompt nên prompt hệ thống, lời dặn và lịch sử cùng đi qua stdin, không bao giờ qua argv. Schema đầu ra và bản chỉ dẫn
 ngắn (thay chỉ dẫn mặc định rất dài của Codex) là hai file trong thư mục tạm của lần gọi. Môi trường con chỉ có PATH và HOME (đã thử thật: đủ để đăng nhập). Không bao giờ chép
@@ -21,6 +21,12 @@ _INSTRUCTIONS = (
     "Reply with exactly one JSON object in the format the message describes, and nothing else.\n"
     "Do not use any tool: everything you need is in the message, and the program carries out what you propose.\n"
 )
+# Chỉ cho đọc tệp hệ thống tối thiểu: `--sandbox read-only` cho `apply_patch` đọc mọi tệp của người dùng, và nếu có mặt thì
+# nó đè hồ sơ này. Kiểm lại bằng `python -m tools.codex_tools_check` mỗi khi Codex cập nhật.
+_PERMISSIONS = (
+    "--config", 'default_permissions="harness"', "--config", 'permissions.harness.filesystem={":minimal"="read"}',
+    "--config", "permissions.harness.network.enabled=false",
+)
 _FAILURE_EVENTS = frozenset({"error", "turn.failed"})
 
 class CodexCliAdapter(LlmAdapter):
@@ -39,10 +45,10 @@ class CodexCliAdapter(LlmAdapter):
 
     def _command(self, model, effort):
         return [
-            self._executable, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
+            self._executable, "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-rules",
             "--ignore-user-config", "--disable", "apps", "--disable", "browser_use", "--disable", "browser_use_external",
             "--disable", "browser_use_full_cdp_access", "--disable", "shell_tool", "--disable", "view_image", "--disable", "sleep_tool",
-            "--config", 'approval_policy="never"', "--config", 'web_search="disabled"',
+            *_PERMISSIONS, "--config", 'approval_policy="never"', "--config", 'web_search="disabled"',
             "--config", f'model_instructions_file="{_INSTRUCTIONS_FILE}"', "--config", "agents.enabled=false",
             "--config", "skills.include_instructions=false", "--config", "include_environment_context=false",
             "-m", model, "--config", f'model_reasoning_effort="{effort}"',

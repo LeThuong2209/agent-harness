@@ -20,9 +20,11 @@ CALL_KEYS = {"agent", "kind", "model", "effort", "task_id", "called", "ok", "err
 # Không do harness truyền: macOS tự thêm biến đầu cho tiến trình con, còn Python (chương trình giả) tự đặt `LC_CTYPE`.
 _SYSTEM_ENV = {"__CF_USER_TEXT_ENCODING", "LC_CTYPE"}
 ARGV_HEAD = [
-    "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "--ignore-user-config",
+    "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "--ignore-user-config",
     "--disable", "apps", "--disable", "browser_use", "--disable", "browser_use_external",
     "--disable", "browser_use_full_cdp_access", "--disable", "shell_tool", "--disable", "view_image", "--disable", "sleep_tool",
+    "--config", 'default_permissions="harness"', "--config", 'permissions.harness.filesystem={":minimal"="read"}',
+    "--config", "permissions.harness.network.enabled=false",
     "--config", 'approval_policy="never"', "--config", 'web_search="disabled"',
     "--config", 'model_instructions_file="instructions.md"', "--config", "agents.enabled=false",
     "--config", "skills.include_instructions=false", "--config", "include_environment_context=false",
@@ -142,11 +144,16 @@ def test_no_account_or_config_subcommand_is_ever_run(make, fake_codex, word):
     make().receive(message(), ctx())
     assert word not in fake_codex.calls()[0]["argv"]
 
-def test_the_subcommand_is_exec_and_the_sandbox_is_read_only(make, fake_codex):
+def test_the_subcommand_is_exec_and_only_the_minimal_system_files_are_readable(make, fake_codex):
     make().receive(message(), ctx())
     argv = fake_codex.calls()[0]["argv"]
     assert argv[0] == "exec"
-    assert argv[argv.index("--sandbox") + 1] == "read-only"
+    assert [item for item in argv if item.startswith(("permissions.", "default_permissions"))] == [
+        'default_permissions="harness"', 'permissions.harness.filesystem={":minimal"="read"}', "permissions.harness.network.enabled=false"]
+
+def test_the_sandbox_flag_is_not_passed_because_it_overrides_the_profile(make, fake_codex):
+    make().receive(message(), ctx())
+    assert [item for item in fake_codex.calls()[0]["argv"] if item.startswith(("--sandbox", "-s", "sandbox_mode"))] == []
 
 def test_the_schema_and_the_instructions_are_the_only_files_and_are_private(make, fake_codex):
     make().receive(message(), ctx())
