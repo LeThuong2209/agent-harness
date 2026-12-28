@@ -4,10 +4,11 @@ import threading
 import time
 from pathlib import Path
 import pytest
-from fakes import codex_events, codex_failed, codex_ok, output_text, schema_action, schema_message
+from fakes import codex_catalog, codex_events, codex_failed, codex_model, codex_ok, output_text, schema_action, schema_message
 from harness.adapter import AgentContext
 from harness.claude_cli import TRANSCRIPT_NOTE, render_transcript
 from harness.codex_cli import CodexCliAdapter
+import harness.codex_cli as codex_cli
 from harness.console import apply_overrides
 from harness.llm import OUTPUT_SCHEMA, AdapterError, build_system_prompt, render_message
 from harness.roles import Role
@@ -24,7 +25,7 @@ ARGV_HEAD = [
     "--disable", "apps", "--disable", "browser_use", "--disable", "browser_use_external",
     "--disable", "browser_use_full_cdp_access", "--disable", "shell_tool", "--disable", "view_image", "--disable", "sleep_tool",
     "--config", 'default_permissions="harness"', "--config", 'permissions.harness.filesystem={":minimal"="read"}',
-    "--config", "permissions.harness.network.enabled=false",
+    "--config", "permissions.harness.network.enabled=false", "--config", 'model_catalog_json="catalog.json"',
     "--config", 'approval_policy="never"', "--config", 'web_search="disabled"',
     "--config", 'model_instructions_file="instructions.md"', "--config", "agents.enabled=false",
     "--config", "skills.include_instructions=false", "--config", "include_environment_context=false",
@@ -155,10 +156,10 @@ def test_the_sandbox_flag_is_not_passed_because_it_overrides_the_profile(make, f
     make().receive(message(), ctx())
     assert [item for item in fake_codex.calls()[0]["argv"] if item.startswith(("--sandbox", "-s", "sandbox_mode"))] == []
 
-def test_the_schema_and_the_instructions_are_the_only_files_and_are_private(make, fake_codex):
+def test_the_schema_the_instructions_and_the_catalog_are_the_only_files_and_are_private(make, fake_codex):
     make().receive(message(), ctx())
     files = fake_codex.calls()[0]["files"]
-    assert sorted(files) == ["instructions.md", "schema.json"]
+    assert sorted(files) == ["catalog.json", "instructions.md", "schema.json"]
     assert json.loads(files["schema.json"]["content"]) == OUTPUT_SCHEMA
     assert {file["mode"] for file in files.values()} == {0o600}
 
@@ -196,6 +197,81 @@ def test_the_system_prompt_comes_from_the_peers_of_the_context(make, fake_codex)
     peers = (("coder_1", Role.CODER),)
     make().receive(message(), AgentContext(agent_id="lead_1", role=Role.LEAD, task_id="task_1", peers=peers))
     assert fake_codex.calls()[0]["stdin"].startswith(build_system_prompt(Role.LEAD, ACTIONS, peers) + "\n")
+
+# ---------- danh mục model rút gọn (bỏ công cụ của Codex) ----------
+
+def sent_catalog(fake_codex, call=0):
+    return json.loads(fake_codex.calls()[call]["files"]["catalog.json"]["content"])
+
+def test_the_catalog_holds_only_the_model_in_use_without_its_tools(make, fake_codex):
+    make().receive(message(), ctx())
+    assert sent_catalog(fake_codex) == {"models": [codex_model(apply_patch_tool_type=None, tool_mode=None, experimental_supported_tools=[])]}
+
+def test_the_catalog_comes_from_the_installed_program_without_a_refresh(make, fake_codex):
+    make().receive(message(MARKER), ctx())
+    asked, = fake_codex.catalog_calls()
+    assert (asked["argv"], asked["stdin"]) == (["debug", "models", "--bundled"], "")
+    assert set(asked["env"]) - _SYSTEM_ENV == {"PATH", "HOME"}
+
+def test_the_catalog_follows_a_changed_model(make, fake_codex):
+    adapter = make()
+    adapter.receive(message(), ctx())
+    adapter.set_model("gpt-6.2-terra", "high")
+    adapter.receive(message(), ctx())
+    assert [sent_catalog(fake_codex, call)["models"][0]["slug"] for call in (0, 1)] == ["gpt-6.2-sol", "gpt-6.2-terra"]
+
+def test_a_catalog_larger_than_a_model_answer_is_read(make, fake_codex):
+    fake_codex.catalog(codex_catalog(codex_model("other", padding="x" * 1_100_000), codex_model()))
+    make().receive(message(), ctx())
+    assert [model["slug"] for model in sent_catalog(fake_codex)["models"]] == ["gpt-6.2-sol"]
+
+def test_a_model_without_one_of_the_fields_is_still_used(make, fake_codex):
+    plain = {key: value for key, value in codex_model().items() if key != "tool_mode"}
+    fake_codex.catalog(codex_catalog(codex_model("other"), plain))
+    make().receive(message(), ctx())
+    assert sent_catalog(fake_codex)["models"][0]["tool_mode"] is None
+
+def test_a_model_missing_from_the_catalog_is_refused_before_any_call(make, fake_codex):
+    fake_codex.catalog(codex_catalog(codex_model("other")))
+    assert receive_code(make()) == "bad_model"
+    assert fake_codex.calls() == []
+
+@pytest.mark.parametrize("stdout, returncode", [
+    (codex_catalog(codex_model()), 1),
+    ("", 0),
+    ("not json " + MARKER, 0),
+    ("[" * 100_000, 0),
+    ("[]", 0),
+    ("{}", 0),
+    ('{"models": {}}', 0),
+    ('{"models": [5]}', 0),
+    *[(codex_catalog({k: v for k, v in codex_model().items() if k != name}), 0)
+      for name in ("apply_patch_tool_type", "tool_mode", "experimental_supported_tools")],
+])
+def test_a_catalog_that_cannot_be_trimmed_stops_the_call(make, fake_codex, stdout, returncode):
+    fake_codex.catalog(stdout, returncode=returncode)
+    with pytest.raises(AdapterError) as info:
+        make().receive(message(), ctx())
+    assert info.value.code == "unavailable" and MARKER not in info.value.detail
+    assert fake_codex.calls() == []
+
+def test_a_cancel_while_the_catalog_is_read_stops_the_call(make, fake_codex):
+    fake_codex.catalog(codex_catalog(codex_model()), sleep=30)
+    adapter = make(timeout=60)
+    timer = threading.Timer(0.5, adapter.cancel)
+    timer.start()
+    started = time.monotonic()
+    assert receive_code(adapter) == "cancelled"
+    assert time.monotonic() - started < 10
+    assert fake_codex.calls() == []
+
+def test_reading_the_catalog_has_its_own_short_time_limit(make, fake_codex, monkeypatch):
+    monkeypatch.setattr(codex_cli, "_CATALOG_TIMEOUT", 1)
+    fake_codex.catalog(codex_catalog(codex_model()), sleep=30)
+    started = time.monotonic()
+    assert receive_code(make(timeout=20)) == "timeout"
+    assert time.monotonic() - started < 10
+    assert fake_codex.calls() == []
 
 # ---------- môi trường và thư mục ----------
 

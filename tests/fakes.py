@@ -192,9 +192,25 @@ def codex_failed(message="failed"):
         {"type": "turn.failed", "error": {"message": message}},
     )
 
+def codex_model(slug="gpt-6.2-sol", **fields):
+    """Một mục trong danh mục `codex debug models`, chỉ giữ vài trường."""
+    return {"slug": slug, "display_name": slug, "context_window": 500000, "apply_patch_tool_type": "freeform",
+            "tool_mode": "code_mode_only", "experimental_supported_tools": ["send_message_to_user_async"], **fields}
+
+def codex_catalog(*models):
+    return json.dumps({"models": list(models)})
+
 _FAKE_CODEX = """#!{python}
 import json, os, stat, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
+if sys.argv[1:2] == ["debug"]:
+    with open(os.path.join(here, "catalog_calls.jsonl"), "a") as handle:
+        handle.write(json.dumps({{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "env": dict(os.environ)}}) + "\\n")
+    reply = json.load(open(os.path.join(here, "catalog.json")))
+    time.sleep(reply["sleep"])
+    sys.stdout.write(reply["stdout"])
+    sys.stdout.flush()
+    sys.exit(reply["returncode"])
 calls = os.path.join(here, "calls.jsonl")
 replies = json.load(open(os.path.join(here, "replies.json")))
 index = sum(1 for _ in open(calls)) if os.path.exists(calls) else 0
@@ -210,7 +226,20 @@ sys.exit(reply["returncode"])
 """
 
 class FakeCodex(FakeProgram):
-    """Chương trình `codex` giả; ghi thêm các file có trong thư mục chạy (file schema) lúc được gọi."""
+    """Chương trình `codex` giả; ghi thêm các file có trong thư mục chạy (file schema) lúc được gọi.
+
+    `codex debug models` trả danh mục đặt bằng `catalog()` và ghi riêng ở `catalog_calls()`, không tính vào `calls()`."""
     NAME = "codex"
     TEMPLATE = _FAKE_CODEX
     ok = staticmethod(lambda: codex_ok())
+
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.catalog(codex_catalog(*map(codex_model, ("m1", "gpt-6.2-sol", "gpt-6.2-terra"))))
+
+    def catalog(self, stdout, *, returncode=0, sleep=0):
+        (Path(self.dir) / "catalog.json").write_text(json.dumps({"stdout": stdout, "returncode": returncode, "sleep": sleep}), encoding="utf-8")
+
+    def catalog_calls(self):
+        path = Path(self.dir) / "catalog_calls.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []

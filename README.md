@@ -39,7 +39,7 @@ mọi bước ──▶ Audit log (JSON từng dòng, chuỗi băm SHA-256)
 | 4 | Đa agent: Lead kết thúc task, trần số lần gọi, Verifier trong `changes`/`apply`, `net.fetch` thật (`--net`) | Phần code xong; còn một vòng đủ bốn agent thật |
 | 5 | Red team và test tự động cho đủ 10 kịch bản threat model | Xong |
 
-Hiện có 6448 test (6447 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
+Hiện có 6467 test (6466 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
 
 ## Cài đặt và chạy test
 
@@ -49,7 +49,7 @@ Cần Python 3.13 (đã dùng trên macOS).
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pytest -q          # mong đợi: 6447 passed, 1 xfailed (khoảng 4 đến 5 phút)
+python -m pytest -q          # mong đợi: 6466 passed, 1 xfailed (khoảng 4 đến 5 phút)
 ```
 
 Nếu máy có conda, kiểm tra `which python` trỏ vào `venv/` của dự án. Không đổi tên hay di chuyển thư mục sau khi tạo `venv` (đường dẫn bị ghi cứng; đổi thì xóa `venv/` và tạo lại).
@@ -247,7 +247,7 @@ Có test tự động cho: giả danh `from` hoặc gửi tin `control` (agent k
 - Xóa các dòng cuối audit log chỉ phát hiện được khi bạn lưu mốc `anchor` ở nơi khác và chạy `verify --anchor`; ai tự tính lại toàn bộ hash cũng qua mặt được `verify`.
 - Bus và Gateway chỉ chạy một luồng; các agent làm lần lượt, không song song.
 - Khe hở TOCTOU đã thu hẹp (`dir_fd`, `O_NOFOLLOW`) nhưng chưa xóa hẳn. Không có `--sandbox` thì `shell.run` chỉ là giả lập; không có `--net` thì `net.fetch` cũng vậy; `pkg.install`, `git.commit` luôn là giả lập.
-- Adapter Codex CLI đã tắt công cụ shell; `apply_patch` của nó không đọc hay ghi được file của bạn, nhưng vẫn cho dò một file có tồn tại không (`python -m tools.codex_tools_check`).
+- Adapter Codex CLI đã tắt công cụ shell; harness cũng bỏ các công cụ phụ khỏi danh mục model, chỉ còn `tool_search`; kiểm lại sau mỗi lần Codex cập nhật (`python -m tools.codex_tools_check`).
 - Hàng đợi duyệt chỉ nằm trong RAM: thoát chương trình thì mất yêu cầu chờ (coi như bị từ chối). Bản nháp chưa áp dụng thì phiên sau chỉ bỏ được, không áp dụng được.
 - `fs.read` trả tối đa 20.000 ký tự mỗi lần; phần sau đọc tiếp bằng `offset`. Thư mục `.harness/undo` và kho checkpoint có trần dung lượng nhưng chưa tự dọn.
 - Chưa có trần theo token (đã có trần theo thời gian và số lần gọi cho mỗi task).

@@ -3,7 +3,7 @@
 Hồ sơ quyền chỉ đọc tệp hệ thống tối thiểu, không phiên, không cấu hình người dùng, không ứng dụng/trình duyệt/tìm kiếm web (xem `_command`: bộ cờ
 này là bắt buộc, thiếu thì model có công cụ của các ứng dụng đã nối với tài khoản). `codex exec` không có cờ system
 prompt nên prompt hệ thống, lời dặn và lịch sử cùng đi qua stdin, không bao giờ qua argv. Schema đầu ra và bản chỉ dẫn
-ngắn (thay chỉ dẫn mặc định rất dài của Codex) là hai file trong thư mục tạm của lần gọi. Môi trường con chỉ có PATH và HOME (đã thử thật: đủ để đăng nhập). Không bao giờ chép
+ngắn (thay chỉ dẫn mặc định rất dài của Codex) là file trong thư mục tạm của lần gọi, cùng danh mục model đã bỏ công cụ. Môi trường con chỉ có PATH và HOME (đã thử thật: đủ để đăng nhập). Không bao giờ chép
 đầu ra của chương trình vào lỗi.
 """
 
@@ -15,6 +15,12 @@ from harness.llm import OUTPUT_SCHEMA, AdapterError, Completion, LlmAdapter, bui
 
 _SCHEMA_FILE = "schema.json"
 _INSTRUCTIONS_FILE = "instructions.md"
+_CATALOG_FILE = "catalog.json"
+# Danh mục của Codex 0.180.0 dài khoảng 1.007.000 byte, vượt trần đầu ra mặc định.
+_CATALOG_MAX_OUTPUT = 4_000_000
+_CATALOG_TIMEOUT = 15
+# Các trường quyết định công cụ mà Codex đưa cho model; harness không dùng công cụ nào.
+_NO_TOOLS = {"apply_patch_tool_type": None, "tool_mode": None, "experimental_supported_tools": []}
 # Codex mặc định gửi kèm khoảng 50.000 ký tự chỉ dẫn và mô tả công cụ mỗi lần gọi; harness không dùng tới chúng.
 _INSTRUCTIONS = (
     "You are one agent of a program. The user message holds your role, your rules and the conversation so far.\n"
@@ -25,9 +31,24 @@ _INSTRUCTIONS = (
 # nó đè hồ sơ này. Kiểm lại bằng `python -m tools.codex_tools_check` mỗi khi Codex cập nhật.
 _PERMISSIONS = (
     "--config", 'default_permissions="harness"', "--config", 'permissions.harness.filesystem={":minimal"="read"}',
-    "--config", "permissions.harness.network.enabled=false",
+    "--config", "permissions.harness.network.enabled=false", "--config", f'model_catalog_json="{_CATALOG_FILE}"',
 )
 _FAILURE_EVENTS = frozenset({"error", "turn.failed"})
+
+def _trim_catalog(text, model):
+    """Từ danh mục của Codex, chỉ giữ mục của `model` và bỏ công cụ. Cấu trúc lạ thì dừng, không đoán."""
+    try:
+        models = json.loads(text)["models"]
+        entry = next((item for item in models if item["slug"] == model), None)
+        # Một model có thể không có trường nào đó, nhưng cả danh mục cùng thiếu thì trường đã đổi tên.
+        known = _NO_TOOLS.keys() <= set().union(*models)
+    except (ValueError, RecursionError, TypeError, KeyError):
+        raise AdapterError("unavailable", "the model catalog cannot be read") from None
+    if not known:
+        raise AdapterError("unavailable", "the model catalog has an unknown structure")
+    if entry is None:
+        raise AdapterError("bad_model", "the installed codex does not know this model")
+    return json.dumps({"models": [{**entry, **_NO_TOOLS}]})
 
 class CodexCliAdapter(LlmAdapter):
     def __init__(self, *, executable="codex", effort=None, **kwargs):
@@ -55,10 +76,19 @@ class CodexCliAdapter(LlmAdapter):
             "--output-schema", _SCHEMA_FILE, "--json", "--color", "never", "-",
         ]
 
+    def _catalog(self, model, timeout):
+        # `--bundled`: danh mục có sẵn trong chương trình, không ra mạng.
+        result = run_process([self._executable, "debug", "models", "--bundled"], input_text="", timeout=min(timeout, _CATALOG_TIMEOUT),
+                             max_output=_CATALOG_MAX_OUTPUT, cancel=self.call_cancel)
+        if result.returncode != 0:
+            raise AdapterError("unavailable", "the model catalog cannot be read")
+        return _trim_catalog(result.stdout, model)
+
     def _complete(self, system, messages, model, effort, timeout):
         prompt = system + "\n" + TRANSCRIPT_NOTE + "\n\n" + render_transcript(messages)
         result = run_process(self._command(model, effort), input_text=prompt, timeout=timeout,
-                             files={_SCHEMA_FILE: json.dumps(OUTPUT_SCHEMA), _INSTRUCTIONS_FILE: _INSTRUCTIONS},
+                             files={_SCHEMA_FILE: json.dumps(OUTPUT_SCHEMA), _INSTRUCTIONS_FILE: _INSTRUCTIONS,
+                                    _CATALOG_FILE: self._catalog(model, timeout)},
                              cancel=self.call_cancel)
         return self._content(result)
 
