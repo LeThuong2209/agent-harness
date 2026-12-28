@@ -9,6 +9,7 @@ from harness.normalize import (
     NormalizeError,
     command_allowed,
     domain_allowed,
+    encodable,
     parse_fetch_url,
     path_matches,
     resolve_path,
@@ -182,6 +183,8 @@ def _normalize(action, args, workspace_root):
         return split_command(args["command"])
     if action == "net.fetch":
         return parse_fetch_url(args["url"])
+    if action == "git.commit" and not encodable(args["message"]):
+        raise NormalizeError("bad_message", "message must be valid text")
     return None
 
 def _in_forbidden_zone(patterns, relative):

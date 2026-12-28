@@ -146,6 +146,13 @@ def test_the_team_policy_gives_a_verdict(make, ws):
 
 # ---------- console: `changes` ----------
 
+OPINION = "note: the verifier's exit=0 is the result of its command, not its opinion; read its report before you apply"
+
+@pytest.mark.parametrize("verdict, noted", [(True, True), (False, False), (None, False)])
+def test_a_passing_verifier_command_is_not_presented_as_its_opinion(verdict, noted):
+    lines = shown(verdict=verdict)
+    assert (OPINION in lines) is noted and lines[-1] == f"to apply: apply task_1 {HASH}"
+
 def item(path, old=b"x\n", new=b"y\n"):
     return change(old, new, path=path), old, new
 

@@ -115,6 +115,19 @@ def test_root_given_through_a_symlink_still_works(ws, tmp_path):
 def test_bad_path_values_are_rejected(ws, raw):
     assert code_of(resolve_path, ws, raw) == "bad_path"
 
+@pytest.mark.parametrize("raw", ["src/" + "n" * 300, "n" * 300 + "/a.py", "src/\udcff.py"], ids=["long name", "long folder", "surrogate"])
+def test_a_name_no_disk_can_hold_is_a_bad_path(ws, raw):
+    assert code_of(resolve_path, ws, raw) == "bad_path"
+
+def test_the_longest_ordinary_name_is_still_accepted(ws):
+    assert resolve_path(ws, "src/" + "n" * 255).relative == "src/" + "n" * 255
+
+def test_a_command_with_a_broken_character_is_refused():
+    assert code_of(split_command, ["pytest", "workspace/tests/\udcff"]) == "bad_command"
+
+def test_a_url_with_a_broken_character_is_refused():
+    assert code_of(parse_fetch_url, "https://example.com/\udcff") == "bad_url"
+
 def test_missing_root_is_rejected(tmp_path):
     assert code_of(resolve_path, tmp_path / "nope", "a") == "bad_root"
 

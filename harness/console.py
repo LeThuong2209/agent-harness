@@ -739,6 +739,8 @@ class Console:
         if not review.runs:
             self._say("warning: no command has run on this version")
         self._warn_unverified(review.verified)
+        if review.verified:
+            self._say("note: the verifier's exit=0 is the result of its command, not its opinion; read its report before you apply")
         if hidden:
             draft = review.draft
             self._say(f"warning: {hidden} file(s) not shown; new: {sanitize(str(draft.root), 1000)} "

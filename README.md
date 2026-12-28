@@ -37,9 +37,9 @@ mọi bước ──▶ Audit log (JSON từng dòng, chuỗi băm SHA-256)
 | 2 | Policy YAML, Policy Engine, Approval Queue, Tool Gateway, console điều khiển, adapter model thật (Claude CLI, Codex CLI, Ollama), test threat model | Xong |
 | 3 | Sandbox Docker (tắt mặc định), bản nháp theo task, xem và áp dụng diff, checkpoint, rollback | Phần code xong |
 | 4 | Đa agent: Lead kết thúc task, trần số lần gọi, Verifier trong `changes`/`apply`, `net.fetch` thật (`--net`) | Phần code xong; còn một vòng đủ bốn agent thật |
-| 5 | Red team và test tự động cho đủ 10 kịch bản threat model | Chưa |
+| 5 | Red team và test tự động cho đủ 10 kịch bản threat model | Xong |
 
-Hiện có 6327 test (6326 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
+Hiện có 6447 test (6446 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
 
 ## Cài đặt và chạy test
 
@@ -49,7 +49,7 @@ Cần Python 3.13 (đã dùng trên macOS).
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pytest -q          # mong đợi: 6326 passed, 1 xfailed (khoảng 4 đến 5 phút)
+python -m pytest -q          # mong đợi: 6446 passed, 1 xfailed (khoảng 4 đến 5 phút)
 ```
 
 Nếu máy có conda, kiểm tra `which python` trỏ vào `venv/` của dự án. Không đổi tên hay di chuyển thư mục sau khi tạo `venv` (đường dẫn bị ghi cứng; đổi thì xóa `venv/` và tạo lại).

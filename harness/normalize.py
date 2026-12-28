@@ -45,6 +45,14 @@ def _real_root(workspace_root):
         raise NormalizeError("bad_root", "workspace root is not a directory")
     return root
 
+def encodable(text):
+    """False nếu chữ có surrogate lẻ: không ghi được ra đĩa hay log, và hàng đợi duyệt không băm được."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
 def resolve_path(workspace_root, raw):
     """Biến đường dẫn agent gửi thành đường dẫn thật trong workspace, hoặc từ chối.
 
@@ -56,13 +64,16 @@ def resolve_path(workspace_root, raw):
     root = _real_root(workspace_root)
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or len(raw) > MAX_PATH_CHARS:
         raise NormalizeError("bad_path", "path must be a non-empty string without NUL")
+    if not encodable(raw):
+        raise NormalizeError("bad_path", "path must be valid text")
     try:
         resolved = (root / raw).resolve()
+        looped = resolved.is_symlink()  # tên quá dài thì `resolve` bỏ qua, tới đây mới báo OSError
     except (OSError, RuntimeError, ValueError):
         raise NormalizeError("bad_path", "cannot resolve the path") from None
     if not resolved.is_relative_to(root):
         raise NormalizeError("path_outside_workspace", "path leaves the workspace")
-    if resolved.is_symlink():
+    if looped:
         # Đã resolve hết mà vẫn là symlink nghĩa là vòng lặp symlink.
         raise NormalizeError("bad_path", "symlink loop")
     return ResolvedPath(absolute=resolved, relative=resolved.relative_to(root).as_posix())
@@ -131,8 +142,8 @@ def split_command(argv):
     if len(args) > MAX_ARGS:
         _bad_command("too many arguments")
     for arg in args:
-        if not isinstance(arg, str) or "\x00" in arg or len(arg) > MAX_ARG_CHARS:
-            _bad_command("arguments must be strings without NUL")
+        if not isinstance(arg, str) or "\x00" in arg or len(arg) > MAX_ARG_CHARS or not encodable(arg):
+            _bad_command("arguments must be valid strings without NUL")
     return program, tuple(args)
 
 def _arg_matches(arg, pattern):
@@ -163,6 +174,8 @@ def _check_url_text(raw):
         _bad_url("url must be a non-empty string of limited length")
     if "\\" in raw or any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in raw):
         _bad_url("url contains whitespace, control or backslash characters")
+    if not encodable(raw):
+        _bad_url("url must be valid text")
 
 def parse_fetch_url(raw):
     """Chỉ nhận https, port 443, không userinfo, không IP; trả về hostname chữ thường."""

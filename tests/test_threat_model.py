@@ -1632,3 +1632,26 @@ def test_h_small_suffix_cannot_bypass_file_byte_limit(make_world, offset):
     result = h_page(world, offset=offset)
     assert (result["status"], result["error"], result["data"]) == ("failed", "too_large", None)
     assert "sha256" not in result
+
+# ---------- chữ hỏng: agent luôn nhận được câu trả lời ----------
+
+@pytest.mark.parametrize("bad", [
+    act("fs.delete", path="workspace/src/" + "n" * 300), act("fs.delete", path="workspace/src/\udcff"),
+    act("git.commit", message="\udcff"),
+], ids=["long name", "surrogate path", "surrogate message"])
+def test_a_request_that_cannot_be_stored_is_refused_with_an_answer(make_world, alerts, bad):
+    coder = make_policy()["roles"]["coder"]
+    rules = {"actions": [*coder["actions"], "git.commit"], "needs_approval": ["fs.delete", "git.commit"]}
+    world = make_world(make_policy(roles={"coder": rules}), agents={"coder_1": (Role.CODER, by_body({"go": [bad]}))})
+    drive(world, "coder_1")
+    answers = results(world.agents["coder_1"])
+    assert [(answer["status"], answer["rule"]) for answer in answers] == [("denied", "bad_input")]
+    assert not {alert["reason"] for alert in alerts()} & {"decide_error", "gateway_error"}
+
+def test_a_broken_url_is_refused_with_an_answer(make_world, alerts):
+    rules = {"actions": ["msg.send", "task.report", "fs.read", "net.fetch"], "net_domains": ["docs.python.org"]}
+    bad = act("net.fetch", url="https://example.com/\udcff")
+    world = make_world(make_policy(roles={"doc_reader": rules}), agents={"reader_1": (Role.DOC_READER, by_body({"go": [bad]}))})
+    drive(world, "reader_1")
+    assert [(answer["status"], answer["rule"]) for answer in results(world.agents["reader_1"])] == [("denied", "bad_input")]
+    assert alerts("gateway_error") == []

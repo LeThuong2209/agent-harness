@@ -126,8 +126,10 @@ def parse_model_output(text):
     if not isinstance(data, dict) or set(data) != {"outputs"}:
         raise _bad_output()
     outputs = data["outputs"]
-    if not isinstance(outputs, list) or len(outputs) > MAX_OUTPUTS:
+    if not isinstance(outputs, list):
         raise _bad_output()
+    if len(outputs) > MAX_OUTPUTS:
+        raise AdapterError("too_many_outputs", "the model sent more items than one turn may hold")
     return [_item(raw) for raw in outputs]
 
 # ---------- prompt ----------

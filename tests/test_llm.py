@@ -135,8 +135,8 @@ def test_no_items_is_a_valid_answer():
 def test_exactly_the_maximum_number_of_items_is_accepted():
     assert len(parse_model_output(output_text(*[schema_message("lead_1")] * MAX_OUTPUTS))) == MAX_OUTPUTS
 
-def test_one_item_over_the_maximum_is_refused():
-    assert code_of(parse_model_output, output_text(*[schema_message("lead_1")] * (MAX_OUTPUTS + 1))) == "bad_output"
+def test_one_item_over_the_maximum_is_refused_under_its_own_code():
+    assert code_of(parse_model_output, output_text(*[schema_message("lead_1")] * (MAX_OUTPUTS + 1))) == "too_many_outputs"
 
 def bad(**changes):
     item = schema_message("lead_1")
@@ -144,6 +144,7 @@ def bad(**changes):
     return output_text(item)
 
 BAD_OUTPUTS = {
+    "outputs null": '{"outputs": null}',
     "empty": "",
     "not json": "not json",
     "fenced": "```json\n" + output_text() + "\n```",
