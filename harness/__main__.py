@@ -351,15 +351,18 @@ def _announce(gateway, mark):
 
 def _resume(gateway, bus, task_id, draft_id, mark):
     try:
-        changed = bus.resume_draft(task_id, draft_id, HUMAN_ID)
+        resumed = bus.resume_draft(task_id, draft_id, HUMAN_ID)
     except GatewayError as exc:
         if exc.code == "many_drafts":
-            for item in gateway.old_drafts(task_id):
+            items = gateway.old_drafts(task_id)
+            for item in [item for item in items if item.files != 0] or items:
                 when = "unknown time" if item.started is None else time.strftime("%Y-%m-%d %H:%M", time.localtime(item.started))
                 size = "unreadable" if item.files is None else f"{item.files} file(s) changed"
                 print(f"  {_RESUME} {task_id}@{item.id}  {when}  {size}", file=sys.stderr)
         raise
-    print(f"note: resumed {task_id}, {changed} file(s) changed; no agent was called, and agents remember nothing of the earlier session", file=sys.stderr)
+    print(f"note: resumed {task_id}, {resumed.files} file(s) changed; no agent was called, and agents remember nothing of the earlier session", file=sys.stderr)
+    if resumed.skipped:
+        print(f"note: skipped {resumed.skipped} earlier draft(s) of {task_id} without changes", file=sys.stderr)
     print(f"next: {mark}changes {task_id}, or {mark}say <agent> {task_id} <text> with everything the agent needs to know", file=sys.stderr)
 
 def _build(policy_path, options, overrides, watch=None):

@@ -697,11 +697,11 @@ class Bus:
         Không biết phiên trước đã đọc gì, nên task luôn bị coi là đã nhận dữ liệu không đáng tin."""
         if task_id in self._tasks:
             raise BusError("bad_state", "the task is already known in this session")
-        changed = self._gateway.resume_draft(task_id, draft_id, by)
+        resumed = self._gateway.resume_draft(task_id, draft_id, by)
         self._tasks.add(task_id)
         self._ended[task_id] = _REPORTED
         self._taint_task(task_id, None)
-        return changed
+        return resumed
 
     def discard_draft(self, task_id, by):
         self._require_quiet(task_id)

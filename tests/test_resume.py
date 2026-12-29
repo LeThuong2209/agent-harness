@@ -177,6 +177,37 @@ def test_several_drafts_are_never_guessed(make, new):
     new.resume_draft("task_1", second.id, "human")
     assert new.draft("task_1").id == second.id and new.leftovers().drafts == ("task_1",)
 
+def empty(make):
+    return left(make, actions=[read(A)])
+
+@pytest.mark.parametrize("order", [(0, 1, 0), (1, 0), (0, 1)])
+def test_the_only_draft_with_changes_is_taken_and_the_empty_ones_are_counted(make, new, order):
+    drafts = [left(make) if changed else empty(make) for changed in order]
+    done = new.resume_draft("task_1", None, "human")
+    assert new.draft("task_1").id == drafts[order.index(1)].id and (done.files, done.skipped) == (3, len(order) - 1)
+    assert all(draft.root.exists() for draft in drafts)
+
+def test_two_drafts_with_changes_are_a_choice_even_next_to_empty_ones(make, new):
+    for one in (left, empty, left):
+        one(make)
+    assert code_of(new.resume_draft, "task_1", None, "human") == "many_drafts"
+
+def test_a_draft_that_cannot_be_read_is_never_skipped(make, new):
+    left(make)
+    shutil.rmtree(left(make).root)
+    assert code_of(new.resume_draft, "task_1", None, "human") == "many_drafts"
+
+def test_only_empty_drafts_are_a_choice(make, new):
+    empty(make)
+    empty(make)
+    assert code_of(new.resume_draft, "task_1", None, "human") == "many_drafts"
+
+def test_an_empty_draft_can_still_be_named(make, new):
+    left(make)
+    draft = empty(make)
+    done = new.resume_draft("task_1", draft.id, "human")
+    assert new.draft("task_1").id == draft.id and (done.files, done.skipped) == (0, 0)
+
 def test_the_chosen_draft_must_belong_to_the_task(make, new):
     left(make)
     other = left(make, "task_2")
@@ -355,6 +386,50 @@ def test_several_drafts_are_listed_with_what_to_type(env):
     assert result.returncode == 2 and len(set(found)) == 2 and "many_drafts" in result.stderr
     result = run_cli(*args_for(env), "--resume", f"task_1@{found[0]}", stdin="quit\n")
     assert result.returncode == 0 and "note: resumed task_1" in result.stderr
+
+def add_empty(env):
+    """Thêm một bản nháp trống: agent chỉ đọc."""
+    env["scenario"].write_text(LIMITED.replace("action: fs.write", "action: fs.read").replace(", content: changed", ""), encoding="utf-8")
+    count = len(list(env["workspace"].glob(".harness/drafts/*/*/work")))
+    run = Session(args_for(env))
+    deadline = time.monotonic() + 20
+    while len(list(env["workspace"].glob(".harness/drafts/*/*/work"))) == count and time.monotonic() < deadline:
+        time.sleep(0.05)
+    run.send("state task_1")
+    run.wait_for(lambda line: line.startswith("ok state"))
+    run.send("quit")
+    assert run.close() == 0
+
+def test_empty_drafts_are_skipped_and_said(env):
+    first(env)
+    add_empty(env)
+    result = run_cli(*args_for(env), "--resume", "task_1", stdin="quit\n")
+    assert result.returncode == 0 and "note: resumed task_1, 1 file(s) changed" in result.stderr
+    assert "note: skipped 1 earlier draft(s) of task_1 without changes" in result.stderr
+
+def test_nothing_is_said_when_nothing_was_skipped(env):
+    first(env)
+    assert "skipped" not in run_cli(*args_for(env), "--resume", "task_1", stdin="quit\n").stderr
+
+def test_empty_drafts_are_not_offered_next_to_real_ones(env):
+    first(env)
+    add_empty(env)
+    first(env)
+    result = run_cli(*args_for(env), "--resume", "task_1", stdin="quit\n")
+    assert result.returncode == 2 and result.stderr.count("--resume task_1@") == 2 and "0 file(s)" not in result.stderr
+
+def test_a_draft_that_cannot_be_read_is_offered_too(env):
+    first(env)
+    first(env)
+    shutil.rmtree(next(env["workspace"].glob(".harness/drafts/*/*/work")))
+    result = run_cli(*args_for(env), "--resume", "task_1", stdin="quit\n")
+    assert result.returncode == 2 and result.stderr.count("  1 file(s) changed") == 1 and result.stderr.count("  unreadable") == 1
+
+def test_only_empty_drafts_are_all_offered(env):
+    add_empty(env)
+    add_empty(env)
+    result = run_cli(*args_for(env), "--resume", "task_1", stdin="quit\n")
+    assert result.returncode == 2 and result.stderr.count("  0 file(s) changed") == 2
 
 def test_a_missing_draft_stops_the_start(env):
     result = run_cli(*args_for(env), "--resume", "task_1", stdin="quit\n")

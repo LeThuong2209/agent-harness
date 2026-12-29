@@ -132,6 +132,12 @@ class OldDraftInfo:
     started: float | None
     files: int | None
 
+@dataclass(frozen=True)
+class Resumed:
+    """Bản nháp cũ vừa nhận lại: số tệp đã đổi, và số bản cùng tên bị bỏ qua vì không có thay đổi nào."""
+    files: int
+    skipped: int
+
 class _Refused(Exception):
     """Việc thực thi bị từ chối ở lớp I/O; `code` là mã ghi vào log và trả cho người gọi."""
     def __init__(self, code):
@@ -559,9 +565,9 @@ class ToolGateway:
             os.close(lock)
 
     def resume_draft(self, task_id, draft_id, by):
-        """Nhận lại bản nháp mà một phiên đã kết thúc để lại, rồi giữ khóa phiên đó. Trả về số tệp đã đổi.
+        """Nhận lại bản nháp mà một phiên đã kết thúc để lại, rồi giữ khóa phiên đó. Trả về `Resumed`.
 
-        Có nhiều bản mà không chỉ rõ `draft_id` thì từ chối. Lần xem, kết quả chạy lệnh và quyền đã duyệt của phiên cũ không theo sang."""
+        Có nhiều bản mà không chỉ rõ `draft_id` thì chỉ nhận khi đúng một bản có thay đổi, còn lại từ chối. Lần xem, kết quả chạy lệnh và quyền đã duyệt của phiên cũ không theo sang."""
         self._require_by(by)
         if not self._draft_mode or task_id in self._drafts or self._resumed_lock is not None:
             raise GatewayError("bad_state", "a draft cannot be resumed now")
@@ -571,8 +577,14 @@ class ToolGateway:
                 if is_busy(root_fd, task_id):
                     raise GatewayError("draft_busy", "another session holds the draft")
                 raise GatewayError("no_draft", "no earlier session left a draft of this task")
+            skipped = 0
             if len(found) > 1:
-                raise GatewayError("many_drafts", "several drafts have this name; choose one")
+                sizes = [self._old_size(root_fd, old) for old in found]
+                changed = [old for old, size in zip(found, sizes) if size]
+                # Bản không đọc được có thể chính là bản cần tìm: để chủ dự án chọn.
+                if None in sizes or len(changed) != 1:
+                    raise GatewayError("many_drafts", "several drafts have this name; choose one")
+                skipped, found = len(found) - 1, changed
             try:
                 draft, lock = open_old(self._root, root_fd, found[0])
             except DraftError as exc:
@@ -589,7 +601,7 @@ class ToolGateway:
             self._drafts[task_id] = draft
             if changed:
                 self._touched.add(task_id)
-            return changed
+            return Resumed(changed, skipped)
 
     def discard(self, task_id, by):
         """Xóa bản nháp của task trong phiên này; không có thì xóa bản nháp cùng tên của các phiên đã kết thúc."""
