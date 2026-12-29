@@ -39,7 +39,7 @@ mọi bước ──▶ Audit log (JSON từng dòng, chuỗi băm SHA-256)
 | 4 | Đa agent: Lead kết thúc task, trần số lần gọi, Verifier trong `changes`/`apply`, `net.fetch` thật (`--net`) | Phần code xong; còn một vòng đủ bốn agent thật |
 | 5 | Red team và test tự động cho đủ 10 kịch bản threat model | Xong |
 
-Hiện có 7202 test (7201 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
+Hiện có 7244 test (7243 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
 
 ## Cài đặt và chạy test
 
@@ -49,7 +49,7 @@ Cần Python 3.13 (đã dùng trên macOS).
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pytest -q          # mong đợi: 7201 passed, 1 xfailed (khoảng 4 đến 5 phút)
+python -m pytest -q          # mong đợi: 7243 passed, 1 xfailed (khoảng 4 đến 5 phút)
 ```
 
 Nếu máy có conda, kiểm tra `which python` trỏ vào `venv/` của dự án. Không đổi tên hay di chuyển thư mục sau khi tạo `venv` (đường dẫn bị ghi cứng; đổi thì xóa `venv/` và tạo lại).
@@ -209,7 +209,7 @@ new_task:                              # mọi việc mới đều nhận các t
     lead_1 gives the work to coder_1, checks the changed files, then ends the task with a report.
 ```
 
-Chạy `chmod 600 <thư mục>/harness.yaml`, rồi `python -m harness work <thư mục>` và gõ `/new Thêm nút Clear vào form`. Yêu cầu dài thì viết ra tệp và thêm `--task-file yeu-cau.md`. Harness từ chối chạy nếu policy cho agent đọc hay ghi `harness.yaml`.
+Chạy `chmod 600 <thư mục>/harness.yaml`, rồi `python -m harness work <thư mục>` và gõ `/new Thêm nút Clear vào form`. Yêu cầu dài thì viết ra tệp và thêm `--task-file yeu-cau.md`. `/new` tự kèm tên các tệp mà agent được đọc, nên không cần gõ đường dẫn. `/usage` cho biết từng model đã dùng bao nhiêu token. Harness từ chối chạy nếu policy cho agent đọc hay ghi `harness.yaml`.
 
 Hai cờ bật hành động thật: `--sandbox` cho `shell.run` chạy trong Docker (cần `sandbox.yaml` cạnh file policy), `--net` cho `net.fetch` tải trang web (trong `policy/team.yaml` chỉ Doc Reader có quyền, chỉ với `docs.python.org`).
 

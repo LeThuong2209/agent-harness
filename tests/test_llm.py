@@ -374,6 +374,23 @@ def test_bad_configuration_is_refused(log, name, value, code):
     kwargs[name] = value
     assert code_of(FakeLlm, **kwargs) == code
 
+ZONES = (("workspace/**", "docs/**"), ("workspace/src/**",))
+
+def test_the_prompt_says_where_an_agent_may_read_and_write():
+    prompt = build_system_prompt(Role.CODER, ("fs.read", "fs.write"), (), *ZONES)
+    assert "You may read only: workspace/**, docs/**." in prompt and "You may write only: workspace/src/**." in prompt
+    assert "relative to the project root" in prompt
+
+@pytest.mark.parametrize("actions, read, write", [(("fs.read",), True, False), (("fs.write",), False, True), (("fs.delete",), False, True), (("shell.run",), False, False)])
+def test_a_zone_is_named_only_with_an_action_that_uses_it(actions, read, write):
+    prompt = build_system_prompt(Role.CODER, actions, (), *ZONES)
+    assert ("may read only" in prompt, "may write only" in prompt, "project root" in prompt) == (read, write, read or write)
+
+def test_the_adapter_passes_its_zones_to_the_prompt(make):
+    adapter = make(zones=ZONES)
+    adapter.receive(message(), ctx())
+    assert adapter.seen[0]["system"] == build_system_prompt(Role.CODER, ACTIONS, (), *ZONES)
+
 def test_receive_returns_the_parsed_outputs(make):
     adapter = make([output_text(schema_message("lead_1", "report", "done"))])
     assert adapter.receive(message(), ctx()) == [{"kind": "message", "to": "lead_1", "type": "report", "body": "done"}]

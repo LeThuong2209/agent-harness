@@ -477,3 +477,13 @@ def test_two_entries_of_one_task_without_any_time_limit_are_accepted(tmp_path):
 def test_different_tasks_may_have_different_time_limits(tmp_path):
     text = TWO_ENTRIES.replace("LIMIT_A", "5").replace("LIMIT_B", "10").replace("task_id: task_1\n    body: two", "task_id: task_2\n    body: two")
     assert [t.time_limit for t in load_scenario(write(tmp_path, text)).tasks] == [5, 10]
+
+def test_a_cli_agent_is_told_its_zones(log, fake_claude, monkeypatch):
+    monkeypatch.setenv("PATH", fake_claude.dir)
+    adapter = build_adapter(claude_spec(), log=log, actions=("msg.send", "fs.read"), zones=(("workspace/**",), ()))
+    adapter.receive(
+        Message(id="msg_001", from_="human", to="lead_1", type=MessageType.TASK, trust=TrustLevel.HUMAN, body="x", refs=(), task_id="task_1", hop=0),
+        AgentContext(agent_id="lead_1", role=Role.LEAD, task_id="task_1", tainted=False),
+    )
+    argv = fake_claude.calls()[0]["argv"]
+    assert argv[argv.index("--system-prompt") + 1] == build_system_prompt(Role.LEAD, ("fs.read", "msg.send"), (), ("workspace/**",)) + "\n" + TRANSCRIPT_NOTE

@@ -18,7 +18,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from harness.bus import HARNESS_ID, HUMAN_ID
-from harness.console import Console, ConsoleError, line_limit, parse_command, render_args
+from harness.console import Console, ConsoleError, _tokens, line_limit, parse_command, render_args
 from harness.gateway import Status
 from harness.review import quoted
 from harness.style import Activity, Style
@@ -590,11 +590,16 @@ class TuiConsole(Console):
 
     def _limits(self):
         tokens = {task_id: (used, limit) for task_id, used, limit in self._bus.task_tokens()}
+        models = {}
+        for task_id, model, _, _, taken, given, guessed in self._used():
+            total, some = models.setdefault(task_id, {}).get(model, (0, False))
+            models[task_id][model] = total + taken + given, some or guessed
         lines = []
         for task_id, used, limit in self._bus.task_calls():
             spent, most = tokens.get(task_id, (0, None))
             lines += [f"{sanitize(task_id)}  {self._bus.task_state(task_id)}", f"  {used if limit is None else f'{used}/{limit}'} lần gọi",
                       f"  {spent:,} token" if most is None else f"  {spent:,}/{most:,} token ({spent * 100 // most}%)"]
+            lines += [f"    {_tokens(total, guessed)} {sanitize(model)}" for model, (total, guessed) in sorted(models.get(task_id, {}).items())]
         return lines
 
 _FILE_WORK = {"fs.read": "read", "fs.write": "write"}

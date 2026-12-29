@@ -159,7 +159,18 @@ def _describe_args(names):
         lines.insert(0, "args_json must have exactly the keys shown here for its action, with your own values; anything else is refused.")
     return lines
 
-def build_system_prompt(role, actions, peers=()):
+def _describe_zones(names, reads, writes):
+    """Vùng được đọc và ghi theo policy: không nói thì model phải đoán đường dẫn và bị `path_not_allowed`."""
+    lines = []
+    if reads and "fs.read" in names:
+        lines.append(f"You may read only: {', '.join(reads)}.")
+    if writes and ("fs.write" in names or "fs.delete" in names):
+        lines.append(f"You may write only: {', '.join(writes)}.")
+    if lines:
+        lines.insert(0, "Every path is relative to the project root and is given in full, for example workspace/src/a.py; ** stands for anything below a folder.")
+    return lines
+
+def build_system_prompt(role, actions, peers=(), reads=(), writes=()):
     names = sorted(a for a in actions if a not in _RECORDED_ONLY)
     allowed = ", ".join(names) or "none"
     if peers:
@@ -190,6 +201,7 @@ def build_system_prompt(role, actions, peers=()):
         'To talk to another agent always use an item with kind "message"; never use the action msg.send, it does not exist as an action.',
         'An action item: kind "action", action (the action name), args_json (the arguments as a JSON object written as a string).',
         *_describe_args(names),
+        *_describe_zones(names, reads, writes),
         *pages,
         'Every message you send makes another agent run. If you have nothing new to say or do, reply {"outputs": []}.',
         *ending,
@@ -254,7 +266,7 @@ class LlmAdapter(AgentAdapter):
 
     def __init__(self, *, agent_id, role, kind, model, effort, actions, log, max_calls=DEFAULT_MAX_CALLS,
                  timeout=DEFAULT_TIMEOUT, history_chars=DEFAULT_HISTORY_CHARS, max_failures=DEFAULT_MAX_FAILURES,
-                 cooldown=DEFAULT_COOLDOWN, clock=time.monotonic, allow_ultra=False):
+                 cooldown=DEFAULT_COOLDOWN, clock=time.monotonic, allow_ultra=False, zones=((), ())):
         if not (isinstance(agent_id, str) and agent_id.strip()):
             raise AdapterError("bad_config", "agent_id must be a non-empty string")
         if not isinstance(role, Role):
@@ -283,6 +295,7 @@ class LlmAdapter(AgentAdapter):
         self._role = role
         self._kind = kind
         self._actions = tuple(actions)
+        self._zones = zones
         self._log = log
         self._max_calls = max_calls
         self._timeout = timeout
@@ -294,6 +307,8 @@ class LlmAdapter(AgentAdapter):
         self._turn_lock = threading.Lock()
         self._calls = 0
         self._spent = 0
+        # (task, model) -> [số lần gọi, token vào, token ra, có phần ước lượng]
+        self._used = {}
         self._turns = None
         self._failures = 0
         self._opened_at = None
@@ -356,7 +371,7 @@ class LlmAdapter(AgentAdapter):
         if refusal is not None:
             self._record(context, called=False, ok=False, code=refusal, duration=0, prompt=0, output=0, tokens=(None, None))
             raise AdapterError(refusal, "the call was refused")
-        system = build_system_prompt(self._role, self._actions, context.peers)
+        system = build_system_prompt(self._role, self._actions, context.peers, *self._zones)
         # Mỗi tin giữ tiêu đề và khung UNTRUSTED (token riêng) của nó.
         user = "\n\n".join(render_message(message, context) for message in messages)
         prompt = self._history.messages(context.task_id) + [{"role": "user", "content": user}]
@@ -394,7 +409,10 @@ class LlmAdapter(AgentAdapter):
             self._outcome(error is None)
         output_chars = len(reply) if isinstance(reply, str) else 0
         # Không có số token (lần gọi lỗi, bị hủy, Ollama) thì ước lượng: mỗi ký tự là một token. Có thể thiếu, vì CLI tự thêm lời nhắc riêng.
-        self._spent = (prompt_chars if tokens[0] is None else tokens[0]) + (output_chars if tokens[1] is None else tokens[1])
+        taken, given = prompt_chars if tokens[0] is None else tokens[0], output_chars if tokens[1] is None else tokens[1]
+        self._spent = taken + given
+        used = self._used.setdefault((context.task_id, self._model), [0, 0, 0, False])
+        used[:] = used[0] + 1, used[1] + taken, used[2] + given, used[3] or None in tokens
         self._record(context, called=True, ok=error is None, code=None if error is None else error.code, duration=duration,
                      prompt=prompt_chars, output=output_chars, tokens=tokens, turns=turns)
         if error is not None:
@@ -404,6 +422,10 @@ class LlmAdapter(AgentAdapter):
             raise error
         self._history.add(context.task_id, user, reply)
         return outputs
+
+    def usage(self):
+        """`(task, model, số lần gọi, token vào, token ra, có phần ước lượng)`, đã sắp xếp. Cùng cách đếm với trần token của task."""
+        return [(*key, *used) for key, used in sorted(self._used.items())]
 
     def take_tokens(self):
         spent, self._spent = self._spent, 0

@@ -48,6 +48,9 @@ _SAFE_ID = re.compile(r"[A-Za-z0-9_]{1,64}")
 _UNTRUSTED = "untrusted_data"
 _GIT = ("**/.git", "**/.git/**")
 _MAX_RUNS = 20
+# Số mục tối đa được xem khi liệt kê tên tệp.
+_MAX_WALK = 20_000
+_GENERATED = frozenset({"node_modules", "__pycache__", "venv"})
 _TASK_NUMBER = re.compile(r"task_([1-9][0-9]{0,8})")
 
 class GatewayError(ValueError):
@@ -691,6 +694,48 @@ class ToolGateway:
             names = [old.task_id for old in list_old(root_fd)]
             unfinished = tuple(item.id for item in checkpoint.list_all(root_fd) if item.state in checkpoint.UNFINISHED)
             return Leftovers(tuple(sorted(name for name in names if name)), names.count(None), unfinished)
+
+    def visible_files(self, roles, max_files=200, max_chars=8000):
+        """(tên các tệp mà **mọi** role trong `roles` đều được đọc, số tệp không liệt kê). Chỉ tên, không đọc nội dung.
+
+        Bỏ hẳn vùng cấm, tên bắt đầu bằng dấu chấm, symlink và thư mục sinh ra tự động. Tên có ký tự lạ chỉ được đếm:
+        danh sách này đi vào lời giao việc của chủ dự án, nên một cái tên không được giả làm chỉ dẫn."""
+        found = []
+        with self._owner() as root_fd:
+            self._walk_names(root_fd, "", found, [_MAX_WALK])
+        zones = [self._policy.roles[role].fs_read if role in self._policy.roles else () for role in roles]
+        found = [path for path in found if all(path_matches(path, zone) for zone in zones)]
+        names, room = [], max_chars
+        for path in sorted((path for path in found if len(path) <= 200 and path.isprintable() and not set(path) & {'"', "\\"}),
+                           key=lambda path: (path.count("/"), path)):
+            room -= len(path) + 1
+            if len(names) == max_files or room < -1:
+                break
+            names.append(path)
+        return tuple(names), len(found) - len(names)
+
+    def _walk_names(self, dir_fd, prefix, found, left):
+        folders = []
+        with os.scandir(dir_fd) as entries:
+            for entry in entries:
+                if left[0] == 0:
+                    return
+                left[0] -= 1
+                path = prefix + entry.name
+                if entry.name.startswith(".") or snapshot._in_zone(self._policy.forbidden_paths, path):
+                    continue
+                if entry.is_file(follow_symlinks=False):
+                    found.append(path)
+                elif entry.is_dir(follow_symlinks=False) and entry.name not in _GENERATED:
+                    folders.append(entry.name)
+        for name in sorted(folders):
+            # Thư mục không đọc được hoặc vừa biến mất: agent cũng không đọc được nó.
+            with contextlib.suppress(OSError), _owned(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)) as folder:
+                self._walk_names(folder, f"{prefix}{name}/", found, left)
+
+    def writers(self):
+        """Các role có quyền ghi tệp."""
+        return frozenset(role for role, granted in self._policy.roles.items() if granted.fs_write)
 
     def next_task_id(self, known):
         """Tên `task_N` kế tiếp, lớn hơn mọi `task_N` trong `known`, trong các bản nháp cũ và các checkpoint. Chỉ đọc."""

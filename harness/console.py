@@ -80,7 +80,7 @@ _COMMANDS = {
     "state": (("id",), "state <task>: trạng thái task"),
     "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: xem hoặc đổi model của agent (từ lần gọi kế tiếp)"),
     "models": ((), "models: liệt kê model có thể chọn của từng agent"),
-    "usage": ((), "usage: số lần gọi và cài đặt model của từng agent, số lần gọi và số token của từng task"),
+    "usage": ((), "usage: số lần gọi của từng agent và từng task, số token của từng task và từng model"),
     "new": (("text",), "new <yêu cầu>: giao việc mới bằng lời; tự đặt tên task và áp trần (chỉ trong phiên `work`)"),
     "task": (("id", "id", "text"), "task <agent> <task> <nội dung>: giao việc cho agent (tin nhắn của chủ dự án, type task)"),
     "say": (("id", "id", "text"), "say <agent> <task> <nội dung>: nhắn thêm cho agent trong task (type question)"),
@@ -380,8 +380,8 @@ def load_scenario(path):
 
 _CLI_ADAPTERS = {"claude-cli": ClaudeCliAdapter, "codex-cli": CodexCliAdapter}
 
-def build_adapter(spec, log=None, actions=()):
-    """Dựng adapter cho một agent của scenario. `actions` là các action role được phép (để dặn model)."""
+def build_adapter(spec, log=None, actions=(), zones=((), ())):
+    """Dựng adapter cho một agent của scenario. `actions` và `zones` (đọc, ghi) là quyền của role theo policy (để dặn model)."""
     if spec.kind == "mock":
         return MockAgent(spec.script)
     if spec.kind == "ollama":
@@ -389,14 +389,14 @@ def build_adapter(spec, log=None, actions=()):
         return OllamaAdapter(
             agent_id=spec.agent_id, role=spec.role, model=options["model"], actions=tuple(sorted(actions)), log=log,
             port=options.get("port", DEFAULT_PORT), timeout=options.get("timeout_s", DEFAULT_TIMEOUT),
-            max_calls=options.get("max_calls", DEFAULT_MAX_CALLS),
+            max_calls=options.get("max_calls", DEFAULT_MAX_CALLS), zones=zones,
         )
     if spec.kind in _CLI_ADAPTERS:
         options = spec.options
         return _CLI_ADAPTERS[spec.kind](
             agent_id=spec.agent_id, role=spec.role, model=options["model"], effort=options["effort"],
             actions=tuple(sorted(actions)), log=log, timeout=options.get("timeout_s", DEFAULT_TIMEOUT),
-            max_calls=options.get("max_calls", DEFAULT_MAX_CALLS),
+            max_calls=options.get("max_calls", DEFAULT_MAX_CALLS), zones=zones,
         )
     raise ScenarioError("scenario_invalid", "unsupported agent kind")
 
@@ -482,6 +482,9 @@ def _path(path):
 
 def kept_lines(folders):
     return [f"note: folder kept, it is not empty: {_path(folder)}" for folder in folders]
+
+def _tokens(total, guessed):
+    return f"{'~' if guessed else ''}{total:,}"
 
 class Console:
     # Đứng trước tên lệnh trong mọi câu gợi ý; giao diện chia ô dùng `/`.
@@ -802,7 +805,8 @@ class Console:
         """Giao một việc mới theo `harness.yaml`: tự đặt tên, kèm quy trình chung và đủ các trần."""
         if self.project is None:
             raise ConsoleError("no_project", "new works in a session started with work")
-        task = self.project.task(self._gateway.next_task_id(self._task_ids()), text)
+        files = self._gateway.visible_files(self.project.readers(self._gateway.writers()), max_chars=self.project.list_room(text))
+        task = self.project.task(self._gateway.next_task_id(self._task_ids()), text, files)
         self._bus.post_human(task.to, task.body, task.task_id)
         set_limits(self._bus, task)
         self._say(f"ok new {task.to} {task.task_id}")
@@ -942,6 +946,33 @@ class Console:
                          f"{spent:,}" if most is None else f"{spent:,}/{most:,} ({spent * 100 // most}%)"))
         for line in table(rows) if len(rows) > 1 else []:
             self._say(line)
+        self._token_tables()
+
+    def _used(self):
+        """`(task, model, agent, số lần gọi, token vào, token ra, có phần ước lượng)` của mọi agent dùng model, đã sắp xếp."""
+        return sorted((task_id, model, agent_id, *used) for agent_id, adapter in self._model_adapters()
+                      for task_id, model, *used in adapter.usage())
+
+    def _token_tables(self):
+        used = self._used()
+        if not used:
+            return
+        rows, models = [("TASK", "MODEL", "AGENT", "CALLS", "IN", "OUT", "TOTAL")], {}
+        for task_id, model, agent_id, calls, taken, given, guessed in used:
+            rows.append((sanitize(task_id), sanitize(model), sanitize(agent_id), str(calls), f"{taken:,}", f"{given:,}", _tokens(taken + given, guessed)))
+            was = models.get(model, (0, 0, 0, False))
+            models[model] = was[0] + calls, was[1] + taken, was[2] + given, was[3] or guessed
+        for line in table(rows):
+            self._say(line)
+        every = sum(taken + given for _, taken, given, _ in models.values())
+        rows = [("MODEL", "CALLS", "IN", "OUT", "TOTAL", "SHARE")]
+        for model, (calls, taken, given, guessed) in sorted(models.items()):
+            rows.append((sanitize(model), str(calls), f"{taken:,}", f"{given:,}", _tokens(taken + given, guessed),
+                         f"{round((taken + given) * 100 / every) if every else 0}%"))
+        for line in table(rows):
+            self._say(line)
+        if any(item[-1] for item in used):
+            self._say("~ part of this number is a guess: a call failed or the program gave no count")
 
     def _usage(self):
         if self._style is not None:
@@ -960,6 +991,9 @@ class Console:
             self._say(f"task {sanitize(task_id)} calls={used}/{'-' if limit is None else limit}")
         for task_id, used, limit in self._bus.task_tokens():
             self._say(f"task {sanitize(task_id)} tokens={used}/{'-' if limit is None else limit}")
+        for task_id, model, agent_id, calls, taken, given, guessed in self._used():
+            self._say(f"tokens {sanitize(task_id)} model={sanitize(model)} agent={sanitize(agent_id)} calls={calls} in={taken} out={given} "
+                      f"exact={'no' if guessed else 'yes'}")
 
     def _pending(self):
         shown = 0

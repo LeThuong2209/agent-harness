@@ -438,8 +438,8 @@ def _build(policy_path, options, overrides, watch=None):
     adapters = {}
     for spec in scenario.agents:
         role_policy = policy.roles.get(spec.role)
-        actions = () if role_policy is None else role_policy.actions
-        adapters[spec.agent_id] = build_adapter(spec, log=log, actions=actions)
+        actions, zones = ((), ((), ())) if role_policy is None else (role_policy.actions, (role_policy.fs_read, role_policy.fs_write))
+        adapters[spec.agent_id] = build_adapter(spec, log=log, actions=actions, zones=zones)
         bus.register(spec.agent_id, spec.role, adapters[spec.agent_id])
     apply_overrides(adapters, log, overrides["models"], overrides["efforts"])
     tasks = scenario.tasks
