@@ -73,6 +73,7 @@ _COMMANDS = {
     "rollback-task": (("id",), "rollback-task <task>: rollback mọi lần áp dụng của task, mới trước"),
     "drop-checkpoint": (("id",), "drop-checkpoint <checkpoint>: xóa hẳn checkpoint; sau đó không rollback được lần đó"),
     "pending": ((), "pending: liệt kê yêu cầu đang chờ duyệt"),
+    "answer": ((), "answer: hiện lại câu trả lời cuối cùng của agent cho bạn"),
     "state": (("id",), "state <task>: trạng thái task"),
     "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: xem hoặc đổi model của agent (từ lần gọi kế tiếp)"),
     "models": ((), "models: liệt kê model có thể chọn của từng agent"),
@@ -88,7 +89,7 @@ _SHORT = {"a": "approve", "d": "deny", "c": "changes", "u": "usage", "p": "pendi
 _GROUPS = (
     ("Duyệt", ("pending", "approve", "approve-rest", "deny", "deny-pause")),
     ("Thay đổi", ("changes", "apply", "discard", "checkpoints", "rollback", "rollback-task", "drop-checkpoint")),
-    ("Giao việc và xem", ("task", "say", "state", "usage")),
+    ("Giao việc và xem", ("task", "say", "answer", "state", "usage")),
     ("Dừng và chạy lại", ("pause", "resume", "kill", "killtask")),
     ("Nới giới hạn", ("raise-calls", "raise-tokens", "resume-task", "extend", "raise-budget")),
     ("Model", ("model", "models")),
@@ -453,6 +454,9 @@ def kept_lines(folders):
     return [f"note: folder kept, it is not empty: {_path(folder)}" for folder in folders]
 
 class Console:
+    # Đứng trước tên lệnh trong mọi câu gợi ý; giao diện chia ô dùng `/`.
+    mark = ""
+
     def __init__(self, bus, gateway, log, out, adapters=None, turns=None, style=None):
         self._bus = bus
         self._turns = turns
@@ -464,6 +468,8 @@ class Console:
         self._style = style
         # Bản vừa hiện trọn vẹn của từng task, để `apply` không cần hash. Gateway vẫn tự so lại với bản nháp.
         self._shown = {}
+        # Báo cáo cuối gần nhất, để `answer` hiện lại: (task, agent, nội dung, số tin bị bỏ).
+        self._answer = None
 
     def handle(self, line):
         """Chạy một dòng lệnh. Trả về False khi gặp `quit`. Chỉ lỗi ghi log mới được ném ra."""
@@ -588,43 +594,50 @@ class Console:
             if line is not None:
                 name = sanitize(action_id)
                 self._say(f"approval needed: {line}")
-                self._say(f"next: approve {name} or deny {name}")
+                self._say(f"next: {self.mark}approve {name} or {self.mark}deny {name}")
         for agent_id, task_id, code in self._bus.take_refused_replies():
             agent, task = sanitize(agent_id), sanitize(task_id)
             self._say(f"agent {agent} in task {task}: two replies in a row were refused ({code}) and nothing in them ran; "
-                      f"say {agent} {task} <text> tries again")
+                      f"{self.mark}say {agent} {task} <text> tries again")
         for task_id, hop, limit in self._bus.take_hop_stops():
             task = sanitize(task_id)
-            self._say(f"task {task} stopped: hop {hop} is over the limit {limit}; resume-task {task} <n> continues it")
+            self._say(f"task {task} stopped: hop {hop} is over the limit {limit}; {self.mark}resume-task {task} <n> continues it")
         for task_id, used, limit in self._bus.take_call_stops():
             task = sanitize(task_id)
-            self._say(f"task {task} stopped: {used}/{limit} calls used; raise-calls {task} <n> continues it")
+            self._say(f"task {task} stopped: {used}/{limit} calls used; {self.mark}raise-calls {task} <n> continues it")
         for task_id, used, limit in self._bus.take_token_stops():
             task = sanitize(task_id)
-            self._say(f"task {task} stopped: {used}/{limit} tokens used; raise-tokens {task} <n> continues it")
+            self._say(f"task {task} stopped: {used}/{limit} tokens used; {self.mark}raise-tokens {task} <n> continues it")
         for task_id, limit in self._bus.take_time_stops():
             task = sanitize(task_id)
-            self._say(f"task {task} stopped: time limit of {limit}s reached; extend {task} <seconds> continues it")
+            self._say(f"task {task} stopped: time limit of {limit}s reached; {self.mark}extend {task} <seconds> continues it")
         for task_id, role, used, limit in self._bus.take_tool_stops():
             task = sanitize(task_id)
-            self._say(f"task {task} stopped: {role} used {used}/{limit} tool calls; raise-budget {role} {task} <n> continues it")
+            self._say(f"task {task} stopped: {role} used {used}/{limit} tool calls; {self.mark}raise-budget {role} {task} <n> continues it")
 
     def _show_reports(self):
         for task_id, agent_id, body, dropped in self._bus.take_reports():
             self._report(task_id, agent_id, body, dropped)
 
     def _report(self, task_id, agent_id, body, dropped):
-        """Báo cáo cuối của Lead. Nội dung là của agent: mỗi dòng có tiền tố riêng nên không giả được dòng của harness."""
+        self._answer = task_id, agent_id, body, dropped
+        self._announce(*self._answer)
         task = sanitize(task_id)
-        self._say(f"report {task} from={sanitize(agent_id)} dropped={dropped} (the agent's own words, not checked by the harness)")
-        for line in body.split("\n"):
-            self._say(quoted(line), "quote")
         if dropped:
             self._say(f"warning: {dropped} undelivered message(s) dropped; some work may be unfinished")
         # Không có nháp thì không gợi ý `discard`: lệnh đó sẽ tìm tới nháp cùng tên của phiên cũ.
         changed = any(name == task_id for name, _ in self._gateway.unapplied())
-        steps = f"changes {task}, then apply or discard" if changed else f"no draft changes in {task}"
-        self._say(f"next: {steps}; task or say reopens it")
+        steps = f"{self.mark}changes {task}, then {self.mark}apply or {self.mark}discard" if changed else f"no draft changes in {task}"
+        self._say(f"next: {steps}; {self.mark}task or {self.mark}say reopens it")
+
+    def _announce(self, *answer):
+        self._show_answer(*answer)
+
+    def _show_answer(self, task_id, agent_id, body, dropped):
+        """Báo cáo cuối của Lead. Nội dung là của agent: mỗi dòng có tiền tố riêng nên không giả được dòng của harness."""
+        self._say(f"report {sanitize(task_id)} from={sanitize(agent_id)} dropped={dropped} (the agent's own words, not checked by the harness)")
+        for line in body.split("\n"):
+            self._say(quoted(line), "quote")
 
     def _finish(self, reason, code):
         try:
@@ -703,7 +716,7 @@ class Console:
                 digest = args[1]
             if digest is None:
                 self._say("error not_reviewed")
-                self._say(f"next: changes {args[0]} shows what would be applied; if it hides a file, apply needs the hash it prints")
+                self._say(f"next: {self.mark}changes {args[0]} shows what would be applied; if it hides a file, {self.mark}apply needs the hash it prints")
                 return
             done = bus.apply_changes(args[0], digest, HUMAN_ID)
             self._say(f"ok apply {args[0]} checkpoint={done.checkpoint} files={done.files}")
@@ -726,6 +739,11 @@ class Console:
             self._say(f"ok drop-checkpoint {args[0]}")
         elif name == "pending":
             self._pending()
+        elif name == "answer":
+            if self._answer is None:
+                self._say("no answer yet")
+            else:
+                self._show_answer(*self._answer)
         elif name == "model":
             self._model(args)
         elif name == "models":
@@ -742,14 +760,14 @@ class Console:
     def _help(self):
         """Hai cột: cách gõ và ý nghĩa. Trong terminal, ý nghĩa dài thì xuống dòng trong cột của nó."""
         short = {name: letter for letter, name in _SHORT.items()}
-        parts = {name: text.split(": ", 1) for name, (_, text) in _COMMANDS.items()}
+        parts = {name: (self.mark + text).split(": ", 1) for name, (_, text) in _COMMANDS.items()}
         left = max(len(usage) for usage, _ in parts.values())
         for title, names in _GROUPS:
             self._say(f"{title}:", "title")
             for name in names:
                 usage, meaning = parts[name]
                 if name in short:
-                    meaning += f" (viết tắt: {short[name]})"
+                    meaning += f" (viết tắt: {self.mark}{short[name]})"
                 lines = [meaning]
                 usage = usage.ljust(left)
                 if self._style is not None:
@@ -834,7 +852,7 @@ class Console:
         else:
             self._shown[task_id] = review.digest
         short = self._style is not None and not hidden
-        self._say(f"to apply: apply {task_id}" + ("" if short else f" {review.digest}"))
+        self._say(f"to apply: {self.mark}apply {task_id}" + ("" if short else f" {review.digest}"))
 
     def _model(self, args):
         adapter, problem = _model_adapter(self._adapters, args[0])

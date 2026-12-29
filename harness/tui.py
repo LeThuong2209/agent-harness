@@ -17,23 +17,38 @@ import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
-from harness.bus import HARNESS_ID
+from harness.bus import HARNESS_ID, HUMAN_ID
 from harness.console import MAX_LINE, Console, ConsoleError, parse_command, render_args
+from harness.gateway import Status
 from harness.review import quoted
 from harness.style import Activity, Style
-from harness.text import sanitize
+from harness.text import MAX_SHOW, sanitize
 
 MIN_ROWS, MIN_COLS = 24, 80
 # Hội thoại chỉ giữ chừng này dòng trên màn hình; log vẫn đủ. Ô kết quả không có trần: diff phải đọc được hết.
 MAX_CHAT = 5000
 _MIN_SIDE = 30
 _MIN_LIMITS = 4
+# Lệnh gõ trong giao diện này phải bắt đầu bằng dấu này. Nó được bỏ đi trước khi gửi, nên lõi nhận đúng lệnh như ở CLI thường.
+MARK = "/"
+# Dư một ký tự: dòng quá dài thì lõi từ chối (`line_too_long`), thay vì bị cắt đuôi rồi vẫn được gửi.
+_MAX_TYPED = MAX_LINE + len(MARK) + 1
 _MORE = "    "
 _MORE_QUOTED = "  |>"
 _QUOTED = ("  | ", "  |!")
 _DOT_SECONDS = 0.4
-_CYAN, _BOLD, _DIM = "\x1b[36m", "\x1b[1m", "\x1b[2m"
-_HELP = " Tab đổi ô · PgUp/PgDn hoặc Ctrl-B/F cuộn · ↑↓ lệnh cũ · help, quit "
+_CYAN, _BOLD, _DIM, _YELLOW = "\x1b[36m", "\x1b[1m", "\x1b[2m", "\x1b[33m"
+# Mọi hàng chữ của agent bắt đầu bằng vạch này; không dòng nào của harness có nó, nên agent không giả được tiêu đề hay thông báo.
+_BAR = "▌"
+_MORE_SAID = "▌ "
+_RULE = "━━ "
+_BANNER = "\x1b[1;7m"
+# Không có đỏ và vàng: hai màu đó dành cho lỗi và cảnh báo.
+_AGENT_COLORS = ("\x1b[36m", "\x1b[35m", "\x1b[34m", "\x1b[32m")
+_WORK = {"read": "đọc", "write": "ghi"}
+_MAX_NAMES = 4
+_MIN_RESULT = 3
+_HELP = " Tab đổi ô · PgUp/PgDn hoặc Ctrl-B/F cuộn · ↑↓ lệnh cũ · /help, /quit "
 
 # ---------- chữ ----------
 
@@ -66,10 +81,10 @@ def _break(text, width):
     return space if end < len(text) and space > width // 2 else end
 
 def wrap(text, width):
-    """Cắt một dòng thành nhiều hàng. Bỏ bốn ký tự đầu của các hàng sau rồi nối lại thì được đúng dòng gốc."""
+    """Cắt một dòng thành nhiều hàng. Bỏ dấu ở đầu các hàng sau (bốn ký tự, hai với lời của agent) rồi nối lại thì được đúng dòng gốc."""
     end = _break(text, width)
     rows, rest = [text[:end]], text[end:]
-    mark = _MORE_QUOTED if text.startswith(_QUOTED) else _MORE
+    mark = _MORE_SAID if text.startswith(_BAR) else _MORE_QUOTED if text.startswith(_QUOTED) else _MORE
     while rest:
         end = max(_break(rest, width - len(mark)), 1)
         rows.append(mark + rest[:end])
@@ -95,7 +110,11 @@ class Pane:
         self.seen_end = False
 
     def add(self, text, kind=None):
-        line = (text, Style.code(text, kind))
+        self.put(text, _YELLOW if kind == "alert" else Style.code(text, kind))
+
+    def put(self, text, color):
+        """`color`: mã màu của cả dòng, hoặc cặp `(màu của vạch, màu của phần chữ)`."""
+        line = (text, color)
         self._lines.append(line)
         self.seen_end = False
         if self._width is not None:
@@ -103,9 +122,22 @@ class Pane:
         if self._limit is not None and len(self._lines) > self._limit:
             self._drop()
 
+    def replace(self, text, color=None):
+        """Thay dòng cuối."""
+        del self._lines[-1]
+        if self._width is not None:
+            del self._rows[len(self._rows) - self._counts.pop():]
+        self.put(text, color)
+
+    def empty(self):
+        return not self._lines
+
     def _wrap(self, line):
         text, color = line
-        rows = [(row, color) for row in wrap(text, self._width)]
+        rows = wrap(text, self._width)
+        if text.startswith(_RULE):
+            rows[-1] += "━" * (self._width - cells(rows[-1]))
+        rows = [(row, color) for row in rows]
         self._rows += rows
         self._counts.append(len(rows))
 
@@ -137,6 +169,12 @@ class Pane:
             self._wrap(line)
         if self._top:
             self._top = bool(self._dropped) + sum(self._counts[:first])
+
+    def height_at(self, width):
+        """Số hàng cần để hiện hết ở bề rộng này."""
+        if width != self._width:
+            self._rewrap(width)
+        return self._total()
 
     def _last_top(self):
         return max(self._total() - self._height, 0)
@@ -188,7 +226,7 @@ class Editor:
             self.cursor = len(self.text)
         elif key in ("up", "down"):
             self._walk(-1 if key == "up" else 1)
-        elif len(key) == 1 and key.isprintable() and len(self.text) < MAX_LINE:
+        elif len(key) == 1 and key.isprintable() and len(self.text) < _MAX_TYPED:
             self._replace(self.cursor, self.cursor, key)
         return None
 
@@ -255,13 +293,17 @@ class Areas:
     pending: int
     limits: int
 
-def layout(rows, cols):
+def layout(rows, cols, wanted=None):
+    """`wanted`: số hàng ô Kết quả cần; ô chỉ cao chừng đó (tối đa nửa cửa sổ), phần còn lại dành cho Hội thoại."""
     if rows < MIN_ROWS or cols < MIN_COLS:
         return None
     right = max(_MIN_SIDE, (cols - 3) * 2 // 5)
-    top = (rows - 5) // 2
+    bottom = rows - 5 - (rows - 5) // 2
+    if wanted is not None:
+        bottom = min(bottom, max(wanted, _MIN_RESULT))
+    top = rows - 5 - bottom
     limits = max(_MIN_LIMITS, (top - 1) // 3)
-    return Areas(cols - 3 - right, right, top, rows - 5 - top, top - 1 - limits, limits)
+    return Areas(cols - 3 - right, right, top, bottom, top - 1 - limits, limits)
 
 class Screen:
     """Trạng thái cả màn hình. Chỉ luồng vẽ dùng: `event` nhận tin từ luồng lõi, `key` nhận phím, `render` trả các dòng cần vẽ."""
@@ -279,9 +321,17 @@ class Screen:
         self._asked = Counter()
         self._changes_of = None
         self._done = False
+        self._colors = {}
+        # Các việc đọc hoặc ghi liền nhau đang được gộp trong dòng cuối của Hội thoại: (agent, việc, {đích: None}).
+        self._work = None
 
     def event(self, name, *args):
-        if name in ("chat", "result"):
+        if name == "work":
+            self._join(*args)
+        elif name in ("chat", "message", "answer"):
+            self._work = None
+            getattr(self, f"_{name}")(*args)
+        elif name == "result":
             self._panes[name].add(*args)
         elif name == "pending":
             # Một yêu cầu chiếm nhiều dòng, nên số yêu cầu đi kèm riêng.
@@ -297,6 +347,42 @@ class Screen:
             self._begin(*args)
         elif name == "done":
             self._done = True
+
+    def _chat(self, text, kind=None):
+        self._panes["chat"].add(text, kind)
+
+    def _color(self, agent):
+        if agent == HUMAN_ID:
+            return _BOLD
+        return self._colors.setdefault(agent, _AGENT_COLORS[len(self._colors) % len(_AGENT_COLORS)])
+
+    def _message(self, from_, to, type_, task, lines):
+        self._speak(f"{from_} → {to} · {type_} · {task}", _BOLD + self._color(from_), from_, lines)
+
+    def _answer(self, task, agent, lines):
+        self._speak(f"{_RULE}TRẢ LỜI CHO BẠN · {agent} · {task} ", _BANNER + self._color(agent), agent, lines)
+        self._panes["chat"].put("(lời của agent, harness chưa kiểm chứng; gõ /answer để xem lại)", _DIM)
+
+    def _speak(self, title, color, agent, lines):
+        pane = self._panes["chat"]
+        if not pane.empty():
+            pane.put("", None)
+        pane.put(title, color)
+        for line in lines:
+            pane.put(line, (self._color(agent), None))
+
+    def _join(self, agent, verb, target):
+        joined = self._work is not None and self._work[:2] == (agent, verb)
+        if not joined:
+            self._work = agent, verb, {}
+        names = self._work[2]
+        names[target] = None
+        what = target
+        if len(names) > 1:
+            shown = [name.rsplit("/", 1)[-1] for name in names]
+            what = f"{len(names)} tệp: {', '.join(shown[:_MAX_NAMES])}" + (f", +{len(shown) - _MAX_NAMES}" if len(shown) > _MAX_NAMES else "")
+        pane = self._panes["chat"]
+        (pane.replace if joined else pane.put)(f"· {agent} {_WORK[verb]} {what}", _DIM)
 
     def _show(self, name, lines):
         # Danh sách không đổi thì để yên, kẻo mất chỗ đang đọc.
@@ -332,8 +418,14 @@ class Screen:
             pane.scroll(pane._total() if key == "end" else -pane._total())
         else:
             line = self._editor.key(key)
-            if line:
-                return self._submit(line)
+            if line and line.strip():
+                return self._command(line.strip())
+        return None
+
+    def _command(self, line):
+        if line.startswith(MARK) and line[len(MARK):].strip():
+            return self._submit(line[len(MARK):])
+        self.event("chat", "warning: chưa gửi gì: lệnh phải bắt đầu bằng /, ví dụ /help hoặc /quit (phím ↑ lấy lại dòng vừa gõ)")
         return None
 
     def _submit(self, line):
@@ -344,14 +436,14 @@ class Screen:
         elif command is not None and command.name == "apply" and len(command.args) == 1:
             task = command.args[0]
             if task not in self._read:
-                self.event("chat", f"warning: chưa apply {task}: gõ changes {task} rồi cuộn tới cuối phần thay đổi trước đã")
+                self.event("chat", f"warning: chưa apply {task}: gõ /changes {task} rồi cuộn tới cuối phần thay đổi trước đã")
                 return None
             self._read.discard(task)
         return line
 
     def render(self, rows, cols, now):
         """(các dòng, con trỏ). Mỗi dòng là danh sách `(chữ, mã màu hoặc None)`, rộng đúng `cols` ô."""
-        areas = layout(rows, cols)
+        areas = layout(rows, cols, self._panes["result"].height_at(cols - 2) if cols >= MIN_COLS else None)
         if areas is None:
             return self._small(rows, cols), None
         views = {
@@ -364,7 +456,7 @@ class Screen:
         right = self._pad(views["pending"], areas.pending) + [None] + self._pad(views["limits"], areas.limits)
         grid = [[("┌", None), self._title("chat", "Hội thoại", areas.left), ("┬", None), self._title("pending", "Chờ duyệt", areas.right), ("┐", None)]]
         for (text, color), side in zip(left, right):
-            row = [("│", None), (fit(text, areas.left), color)]
+            row = [("│", None), *self._painted(text, areas.left, color)]
             if side is None:
                 row += [("├", None), self._title("limits", "Hạn mức", areas.right), ("┤", None)]
             else:
@@ -380,6 +472,11 @@ class Screen:
         return grid, (rows - 2, 3 + at)
 
     @staticmethod
+    def _painted(text, width, color):
+        text = fit(text, width)
+        return [(text[:1], color[0]), (text[1:], color[1])] if isinstance(color, tuple) else [(text, color)]
+
+    @staticmethod
     def _pad(view, height):
         return view + [("", None)] * (height - len(view))
 
@@ -389,7 +486,7 @@ class Screen:
         return fit("─" + (f"[{text}]" if focused else f" {text} ") + "─" * width, width), _BOLD if focused else None
 
     def _small(self, rows, cols):
-        lines = [f"Cửa sổ nhỏ quá, cần ít nhất {MIN_COLS}x{MIN_ROWS}. Vẫn gõ lệnh được."] + [""] * (rows - 1)
+        lines = [f"Cửa sổ nhỏ quá, cần ít nhất {MIN_COLS}x{MIN_ROWS}. Vẫn gõ lệnh được, /quit để thoát."] + [""] * (rows - 1)
         if rows > 1:
             lines[-1] = "> " + self._editor.view(max(cols - 2, 2))[0]
         return [[(fit(line, cols), None)] for line in lines]
@@ -407,8 +504,14 @@ class _Quiet(Style):
     def goodbye(self, out, **kwargs):
         pass
 
+def _said(body):
+    """Các dòng của agent, đã làm sạch, mỗi dòng có vạch riêng (`▌!` nếu có ký tự bị escape)."""
+    return [_BAR + quoted(line)[len(_BAR) + 2:] for line in body.split("\n")]
+
 class TuiConsole(Console):
     """`Console` gửi từng dòng sang màn hình: kết quả của lệnh đang chạy vào ô Kết quả, mọi thứ khác vào ô Hội thoại."""
+    mark = MARK
+
     def __init__(self, bus, gateway, log, adapters=None, turns=None, *, post):
         super().__init__(bus, gateway, log, None, adapters, turns=turns, style=_Quiet(False))
         self._post = post
@@ -441,6 +544,14 @@ class TuiConsole(Console):
         super()._step()
         self._publish()
 
+    def _show_reports(self):
+        # Tin nhắn có trước báo cáo cuối thì phải hiện trước.
+        self._publish()
+        super()._show_reports()
+
+    def _announce(self, task_id, agent_id, body, dropped):
+        self._post("answer", sanitize(task_id), sanitize(agent_id), _said(body))
+
     def _finish(self, reason, code):
         self._closing = True
         return super()._finish(reason, code)
@@ -458,9 +569,7 @@ class TuiConsole(Console):
         for message in history[self._told:]:
             # Kết quả của từng việc đã có dòng `* agent ...`; nội dung tệp đọc được thì quá dài để hiện ở đây.
             if message.from_ != HARNESS_ID:
-                self._post("chat", f"{sanitize(message.from_)} → {sanitize(message.to)}  {message.type.value}  {sanitize(message.task_id)}", "title")
-                for line in message.body.split("\n"):
-                    self._post("chat", quoted(line), "quote")
+                self._post("message", sanitize(message.from_), sanitize(message.to), message.type.value, sanitize(message.task_id), _said(message.body))
         self._told = len(history)
         requests = [lines for action_id in self._bus.pending_approvals() if (lines := self._request(action_id))]
         self._send("pending", [line for lines in requests for line in lines], len(requests))
@@ -487,11 +596,15 @@ class TuiConsole(Console):
                       f"  {spent:,} token" if most is None else f"  {spent:,}/{most:,} token ({spent * 100 // most}%)"]
         return lines
 
+_FILE_WORK = {"fs.read": "read", "fs.write": "write"}
+_TROUBLE = (Status.DENIED, Status.FAILED, Status.PAUSED)
+
 class ScreenActivity(Activity):
     """Như `Activity`, nhưng lúc agent bắt đầu thì chạy dấu chấm thay vì in một dòng."""
     def __init__(self, post, clock=time.monotonic):
-        super().__init__(lambda text: post("chat", text), clock)
+        super().__init__(lambda text: post("chat", text, self._kind), clock)
         self._post = post
+        self._kind = None
 
     def started(self, agent_id, task_id):
         now = self._clock()
@@ -500,7 +613,15 @@ class ScreenActivity(Activity):
 
     def finished(self, agent_id, started):
         self._post("idle")
-        super().finished(agent_id, started)
+
+    def action(self, agent_id, action, result):
+        if result.status is Status.EXECUTED and action.action in _FILE_WORK:
+            path = action.args.get("path")
+            if isinstance(path, str):
+                self._post("work", sanitize(agent_id), _FILE_WORK[action.action], sanitize(path, MAX_SHOW))
+            return
+        self._kind = "alert" if result.status in _TROUBLE else None
+        super().action(agent_id, action, result)
 
 class Lines:
     """Thay stdout và stderr khi màn hình đang vẽ: mỗi dòng in lạc thành một dòng sạch trong ô Hội thoại."""
@@ -576,6 +697,8 @@ def _attribute(code, color):
             result |= curses.A_BOLD
         elif number == 2:
             result |= curses.A_DIM
+        elif number == 7:
+            result |= curses.A_REVERSE
         elif color:
             result |= curses.color_pair(number - 30)
     return result

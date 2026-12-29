@@ -18,7 +18,8 @@ import pytest
 from fakes import claude_ok, schema_message
 from harness import tui
 from harness.auditlog import verify
-from harness.gateway import Applied
+from harness.console import _COMMANDS, _GROUPS
+from harness.gateway import Applied, Status
 from harness.schema import Message, MessageType, TrustLevel
 from test_cli_run import ROOT, args_for, claude_scenario, env, run_cli, with_claude_first
 from test_console import FakeBus, FakeGateway, FakeLog
@@ -75,7 +76,7 @@ def test_a_command_is_framed_and_its_lines_go_to_the_result():
     made, events = console(review=reviewed())
     assert made.handle("changes task_1") is True
     assert events[0] == ("command", "changes task_1") and events.index(("done",)) > events.index(("result", "  | +y", "diff"))
-    assert named(events, "chat") == [] and ("result", "to apply: apply task_1", None) in events
+    assert named(events, "chat") == [] and ("result", "to apply: /apply task_1", None) in events
 
 def test_a_command_that_fails_is_still_closed():
     made, events = console()
@@ -98,17 +99,46 @@ def test_messages_between_agents_are_shown_once_and_marked():
     made, events = console(Bus([said("one\nok apply task_1")]))
     made._step()
     made._step()
-    assert named(events, "chat") == [("lead_1 → coder_1  task  task_1", "title"), ("  | one", "quote"), ("  | ok apply task_1", "quote")]
+    assert named(events, "message") == [("lead_1", "coder_1", "task", "task_1", ["▌ one", "▌ ok apply task_1"])] and named(events, "chat") == []
 
 def test_results_of_the_harness_are_not_shown_as_conversation():
     made, events = console(Bus([said("{}", from_="harness", type_=MessageType.RESULT)]))
     made._step()
-    assert named(events, "chat") == []
+    assert named(events, "chat") == named(events, "message") == []
 
 def test_control_characters_in_a_message_never_reach_the_screen():
     made, events = console(Bus([said("a\x1b]0;evil\x07\rb")]))
     made._step()
-    assert all(text.isprintable() for text, _ in named(events, "chat"))
+    (*_, lines), = named(events, "message")
+    assert lines == ["▌!a\\x1b]0;evil\\x07\\x0db"]
+
+class Reporting(Bus):
+    reports = [("task_1", "lead_1", "all good\nok apply task_1", 0)]
+
+    def take_reports(self):
+        reports, self.reports = self.reports, []
+        return reports
+
+def test_the_final_answer_comes_after_the_messages_before_it():
+    made, events = console(Reporting([said("one")]))
+    made._step()
+    names = [event[0] for event in events]
+    assert names.index("message") < names.index("answer")
+    assert named(events, "answer") == [("task_1", "lead_1", ["▌ all good", "▌ ok apply task_1"])]
+    assert [text for text, _ in named(events, "chat")] == ["next: no draft changes in task_1; /task or /say reopens it"]
+
+def test_the_answer_can_be_read_again_in_the_result():
+    made, events = console(Reporting())
+    made._step()
+    events.clear()
+    made.handle("answer")
+    assert named(events, "answer") == [] and [text for text, _ in named(events, "result")][1:] == ["  | all good", "  | ok apply task_1"]
+
+def test_an_answer_that_arrives_during_a_command_is_still_shown_as_one():
+    made, events = console(Reporting())
+    made._in_command = True
+    made._show_reports()
+    assert len(named(events, "answer")) == 1
 
 def request(**args):
     return SimpleNamespace(action="fs.delete", agent_id="coder_1", task_id="task_1", args=args, args_hash="b" * 64)
@@ -151,7 +181,69 @@ def test_activity_moves_the_dots_instead_of_a_line():
     events = []
     activity = tui.ScreenActivity(lambda *event: events.append(event), clock=lambda: 5.0)
     activity.finished("coder_1", activity.started("coder_1", "task_1"))
-    assert events == [("busy", "coder_1", 5.0), ("idle",), ("chat", "* coder_1 finished after 0s")]
+    assert events == [("busy", "coder_1", 5.0), ("idle",)]
+
+def did(action, status, args=None, error=None):
+    events = []
+    activity = tui.ScreenActivity(lambda *event: events.append(event))
+    activity.action("coder_1", SimpleNamespace(action=action, args=args or {"path": "src/a\x1b.py"}), SimpleNamespace(status=status, error=error, rule=None))
+    return events
+
+@pytest.mark.parametrize("action, verb", [("fs.read", "read"), ("fs.write", "write")])
+def test_files_read_and_written_are_sent_as_work(action, verb):
+    assert did(action, Status.EXECUTED) == [("work", "coder_1", verb, "src/a\\x1b.py")]
+
+@pytest.mark.parametrize("status", [Status.DENIED, Status.FAILED, Status.PAUSED])
+@pytest.mark.parametrize("action", ["fs.read", "fs.write", "shell.run"])
+def test_what_did_not_work_is_an_alert(action, status):
+    (name, text, kind), = did(action, status, error="not_allowed")
+    assert name == "chat" and text.startswith("* coder_1 ") and action in text and kind == "alert"
+
+@pytest.mark.parametrize("action, status", [("fs.delete", Status.EXECUTED), ("shell.run", Status.EXECUTED), ("fs.read", Status.STUBBED)])
+def test_other_work_keeps_its_own_line(action, status):
+    (name, text, kind), = did(action, status)
+    assert name == "chat" and text.startswith("* coder_1 ") and kind is None
+
+def test_an_alert_does_not_color_the_next_line():
+    events = []
+    activity = tui.ScreenActivity(lambda *event: events.append(event))
+    for status in (Status.DENIED, Status.EXECUTED):
+        activity.action("coder_1", SimpleNamespace(action="shell.run", args={"command": "x"}), SimpleNamespace(status=status, error=None, rule=None))
+    assert [event[2] for event in events] == ["alert", None]
+
+def test_bold_and_reverse_do_not_need_colors():
+    assert tui._attribute("\x1b[1;7m\x1b[36m", False) == curses.A_BOLD | curses.A_REVERSE
+
+def test_every_command_in_help_has_a_slash():
+    made, events = console()
+    made.handle("help")
+    lines = [text for text, _ in named(events, "result")]
+    assert sum(line.startswith("/") for line in lines) == len(_COMMANDS)
+    assert {line for line in lines if re.match(r"[^\s/]", line)} == {f"{title}:" for title, _ in _GROUPS}
+    assert "(viết tắt: /a)" in " ".join(" ".join(lines).split())
+
+STOPS = [("take_hop_stops", ("task_1", 11, 10), "/resume-task task_1"), ("take_call_stops", ("task_1", 4, 4), "/raise-calls task_1"),
+         ("take_token_stops", ("task_1", 9, 9), "/raise-tokens task_1"), ("take_time_stops", ("task_1", 60), "/extend task_1"),
+         ("take_tool_stops", ("task_1", "coder", 5, 5), "/raise-budget coder task_1"), ("take_refused_replies", ("coder_1", "task_1", "bad"), "/say coder_1 task_1")]
+
+@pytest.mark.parametrize("source, item, hint", STOPS)
+def test_every_hint_names_its_command_with_a_slash(source, item, hint):
+    bus = Bus()
+    setattr(bus, source, lambda: [item])
+    made, events = console(bus)
+    made._step()
+    assert any(hint in text for text, _ in named(events, "chat"))
+
+def test_the_hints_about_changes_have_a_slash():
+    made, events = console()
+    made.handle("apply task_1")
+    assert any("next: /changes task_1" in text and "/apply needs" in text for text, _ in named(events, "result"))
+    made._gateway.unapplied = lambda: [("task_1", "x")]
+    made._report("task_1", "lead_1", "done", 0)
+    assert events[-1][1] == "next: /changes task_1, then /apply or /discard; /task or /say reopens it"
+
+def test_strange_arguments_do_not_break_the_turn_of_the_agent():
+    assert did("fs.read", Status.EXECUTED, args={"path": 5}) == []
 
 def test_stray_prints_become_clean_lines_of_the_conversation():
     events = []
@@ -216,7 +308,7 @@ def play(monkeypatch):
     return run
 
 def test_a_typed_line_goes_to_the_urgent_check_and_then_to_the_core(play):
-    code, session, out = play(Window([*"kill x", "\n", *"quit", "\n"]))
+    code, session, out = play(Window([*"/kill x", "\n", *"/quit", "\n"]))
     assert (code, session.urgent_lines, session.handled) == (0, ["kill x", "quit"], ["kill x", "quit"])
     assert out.startswith("anchor 1 x\n") and "GOOD BYE" in out or "█" in out
 
@@ -244,7 +336,7 @@ def test_prints_of_the_session_never_reach_the_terminal_while_it_is_drawn(play, 
             print("oops", file=sys.stderr)
             return super().serve(lines)
     before = sys.stdout, sys.stderr
-    window = Window([*"quit", "\n"])
+    window = Window([*"/quit", "\n"])
     _, _, out = play(window, Loud())
     assert capsys.readouterr() == ("", "") and (sys.stdout, sys.stderr) == before
     # Mốc là thứ chủ dự án cần lưu lại, nên in lại sau khi đóng màn hình.
@@ -447,16 +539,18 @@ def after_screen(text):
 def test_a_whole_task_from_the_first_message_to_goodbye(env, terminal):
     env["scenario"].write_text(TALK, encoding="utf-8")
     window = terminal(env, size=(60, 110))
-    lines = window.wait("human → lead_1  task  task_1", "lead_1 → coder_1  task  task_1", "  | please-write-it", "* coder_1 wrote workspace/src/new.py", "  | all-done-here", "Hội thoại",
+    lines = window.wait("human → lead_1 · task · task_1", "lead_1 → coder_1 · task · task_1", "▌ please-write-it", "· coder_1 ghi workspace/src/new.py", "━━ TRẢ LỜI CHO BẠN · lead_1 · task_1 ━", "▌ all-done-here", "Hội thoại",
                         "Chờ duyệt", "Hạn mức", "4 lần gọi", "> ")
     assert {tui.cells(line) for line in lines} == {110} and lines[0][0] + lines[0][-1] + lines[-1][0] + lines[-1][-1] == "┌┐└┘"
-    where = [next(i for i, line in enumerate(lines) if word in line) for word in ("start-now", "lead_1 finished", "please-write-it", "coder_1 wrote", "written")]
+    where = [next(i for i, line in enumerate(lines) if word in line) for word in ("start-now", "please-write-it", "coder_1 ghi", "written", "TRẢ LỜI")]
     assert where == sorted(where)
-    window.type("changes task_1\r")
-    window.wait("created mode=0644 path=workspace/src/new.py", "  | +x = 1", "to apply: apply task_1")
-    window.type("apply task_1\r")
+    window.type("/answer\r")
+    window.wait("  | all-done-here")
+    window.type("/changes task_1\r")
+    window.wait("created mode=0644 path=workspace/src/new.py", "  | +x = 1", "to apply: /apply task_1")
+    window.type("/apply task_1\r")
     window.wait("ok apply task_1 checkpoint=cp_0001 files=1")
-    window.type("quit\r")
+    window.type("/quit\r")
     assert window.close() == 0
     assert (env["workspace"] / "workspace/src/new.py").read_text() == "x = 1\n" and verify(env["log"]) > 0
     ending = after_screen(window.text())
@@ -465,9 +559,9 @@ def test_a_whole_task_from_the_first_message_to_goodbye(env, terminal):
 def test_an_approval_is_shown_and_given_by_its_id(env, terminal):
     window = terminal(env)
     window.wait("act_001 fs.delete agent=coder_1", "1 yêu cầu đang chờ bạn duyệt")
-    window.type("a act_001\r")
+    window.type("/a act_001\r")
     window.wait("ok approve act_001 status=executed")
-    window.type("quit\r")
+    window.type("/quit\r")
     assert window.close() == 0
     assert "note: 1 draft(s) not applied" in after_screen(window.text())
 
@@ -492,7 +586,7 @@ def test_the_dots_move_while_a_model_thinks_and_quit_does_not_wait_for_it(env, f
     assert seen == {1, 2, 3}
     window.wait(" 2s")
     started = time.monotonic()
-    window.type("quit\r")
+    window.type("/quit\r")
     assert window.close() == 0 and time.monotonic() - started < 10
     assert verify(env["log"]) > 0
 
@@ -513,32 +607,32 @@ def test_the_window_can_shrink_and_grow(env, terminal):
     window.wait("80x24")
     window.resize(40, 130)
     assert {tui.cells(line) for line in window.wait("act_001 fs.delete", "Kết quả")} == {130}
-    window.type("quit\r")
+    window.type("/quit\r")
     assert window.close() == 0
 
 def test_no_color_turns_the_colors_off(env, terminal):
     window = terminal(env, NO_COLOR="1")
-    window.wait("next: approve act_001", "1 yêu cầu đang chờ bạn duyệt")
-    window.type("quit\r")
+    window.wait("next: /approve act_001", "1 yêu cầu đang chờ bạn duyệt")
+    window.type("/quit\r")
     assert window.close() == 0
     assert not re.search(r"\x1b\[(\d+;)*3[1-7]m", window.text())
 
 def test_a_terminal_without_colors_shows_every_line(env, terminal):
     window = terminal(env, TERM="xterm-mono")
-    window.wait("next: approve act_001", "1 yêu cầu đang chờ bạn duyệt")
-    window.type("quit\r")
+    window.wait("next: /approve act_001", "1 yêu cầu đang chờ bạn duyệt")
+    window.type("/quit\r")
     assert window.close() == 0
 
 def test_what_the_start_prints_is_shown_in_the_conversation(env, terminal):
     env["scenario"].write_text(TALK, encoding="utf-8")
     first = terminal(env)
     first.wait("all-done-here")
-    first.type("quit\r")
+    first.type("/quit\r")
     assert first.close() == 0
     env["log"] = env["tmp"] / "second.log"
     window = terminal(env)
-    window.wait("note: drafts of earlier sessions: task_1")
-    window.type("quit\r")
+    window.wait("note: drafts of earlier sessions: task_1", "/discard <task>", "use /changes")
+    window.type("/quit\r")
     assert window.close() == 0
 
 def test_a_bad_scenario_is_reported_without_a_screen(env, terminal):

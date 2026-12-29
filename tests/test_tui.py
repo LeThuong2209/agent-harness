@@ -1,12 +1,13 @@
+import re
 import unicodedata
 import pytest
-from harness.console import MAX_LINE
+from harness.console import MAX_LINE, ConsoleError, parse_command
 from harness.tui import MAX_CHAT, MIN_COLS, MIN_ROWS, Busy, Editor, Pane, Screen, cells, fit, layout, wrap
 
 # 3.68a: phần tính toán của giao diện chia ô (chưa vẽ gì ra terminal).
 
 HASH = "a" * 64
-RED, GREEN, YELLOW = "\x1b[31m", "\x1b[32m", "\x1b[33m"
+RED, GREEN, YELLOW, DIM = "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[2m"
 
 # ---------- bề rộng và xuống dòng ----------
 
@@ -21,12 +22,13 @@ def test_a_cell_is_always_filled_exactly(text, width, shown):
 def test_a_short_line_is_not_wrapped():
     assert wrap("abc", 10) == ["abc"] and wrap("", 10) == [""] and wrap("a" * 10, 10) == ["a" * 10]
 
-@pytest.mark.parametrize("text", ["x" * 95, "漢" * 40, unicodedata.normalize("NFD", "ế" * 60), "  | " + "y" * 90, "  |!" + "z" * 90])
+@pytest.mark.parametrize("text", ["x" * 95, "漢" * 40, unicodedata.normalize("NFD", "ế" * 60), "  | " + "y" * 90, "  |!" + "z" * 90, "▌ " + "y" * 90, "▌!" + "z" * 90])
 @pytest.mark.parametrize("width", [10, 11, 30])
 def test_wrapping_loses_nothing_and_never_overflows(text, width):
     rows = wrap(text, width)
     assert len(rows) > 1 and all(cells(row) <= width for row in rows)
-    assert rows[0] + "".join(row[4:] for row in rows[1:]) == text
+    mark = 2 if text.startswith("▌") else 4
+    assert rows[0] + "".join(row[mark:] for row in rows[1:]) == text
 
 def test_a_line_is_wrapped_after_a_space_when_one_is_near_the_end():
     assert wrap("one two three four", 12) == ["one two ", "    three ", "    four"]
@@ -206,8 +208,11 @@ def test_editing_keys(keys, text, cursor):
 def test_unknown_keys_and_control_characters_are_ignored(key):
     assert typed("a", key)[0].text == "a"
 
-def test_a_line_cannot_grow_over_the_limit_of_the_console():
-    assert len(typed(*"x" * (MAX_LINE + 50))[0].text) == MAX_LINE
+def test_a_line_that_is_too_long_is_refused_and_never_cut_to_a_valid_one():
+    sent = enter(screen(), "x" * (MAX_LINE + 500))
+    assert len(sent) == MAX_LINE + 1
+    with pytest.raises(ConsoleError, match="line_too_long"):
+        parse_command(sent)
 
 def test_up_and_down_walk_through_the_old_commands():
     editor, _ = typed(*"one", "enter", *"two", "enter", *"dra")
@@ -269,6 +274,11 @@ def test_the_panes_fill_the_window(size):
     assert areas.top + areas.bottom + 5 == size[0] and areas.pending + areas.limits + 1 == areas.top
     assert min(areas.left, areas.right) >= 30 and min(areas.pending, areas.limits) >= 4 and areas.bottom >= areas.top
 
+@pytest.mark.parametrize("wanted, bottom", [(0, 3), (3, 3), (5, 5), (500, 18)])
+def test_the_result_pane_is_as_tall_as_its_lines_up_to_half_of_the_window(wanted, bottom):
+    areas = layout(40, 120, wanted)
+    assert areas.bottom == bottom and areas.top + areas.bottom + 5 == 40 and areas.pending + areas.limits + 1 == areas.top
+
 # ---------- cả màn hình ----------
 
 def screen(size=(24, 80), now=100.0):
@@ -280,7 +290,8 @@ def text_of(made, size=(24, 80), now=100.0):
     return ["".join(text for text, _ in row) for row in made.render(*size, now)[0]]
 
 def enter(made, line):
-    out = [made.key(key) for key in (*line, "enter")]
+    """Gõ `/` rồi `line`; trả về dòng được gửi tới lõi (không còn dấu `/`)."""
+    out = [made.key(key) for key in ("/", *line, "enter")]
     return out[-1]
 
 def changes(made, task="task_1", count=100, size=(24, 80)):
@@ -493,7 +504,7 @@ def test_an_apply_uses_up_the_reading():
     assert enter(made, "apply task_1") is None
 
 @pytest.mark.parametrize("line", ["bogus", "approve", "apply", "x" * 200, "approve act_001"])
-def test_every_other_line_goes_to_the_console_as_typed(line):
+def test_every_other_command_goes_to_the_console_as_typed(line):
     assert enter(screen(), line) == line
 
 def test_no_single_key_ever_approves():
@@ -521,3 +532,182 @@ def test_home_and_end_scroll_only_when_nothing_is_typed():
     made.key("x")
     made.key("end")
     assert any("line 0 " in line for line in text_of(made))
+
+# ---------- lời của agent nổi bật (3.69) ----------
+
+def message(made, from_="coder_1", to="lead_1", lines=("▌ hello",), type_="report"):
+    made.event("message", from_, to, type_, "task_1", list(lines))
+
+def parts(made, word, size=(40, 120)):
+    """Các mảnh `(chữ, màu)` của hàng đầu tiên có `word`, bỏ viền trái."""
+    grid = made.render(*size, 100.0)[0]
+    return next(row for row in grid if word in "".join(text for text, _ in row))[1:]
+
+def test_the_words_of_an_agent_have_a_bar_in_its_own_color_and_stay_bright():
+    made = screen()
+    message(made)
+    message(made, "lead_1", "coder_1", ["▌ fix it"], "task")
+    first, second = parts(made, "hello"), parts(made, "fix it")
+    assert first[0][0] == second[0][0] == "▌" and first[0][1] and second[0][1] and first[0][1] != second[0][1]
+    assert first[1][0].startswith(" hello") and first[1][1] is None
+
+def test_the_color_of_an_agent_does_not_change_and_marks_its_title():
+    made = screen()
+    message(made)
+    color = parts(made, "hello")[0][1]
+    message(made, "lead_1", "coder_1", ["▌ fix it"])
+    message(made, lines=["▌ again"])
+    assert parts(made, "again")[0][1] == color
+    assert parts(made, "coder_1 → lead_1")[0][1] == "\x1b[1m" + color
+
+def test_agent_colors_are_never_the_colors_of_warnings_and_errors():
+    made = screen((60, 200))
+    colors = set()
+    for number in range(9):
+        message(made, f"agent_{number}", lines=[f"▌ word{number}"])
+        colors.add(parts(made, f"word{number}", (60, 200))[0][1])
+    assert len(colors) >= 4 and not colors & {RED, YELLOW, None}
+
+def test_every_row_of_a_long_message_has_the_bar():
+    made = screen()
+    message(made, lines=["▌ " + "word " * 60])
+    lines = [line for line in text_of(made, (40, 120)) if "word" in line]
+    assert len(lines) > 3 and all(line.startswith("│▌ word") for line in lines)
+
+def test_titles_have_no_bar_so_an_agent_cannot_write_one():
+    made = screen()
+    message(made, lines=["▌ lead_1 → coder_1 · task · task_1", "▌ ━━ TRẢ LỜI CHO BẠN · lead_1"])
+    lines = text_of(made, (40, 120))
+    assert sum("▌" in line for line in lines) == 2 and any(line.startswith("│coder_1 → lead_1 · report · task_1") for line in lines)
+
+def test_a_message_has_an_empty_line_before_it_but_not_at_the_top():
+    made = screen()
+    message(made)
+    message(made, lines=["▌ again"])
+    lines = [line[1:20].strip() for line in text_of(made, (40, 120))[1:7]]
+    assert lines[0].startswith("coder_1") and lines[1] == "▌ hello" and lines[2] == "" and lines[3].startswith("coder_1") and lines[4] == "▌ again"
+
+def test_the_answer_for_the_owner_has_a_full_wide_title():
+    made = screen()
+    message(made)
+    made.event("answer", "task_1", "lead_1", ["▌ all good"])
+    title = parts(made, "TRẢ LỜI CHO BẠN")[0]
+    assert "7" in re.findall(r"\d+", title[1])
+    assert title[0].startswith("━━ TRẢ LỜI CHO BẠN · lead_1 · task_1 ━") and title[0].endswith("━") and title[1].startswith("\x1b[1")
+    assert any("harness chưa kiểm chứng" in line for line in text_of(made, (40, 120))) and parts(made, "all good")[0][0] == "▌"
+
+def test_the_title_of_the_answer_follows_the_width_of_the_window():
+    made = screen()
+    made.event("answer", "task_1", "lead_1", ["▌ x"])
+    for size in [(40, 120), (24, 80), (50, 200)]:
+        assert parts(made, "TRẢ LỜI", size)[0][0].endswith("━━")
+
+def work(made, *names, agent="lead_1", verb="read"):
+    for name in names:
+        made.event("work", agent, verb, name)
+
+def test_reading_several_files_in_a_row_is_one_dim_line():
+    made = screen()
+    work(made, "workspace/src/a.css", "workspace/src/b.js", "workspace/src/a.css")
+    lines = [line for line in text_of(made, (40, 160)) if "lead_1" in line]
+    assert len(lines) == 1 and "· lead_1 đọc 2 tệp: a.css, b.js" in lines[0] and parts(made, "đọc", (40, 160))[0][1] == DIM
+
+def test_a_single_file_is_shown_with_its_whole_path():
+    made = screen()
+    work(made, "workspace/src/a.css", verb="write")
+    assert any("· lead_1 ghi workspace/src/a.css" in line for line in text_of(made, (40, 160)))
+
+def test_only_the_same_work_of_the_same_agent_in_a_row_is_joined():
+    made = screen()
+    work(made, "a", "b")
+    work(made, "c", verb="write")
+    work(made, "d", agent="coder_1", verb="write")
+    message(made)
+    work(made, "e", agent="coder_1", verb="write")
+    lines = [line for line in text_of(made, (50, 160)) if "│· " in line]
+    assert ["đọc 2 tệp: a, b" in lines[0], "ghi c" in lines[1], "coder_1 ghi d" in lines[2], "coder_1 ghi e" in lines[3], len(lines)] == [True] * 4 + [4]
+
+def test_many_files_are_counted_not_listed():
+    made = screen()
+    work(made, *(f"f{number}" for number in range(9)))
+    assert any("đọc 9 tệp: f0, f1, f2, f3, +5" in line for line in text_of(made, (40, 160)))
+
+def test_joining_does_not_move_what_is_being_read():
+    made = Pane(follow=True)
+    for number in range(20):
+        made.add(f"line {number}")
+    rows(made)
+    made.scroll(-5)
+    before = rows(made)
+    made.replace("x" * 90)
+    assert rows(made) == before
+    made.scroll(99)
+    assert rows(made)[-1].strip() == "x" * 6
+    made.replace("short")
+    assert rows(made) == ["line 17", "line 18", "short"]
+
+def test_an_alert_is_yellow_and_never_joined():
+    made = screen()
+    for _ in range(2):
+        made.event("chat", "* coder_1 was refused: fs.write x (not_allowed)", "alert")
+    assert sum("was refused" in line for line in text_of(made, (40, 160))) == 2 and parts(made, "was refused", (40, 160))[0][1] == YELLOW
+
+def test_the_result_pane_grows_with_its_lines():
+    made = screen()
+    def height():
+        lines = text_of(made, (40, 120))
+        return len(lines) - 4 - next(i for i, line in enumerate(lines) if "Kết quả" in line)
+    assert height() == 3
+    changes(made, count=8, size=(40, 120))
+    assert height() == 8
+    changes(made, count=100, size=(40, 120))
+    assert height() == 18
+
+def test_the_height_of_a_pane_is_counted_at_the_asked_width():
+    made = Pane()
+    made.add("x" * 50)
+    assert made.height_at(100) == 1 and made.height_at(20) == 3
+
+def test_the_words_of_the_owner_do_not_take_the_color_of_an_agent():
+    made = screen()
+    message(made, "human", "lead_1", ["▌ do it"], "task")
+    message(made)
+    assert parts(made, "do it")[0][1] == "\x1b[1m" and parts(made, "hello")[0][1] not in ("\x1b[1m", None)
+
+# ---------- lệnh bắt đầu bằng / ----------
+
+def entered(made, line):
+    return [made.key(key) for key in (*line, "enter")][-1]
+
+@pytest.mark.parametrize("line, sent", [("/quit", "quit"), ("  /quit", "quit"), ("/a act_001", "a act_001"), ("/say lead_1 task_1 see /src", "say lead_1 task_1 see /src"),
+                                        ("//quit", "/quit")])
+def test_a_command_starts_with_a_slash(line, sent):
+    assert entered(screen(), line) == sent
+
+@pytest.mark.parametrize("line", ["quit", "approve act_001", "kill coder_1", "hello", "/", "/  "])
+def test_a_line_without_a_slash_is_not_sent_and_the_owner_is_told(line):
+    made = screen()
+    assert entered(made, line) is None
+    assert any("lệnh phải bắt đầu bằng /" in shown for shown in text_of(made, (40, 160)))
+    made.key("up")
+    assert f"> {line.rstrip()}" in text_of(made, (40, 160))[-2]
+
+@pytest.mark.parametrize("line", ["", "   "])
+def test_a_blank_line_does_nothing(line):
+    made = screen()
+    before = text_of(made)
+    assert entered(made, line) is None and text_of(made)[:-2] == before[:-2]
+
+def test_a_refused_line_does_not_count_as_looking_at_the_changes():
+    made = screen()
+    changes(made, count=3)
+    entered(made, "changes task_1")
+    assert enter(made, "apply task_1") == "apply task_1"
+
+def test_the_screen_names_its_commands_with_a_slash():
+    made = screen()
+    enter(made, "apply task_1")
+    made.event("answer", "task_1", "lead_1", ["▌ x"])
+    text = "\n".join(text_of(made, (40, 200)))
+    assert all(word in text for word in ("gõ /changes task_1", "gõ /answer", "/help, /quit"))
+    assert "/quit" in "".join(text_of(made, (10, 100)))

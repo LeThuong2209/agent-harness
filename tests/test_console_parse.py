@@ -17,6 +17,7 @@ VALID = [
     ("raise-budget coder task_1 3", "raise-budget", ("coder", "task_1", 3)),
     ("state task_1", "state", ("task_1",)),
     ("pending", "pending", ()),
+    ("answer", "answer", ()),
     ("help", "help", ()),
     ("quit", "quit", ()),
     ("  approve   gw_1  ", "approve", ("gw_1",)),
@@ -26,7 +27,7 @@ VALID = [
 # (tên lệnh, số tham số đúng)
 ARITY = [
     ("approve", 1), ("approve-rest", 1), ("deny", 1), ("deny-pause", 1), ("pause", 1), ("resume", 1),
-    ("kill", 1), ("killtask", 1), ("resume-task", 2), ("raise-budget", 3), ("state", 1), ("pending", 0), ("help", 0), ("quit", 0),
+    ("kill", 1), ("killtask", 1), ("resume-task", 2), ("raise-budget", 3), ("state", 1), ("pending", 0), ("answer", 0), ("help", 0), ("quit", 0),
 ]
 WRONG_COUNT = sorted(
     {(name, n) for name, arity in ARITY for n in (arity - 1, arity + 1) if n >= 0}

@@ -327,7 +327,7 @@ def _rollback(argv):
 
     return _with_log(options.get("--log", _ROLLBACK_LOG), run)
 
-def _announce(gateway):
+def _announce(gateway, mark):
     """Báo thứ phiên trước để lại. Chỉ cảnh báo: không tự khôi phục, không tự xóa."""
     try:
         left = gateway.leftovers()
@@ -336,11 +336,11 @@ def _announce(gateway):
         return
     if left.drafts:
         names = ", ".join(f"{name} ({left.drafts.count(name)})" for name in sorted(set(left.drafts)))
-        print(f"note: drafts of earlier sessions: {names}; remove with discard <task>", file=sys.stderr)
+        print(f"note: drafts of earlier sessions: {names}; remove with {mark}discard <task>", file=sys.stderr)
     if left.unknown:
         print(f"note: {left.unknown} unnamed drafts of earlier sessions in .harness/drafts", file=sys.stderr)
     if left.checkpoints:
-        print(f"warning: unfinished checkpoints: {', '.join(left.checkpoints)}; apply is blocked, use rollback <checkpoint>", file=sys.stderr)
+        print(f"warning: unfinished checkpoints: {', '.join(left.checkpoints)}; apply is blocked, use {mark}rollback <checkpoint>", file=sys.stderr)
 
 def _build(policy_path, options, overrides, watch=None):
     """Dựng log, gateway, bus và đăng ký agent theo scenario. Lỗi cấu hình ném ra cho `_run` báo.
@@ -360,8 +360,9 @@ def _build(policy_path, options, overrides, watch=None):
         if count:
             print(f"warning: {count} sandbox entries pending; see sandbox-status", file=sys.stderr)
     drafts = _NO_DRAFT not in options
+    mark = tui.MARK if _TUI in options else ""
     if drafts:
-        print("note: draft mode, agents write to .harness/drafts; use changes, apply and discard (--no-draft turns it off)", file=sys.stderr)
+        print(f"note: draft mode, agents write to .harness/drafts; use {mark}changes, {mark}apply and {mark}discard (--no-draft turns it off)", file=sys.stderr)
     # Không có cờ thì Gateway không có hàm tải: `net.fetch` chỉ là stub.
     fetcher = fetch if _NET in options else None
     if fetcher is not None:
@@ -373,7 +374,7 @@ def _build(policy_path, options, overrides, watch=None):
         gateway, turns = ToolGateway(policy, workspace, queue, log, **settings), TurnCancels()
     else:
         gateway, turns = WatchedGateway(policy, workspace, queue, log, watch=watch, **settings), WatchedTurns(watch)
-    _announce(gateway)
+    _announce(gateway, mark)
     bus = Bus(log, gateway=gateway, log_content=_LOG_CONTENT in options, turns=turns)
     adapters = {}
     for spec in scenario.agents:
