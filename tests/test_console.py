@@ -1109,7 +1109,7 @@ def finish_with(drafts, fail=False):
 
 def test_the_exit_lists_every_unapplied_draft_before_the_anchor():
     code, lines = finish_with((("task_1", "/w/one"), ("task_2", "/w/two")))
-    assert code == 0 and lines[:3] == ["note: 2 draft(s) not applied; a later session can only discard them", "  task_1 /w/one", "  task_2 /w/two"]
+    assert code == 0 and lines[:3] == ["note: 2 draft(s) not applied; to go on later, run the same command with --resume <task>", "  task_1 /w/one", "  task_2 /w/two"]
     assert lines[3].startswith("anchor ") and len(lines) == 4
 
 def test_the_folder_of_an_unapplied_draft_is_escaped():

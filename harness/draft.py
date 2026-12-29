@@ -8,6 +8,7 @@ không bao giờ được quay sang ghi vào workspace chính. Chỉ Gateway g�
 Tệp `task` trong bản nháp ghi tên task, để phiên sau dọn được. Mỗi phiên giữ khóa trên thư mục `<run_id>` của mình: khóa còn giữ
 nghĩa là phiên còn chạy, và bản nháp của nó không bị phiên khác đụng tới.
 """
+import contextlib
 import errno
 import fcntl
 import os
@@ -43,6 +44,8 @@ class OldDraft:
     run: str
     name: str
     identity: tuple
+    # Lúc phiên cũ mở bản nháp (giờ của tệp `task`); None nếu không đọc được.
+    started: float | None = None
 
 @dataclass(frozen=True)
 class Draft:
@@ -64,6 +67,13 @@ def _private_dir(parent_fd, name):
         if stat.S_ISLNK(os.lstat(name, dir_fd=parent_fd).st_mode):
             raise DraftError("unsafe_path", "the drafts folder must not be a symlink") from None
     return os.open(name, _DIR, dir_fd=parent_fd)
+
+@contextlib.contextmanager
+def _closing(fd):
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 def _identity(info):
     return (info.st_dev, info.st_ino)
@@ -265,6 +275,64 @@ def _open_ended(drafts_fd, run):
         os.close(fd)
         return None
 
+def _started(run_fd, name):
+    try:
+        return os.lstat(f"{name}/task", dir_fd=run_fd).st_mtime
+    except OSError:
+        return None
+
+def is_busy(root_fd, task_id):
+    """Có phiên đang chạy nào giữ bản nháp của task này không. Chỉ đọc."""
+    try:
+        drafts = _open_path(root_fd, DRAFTS)
+    except OSError:
+        return False
+    try:
+        for run in (name for name in os.listdir(drafts) if _RUN.fullmatch(name)):
+            ended = _open_ended(drafts, run)
+            if ended is not None:
+                os.close(ended)
+                continue
+            try:
+                with _closing(os.open(run, _DIR, dir_fd=drafts)) as fd:
+                    if any(_NAME.fullmatch(name) and _task_of(fd, name) == task_id for name in os.listdir(fd)):
+                        return True
+            except OSError:
+                continue
+        return False
+    finally:
+        os.close(drafts)
+
+def open_old(root, root_fd, old):
+    """(Draft, fd đang giữ khóa phiên của nó) cho một bản nháp đã liệt kê. Người gọi đóng fd khi không dùng bản nháp nữa.
+
+    Bản gốc được kiểm lại từng tệp. `folders` không được lưu, nên suy ra: mọi thư mục trong `work` mà bản gốc không có tệp nào ở dưới."""
+    try:
+        with _closing(_open_path(root_fd, DRAFTS)) as drafts:
+            fd = _open_ended(drafts, old.run)
+    except OSError:
+        fd = None
+    if fd is None:
+        raise DraftError("draft_busy", "another session holds the draft")
+    try:
+        if _identity(os.lstat(old.name, dir_fd=fd)) != old.identity or _task_of(fd, old.name) != old.task_id:
+            raise DraftError("draft_broken", "the draft changed since it was listed")
+        folder = Path(root).joinpath(*DRAFTS, old.run, old.name)
+        with _closing(_open_path(fd, (old.name, "base"))) as stored, _closing(_open_path(fd, (old.name, "work"))) as work:
+            base_id, = os.listdir(stored)
+            base = snapshot.verify_snapshot(folder / "base", base_id)
+            known = {"/".join(parts[:count]) for parts in (file.path.split("/") for file in base.files) for count in range(1, len(parts))}
+            folders = set(_folders(work, "", (), ("**",), [])) - known
+            draft = Draft(old.name, old.task_id, base_id, folder / "work", folder / "base", len(base.files), _identity(os.fstat(work)), folders)
+        # Phần trên có dùng đường dẫn: đi lại từ fd của workspace.
+        os.close(open_work(root_fd, draft))
+        return draft, fd
+    except BaseException as exc:
+        os.close(fd)
+        if isinstance(exc, (OSError, ValueError)) and getattr(exc, "code", None) != "draft_broken":
+            raise DraftError("draft_broken", "the draft cannot be read") from None
+        raise
+
 def list_old(root_fd):
     """Mọi bản nháp do phiên đã kết thúc để lại. Chỉ đọc."""
     try:
@@ -279,7 +347,7 @@ def list_old(root_fd):
                 continue
             try:
                 for name in sorted(name for name in os.listdir(fd) if _NAME.fullmatch(name)):
-                    found.append(OldDraft(_task_of(fd, name), run, name, _identity(os.lstat(name, dir_fd=fd))))
+                    found.append(OldDraft(_task_of(fd, name), run, name, _identity(os.lstat(name, dir_fd=fd)), _started(fd, name)))
             finally:
                 os.close(fd)
     finally:

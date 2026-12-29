@@ -640,3 +640,19 @@ def test_a_bad_scenario_is_reported_without_a_screen(env, terminal):
     window = terminal(env)
     assert window.close() == 2
     assert "\x1b[?1049h" not in window.text() and "Traceback" not in window.text() and window.text().strip()
+
+def test_a_draft_left_behind_goes_on_in_the_panes(env, terminal):
+    env["scenario"].write_text(TALK, encoding="utf-8")
+    first = terminal(env)
+    first.wait("all-done-here")
+    first.type("/quit\r")
+    assert first.close() == 0
+    env["log"] = env["tmp"] / "second.log"
+    window = terminal(env, "--resume", "task_1")
+    window.wait("note: resumed task_1, 1 file(s) changed", "next: /changes task_1, or /say <agent> task_1 <text>", "task_1  awaiting_merge", "0 lần gọi")
+    window.type("/changes task_1\r")
+    window.wait("to apply: /apply task_1")
+    window.type("/apply task_1\r")
+    window.wait("ok apply task_1 checkpoint=cp_0001")
+    window.type("/quit\r")
+    assert window.close() == 0 and (env["workspace"] / "workspace/src/new.py").read_text() == "x = 1\n"

@@ -659,7 +659,7 @@ class Console:
         try:
             drafts = self._gateway.unapplied()
             if drafts:
-                self._say(f"note: {len(drafts)} draft(s) not applied; a later session can only discard them")
+                self._say(f"note: {len(drafts)} draft(s) not applied; to go on later, run the same command with --resume <task>")
             for task_id, root in drafts:
                 self._say(f"  {task_id} {sanitize(str(root), 1000)}")
         except Exception:

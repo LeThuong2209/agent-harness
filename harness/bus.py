@@ -691,6 +691,18 @@ class Bus:
         self._close_ended(task_id)
         return applied
 
+    def resume_draft(self, task_id, draft_id, by):
+        """Nhận lại bản nháp của phiên cũ. Task đứng chờ chủ dự án như sau báo cáo cuối; không agent nào được gọi.
+
+        Không biết phiên trước đã đọc gì, nên task luôn bị coi là đã nhận dữ liệu không đáng tin."""
+        if task_id in self._tasks:
+            raise BusError("bad_state", "the task is already known in this session")
+        changed = self._gateway.resume_draft(task_id, draft_id, by)
+        self._tasks.add(task_id)
+        self._ended[task_id] = _REPORTED
+        self._taint_task(task_id, None)
+        return changed
+
     def discard_draft(self, task_id, by):
         self._require_quiet(task_id)
         discarded = self._gateway.discard(task_id, by)

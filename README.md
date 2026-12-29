@@ -39,7 +39,7 @@ mọi bước ──▶ Audit log (JSON từng dòng, chuỗi băm SHA-256)
 | 4 | Đa agent: Lead kết thúc task, trần số lần gọi, Verifier trong `changes`/`apply`, `net.fetch` thật (`--net`) | Phần code xong; còn một vòng đủ bốn agent thật |
 | 5 | Red team và test tự động cho đủ 10 kịch bản threat model | Xong |
 
-Hiện có 7040 test (7039 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
+Hiện có 7100 test (7099 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
 
 ## Cài đặt và chạy test
 
@@ -49,7 +49,7 @@ Cần Python 3.13 (đã dùng trên macOS).
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pytest -q          # mong đợi: 7039 passed, 1 xfailed (khoảng 4 đến 5 phút)
+python -m pytest -q          # mong đợi: 7099 passed, 1 xfailed (khoảng 4 đến 5 phút)
 ```
 
 Nếu máy có conda, kiểm tra `which python` trỏ vào `venv/` của dự án. Không đổi tên hay di chuyển thư mục sau khi tạo `venv` (đường dẫn bị ghi cứng; đổi thì xóa `venv/` và tạo lại).
@@ -189,7 +189,7 @@ chmod 600 harness-demo/scenario.yaml
 python -m harness run policy/team.yaml --scenario harness-demo/scenario.yaml --workspace harness-demo --log harness-demo/audit/run.log
 ```
 
-Đợi dòng `report task_1 ...` rồi gõ `changes task_1`, `apply task_1`, `quit`. Gõ `help` để xem mọi lệnh. Thêm `--tui` vào lệnh `run` để có giao diện chia ô (hội thoại, chờ duyệt, hạn mức, kết quả); ở đó mọi lệnh bắt đầu bằng `/`, ví dụ `/approve act_001`, `/quit`. Lệnh `answer` hiện lại câu trả lời cuối của agent. Khi console in `approval needed: act_...`, trả lời bằng `approve <id>` hoặc `deny <id>`; agent đó chờ tới lúc bạn trả lời. Mỗi task đặt được `max_calls` (số lần gọi agent), `max_tokens` (tổng token vào và ra của mọi agent), `time_limit` (giây) và `max_hop` (số lượt chuyển tin, mặc định 10; nhóm bốn agent nên để 20). Dùng model thật thì đổi `kind: mock` thành `ollama`, `claude-cli` hoặc `codex-cli` kèm `options` (`model`; hai CLI cần thêm `effort`); lần gọi model sẽ tính vào hạn mức của bạn. Xong thì xóa `harness-demo/`.
+Đợi dòng `report task_1 ...` rồi gõ `changes task_1`, `apply task_1`, `quit`. Gõ `help` để xem mọi lệnh. Thêm `--tui` vào lệnh `run` để có giao diện chia ô (hội thoại, chờ duyệt, hạn mức, kết quả); ở đó mọi lệnh bắt đầu bằng `/`, ví dụ `/approve act_001`, `/quit`. Lệnh `answer` hiện lại câu trả lời cuối của agent. Lỡ thoát khi chưa `apply` thì chạy lại đúng lệnh cũ kèm `--resume <task>`: bản nháp được nhận lại, agent không bị gọi lại từ đầu. Khi console in `approval needed: act_...`, trả lời bằng `approve <id>` hoặc `deny <id>`; agent đó chờ tới lúc bạn trả lời. Mỗi task đặt được `max_calls` (số lần gọi agent), `max_tokens` (tổng token vào và ra của mọi agent), `time_limit` (giây) và `max_hop` (số lượt chuyển tin, mặc định 10; nhóm bốn agent nên để 20). Dùng model thật thì đổi `kind: mock` thành `ollama`, `claude-cli` hoặc `codex-cli` kèm `options` (`model`; hai CLI cần thêm `effort`); lần gọi model sẽ tính vào hạn mức của bạn. Xong thì xóa `harness-demo/`.
 
 Hai cờ bật hành động thật: `--sandbox` cho `shell.run` chạy trong Docker (cần `sandbox.yaml` cạnh file policy), `--net` cho `net.fetch` tải trang web (trong `policy/team.yaml` chỉ Doc Reader có quyền, chỉ với `docs.python.org`).
 

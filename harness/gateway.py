@@ -18,7 +18,7 @@ from types import MappingProxyType
 from harness import checkpoint, snapshot
 from harness.approvals import ApprovalError, TicketStatus, args_hash
 from harness.auditlog import AuditLogError
-from harness.draft import DraftError, create_draft, hold_run, list_old, open_work, remove_draft, remove_old
+from harness.draft import DraftError, create_draft, hold_run, is_busy, list_old, open_old, open_work, remove_draft, remove_old
 from harness.fetch import FetchError
 from harness.normalize import NormalizeError, parse_fetch_url, path_matches, resolve_path, split_command, system_resolver
 from harness.policy import Policy
@@ -124,6 +124,13 @@ class Leftovers:
     drafts: tuple
     unknown: int
     checkpoints: tuple
+
+@dataclass(frozen=True)
+class OldDraftInfo:
+    """Một bản nháp cũ để chủ dự án chọn. `files` là số tệp đã đổi, None nếu không đọc được."""
+    id: str
+    started: float | None
+    files: int | None
 
 class _Refused(Exception):
     """Việc thực thi bị từ chối ở lớp I/O; `code` là mã ghi vào log và trả cho người gọi."""
@@ -347,6 +354,8 @@ class ToolGateway:
         self._reviewed = {}
         self._runs = {}
         self._run_lock = None
+        # Khóa phiên của bản nháp cũ đã nhận lại: giữ tới hết phiên này.
+        self._resumed_lock = None
         self._root_input = workspace_root
         self._root = real_root
         self._root_id = (info.st_dev, info.st_ino)
@@ -380,8 +389,9 @@ class ToolGateway:
     def close(self):
         """Kết thúc phiên: ngừng nhận việc rồi nhả khóa thư mục nháp để phiên sau dọn được. Tiến trình thoát thì cũng tự nhả."""
         self._halted = True
-        if self._run_lock is not None:
-            self._run_lock()
+        for lock in (self._run_lock, self._resumed_lock):
+            if lock is not None:
+                lock()
 
     # ---------- thay đổi của một task: chỉ chủ dự án gọi ----------
 
@@ -527,13 +537,67 @@ class ToolGateway:
             self._alert_owner("cleanup_pending", draft.task_id, draft=draft.id)
         return cleaned
 
+    def _old(self, root_fd, task_id):
+        return [old for old in list_old(root_fd) if old.task_id == task_id]
+
+    def old_drafts(self, task_id):
+        """Bản nháp của task do các phiên đã kết thúc để lại, cũ trước. Chỉ đọc."""
+        with self._owner() as root_fd:
+            found = [OldDraftInfo(old.name, old.started, self._old_size(root_fd, old)) for old in self._old(root_fd, task_id)]
+            return tuple(sorted(found, key=lambda item: (item.started or 0, item.id)))
+
+    def _old_size(self, root_fd, old):
+        try:
+            draft, lock = open_old(self._root, root_fd, old)
+        except DraftError:
+            return None
+        try:
+            return len(self._diff(draft).changes)
+        except ValueError:
+            return None
+        finally:
+            os.close(lock)
+
+    def resume_draft(self, task_id, draft_id, by):
+        """Nhận lại bản nháp mà một phiên đã kết thúc để lại, rồi giữ khóa phiên đó. Trả về số tệp đã đổi.
+
+        Có nhiều bản mà không chỉ rõ `draft_id` thì từ chối. Lần xem, kết quả chạy lệnh và quyền đã duyệt của phiên cũ không theo sang."""
+        self._require_by(by)
+        if not self._draft_mode or task_id in self._drafts or self._resumed_lock is not None:
+            raise GatewayError("bad_state", "a draft cannot be resumed now")
+        with self._owner() as root_fd:
+            found = [old for old in self._old(root_fd, task_id) if draft_id is None or old.name == draft_id]
+            if not found:
+                if is_busy(root_fd, task_id):
+                    raise GatewayError("draft_busy", "another session holds the draft")
+                raise GatewayError("no_draft", "no earlier session left a draft of this task")
+            if len(found) > 1:
+                raise GatewayError("many_drafts", "several drafts have this name; choose one")
+            try:
+                draft, lock = open_old(self._root, root_fd, found[0])
+            except DraftError as exc:
+                raise GatewayError(exc.code, exc.detail) from None
+            try:
+                changed = len(self._diff(draft).changes)
+                self._append("draft_resumed", {"task_id": task_id, "draft": draft.id, "base": draft.base_id, "files": changed, "by": by})
+            except BaseException as exc:
+                os.close(lock)
+                if isinstance(exc, snapshot.SnapshotError):
+                    raise GatewayError("draft_broken", "the draft cannot be read") from None
+                raise
+            self._resumed_lock = weakref.finalize(self, os.close, lock)
+            self._drafts[task_id] = draft
+            if changed:
+                self._touched.add(task_id)
+            return changed
+
     def discard(self, task_id, by):
         """Xóa bản nháp của task trong phiên này; không có thì xóa bản nháp cùng tên của các phiên đã kết thúc."""
         self._require_by(by)
         with self._owner() as root_fd:
             draft = self._drafts.get(task_id)
             # Chốt danh sách ngay từ đầu: bản nháp của phiên vừa kết thúc sau lúc này không bị xóa lây.
-            chosen = [] if draft is not None else [old for old in list_old(root_fd) if old.task_id == task_id]
+            chosen = [] if draft is not None else self._old(root_fd, task_id)
             if draft is None and not chosen:
                 raise GatewayError("no_draft", "the task has no draft")
             self._append("discard_started", {"task_id": task_id, "draft": draft and draft.id, "by": by})

@@ -3,8 +3,10 @@ import fcntl
 import io
 import os
 import queue
+import re
 import stat
 import sys
+import time
 import weakref
 from harness.approvals import ApprovalError, ApprovalQueue
 from harness.auditlog import AuditLog, AuditLogError, chain_summary, parse_anchor
@@ -25,6 +27,7 @@ USAGE = (
     "usage: python -m harness verify <log> [--anchor <N>:<HASH>] [--milestones]\n"
     "       python -m harness run <policy> --scenario <file> [--log <file>] [--workspace <dir>]\n"
     "                             [--model <agent>=<model>]... [--effort <agent>=<level>]... [--log-content] [--sandbox] [--net] [--draft | --no-draft] [--tui]\n"
+    "                             [--resume <task>[@<draft>]]\n"
     "       python -m harness sandbox-status <policy> [--workspace <dir>]\n"
     "       python -m harness sandbox-recover <policy> [--workspace <dir>] [--log <file>] [--include-unknown]\n"
     "       python -m harness rollback <policy> <checkpoint> [--workspace <dir>] [--log <file>]"
@@ -32,7 +35,9 @@ USAGE = (
 DEFAULT_LOG = "audit/run.log"
 _RECOVER_LOG = "audit/sandbox-recover.log"
 _ROLLBACK_LOG = "audit/rollback.log"
-_OPTIONS = ("--scenario", "--log", "--workspace")
+_RESUME = "--resume"
+_OPTIONS = ("--scenario", "--log", "--workspace", _RESUME)
+_RESUMED = re.compile(r"([A-Za-z0-9_.-]{1,64})(?:@([0-9a-f]{16}))?")
 _LOG_CONTENT = "--log-content"
 _SANDBOX = "--sandbox"
 _NET = "--net"
@@ -78,6 +83,8 @@ def _parse_run(argv):
             policy = arg
             i += 1
     if policy is None or "--scenario" not in options or (_DRAFT in options and _NO_DRAFT in options):
+        return None
+    if _RESUME in options and (_NO_DRAFT in options or not _RESUMED.fullmatch(options[_RESUME]) or options[_RESUME].startswith("-")):
         return None
     return policy, options, overrides
 
@@ -336,11 +343,24 @@ def _announce(gateway, mark):
         return
     if left.drafts:
         names = ", ".join(f"{name} ({left.drafts.count(name)})" for name in sorted(set(left.drafts)))
-        print(f"note: drafts of earlier sessions: {names}; remove with {mark}discard <task>", file=sys.stderr)
+        print(f"note: drafts of earlier sessions: {names}; go on with {_RESUME} <task>, or remove with {mark}discard <task>", file=sys.stderr)
     if left.unknown:
         print(f"note: {left.unknown} unnamed drafts of earlier sessions in .harness/drafts", file=sys.stderr)
     if left.checkpoints:
         print(f"warning: unfinished checkpoints: {', '.join(left.checkpoints)}; apply is blocked, use {mark}rollback <checkpoint>", file=sys.stderr)
+
+def _resume(gateway, bus, task_id, draft_id, mark):
+    try:
+        changed = bus.resume_draft(task_id, draft_id, HUMAN_ID)
+    except GatewayError as exc:
+        if exc.code == "many_drafts":
+            for item in gateway.old_drafts(task_id):
+                when = "unknown time" if item.started is None else time.strftime("%Y-%m-%d %H:%M", time.localtime(item.started))
+                size = "unreadable" if item.files is None else f"{item.files} file(s) changed"
+                print(f"  {_RESUME} {task_id}@{item.id}  {when}  {size}", file=sys.stderr)
+        raise
+    print(f"note: resumed {task_id}, {changed} file(s) changed; no agent was called, and agents remember nothing of the earlier session", file=sys.stderr)
+    print(f"next: {mark}changes {task_id}, or {mark}say <agent> {task_id} <text> with everything the agent needs to know", file=sys.stderr)
 
 def _build(policy_path, options, overrides, watch=None):
     """Dựng log, gateway, bus và đăng ký agent theo scenario. Lỗi cấu hình ném ra cho `_run` báo.
@@ -374,7 +394,6 @@ def _build(policy_path, options, overrides, watch=None):
         gateway, turns = ToolGateway(policy, workspace, queue, log, **settings), TurnCancels()
     else:
         gateway, turns = WatchedGateway(policy, workspace, queue, log, watch=watch, **settings), WatchedTurns(watch)
-    _announce(gateway, mark)
     bus = Bus(log, gateway=gateway, log_content=_LOG_CONTENT in options, turns=turns)
     adapters = {}
     for spec in scenario.agents:
@@ -383,8 +402,16 @@ def _build(policy_path, options, overrides, watch=None):
         adapters[spec.agent_id] = build_adapter(spec, log=log, actions=actions)
         bus.register(spec.agent_id, spec.role, adapters[spec.agent_id])
     apply_overrides(adapters, log, overrides["models"], overrides["efforts"])
-    for task in scenario.tasks:
-        bus.post_human(task.to, task.body, task.task_id)
+    tasks = scenario.tasks
+    if _RESUME in options:
+        task_id, draft_id = _RESUMED.fullmatch(options[_RESUME]).groups()
+        _resume(gateway, bus, task_id, draft_id, mark)
+        tasks = [task for task in tasks if task.task_id == task_id][:1]
+    _announce(gateway, mark)
+    for task in tasks:
+        # Mở lại thì chỉ lấy các trần: gửi lại đề bài sẽ làm agent bắt đầu từ đầu.
+        if _RESUME not in options:
+            bus.post_human(task.to, task.body, task.task_id)
         if task.time_limit is not None:
             bus.set_task_time_limit(task.task_id, task.time_limit)
         if task.max_calls is not None:

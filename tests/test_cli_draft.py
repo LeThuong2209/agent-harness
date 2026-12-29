@@ -159,7 +159,7 @@ def test_the_number_of_old_drafts_is_announced(env):
 
 # ---------- thoát khi còn bản nháp chưa áp dụng ----------
 
-LEFT = "note: 1 draft(s) not applied; a later session can only discard them"
+LEFT = "note: 1 draft(s) not applied; to go on later, run the same command with --resume <task>"
 
 def output_after_quit(run):
     """Mọi dòng stdout từ lúc gõ `quit` tới khi tiến trình thoát."""
