@@ -45,7 +45,7 @@ def typed(*lines, bus=None, gateway=None, review=None, style=None, adapters=None
 def test_a_short_name_is_the_same_command(short, full):
     assert parse_command(short) == parse_command(full)
 
-@pytest.mark.parametrize("line", ["a", "d", "c", "u x", "p x"])
+@pytest.mark.parametrize("line", ["a", "d", "c x y", "u x", "p x"])
 def test_a_short_name_keeps_the_argument_rules(line):
     with pytest.raises(ConsoleError) as caught:
         parse_command(line)
@@ -214,11 +214,14 @@ def test_every_command_is_in_exactly_one_help_group():
 def test_help_shows_the_groups_and_the_short_names():
     lines = typed("help")
     assert all(f"{title}:" in lines for title, _ in _GROUPS)
-    assert next(line for line in lines if line.startswith("approve ")).endswith("(viết tắt: a)")
+    assert next(line for line in lines if line.startswith("approve ")).endswith("(short: a)")
+
+def test_help_is_in_plain_english():
+    assert all(line.isascii() for line in typed("help"))
 
 def test_help_has_one_column_for_commands_and_one_for_meanings():
     lines = [line for line in typed("help") if not line.endswith(":")]
-    column = lines[0].index("liệt kê")
+    column = lines[0].index("list the requests")
     for line in lines:
         assert line[column - 2:column] == "  " and line[column] != " " and "  " not in line[:column].rstrip()
     assert len(lines) == len(_COMMANDS)
@@ -227,7 +230,7 @@ def test_help_has_one_column_for_commands_and_one_for_meanings():
 def test_help_wraps_the_meaning_inside_its_own_column(monkeypatch, width):
     monkeypatch.setattr("harness.console.shutil.get_terminal_size", lambda *args: os.terminal_size((width, 24)))
     wide, narrow = typed("help"), typed("help", style=Style(False))
-    column = wide[1].index("liệt kê")
+    column = wide[1].index("list the requests")
     assert all(line[:column].strip() == "" or line[column - 2:column] == "  " or line.endswith(":") for line in narrow)
     assert " ".join(" ".join(narrow).split()) == " ".join(" ".join(wide).split())
     assert width < 80 or max(map(len, narrow)) <= width
@@ -235,7 +238,7 @@ def test_help_wraps_the_meaning_inside_its_own_column(monkeypatch, width):
 def test_help_paints_only_the_command_column(monkeypatch):
     monkeypatch.setattr("harness.console.shutil.get_terminal_size", lambda *args: os.terminal_size((200, 24)))
     line = next(line for line in typed("help", style=Style(True)) if "deny <action_id>" in line)
-    assert re.fullmatch(r"\x1b\[36mdeny <action_id> *\x1b\[0m  từ chối \(viết tắt: d\)", line)
+    assert re.fullmatch(r"\x1b\[36mdeny <action_id> *\x1b\[0m  refuse the request \(short: d\)", line)
 
 # ---------- dòng hoạt động ----------
 

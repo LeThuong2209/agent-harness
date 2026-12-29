@@ -1,5 +1,8 @@
+import ast
 import re
+import time
 import unicodedata
+from pathlib import Path
 import pytest
 from harness.console import MAX_LINE, ConsoleError, parse_command
 from harness.tui import MAX_CHAT, MIN_COLS, MIN_ROWS, Busy, Editor, Pane, Screen, cells, fit, layout, wrap
@@ -228,36 +231,81 @@ def test_empty_and_repeated_lines_are_not_kept():
     editor.key("down")
     assert editor.text == ""
 
-def test_a_long_line_scrolls_sideways_so_the_cursor_is_visible():
+def test_a_long_line_goes_on_in_the_next_row():
     editor, _ = typed(*"abcdefghij")
-    assert editor.view(5) == ("ghij", 4)
-    for _ in range(10):
-        editor.key("left")
-    assert editor.view(5) == ("abcde", 0)
+    assert editor.rows(5, 9) == (["abcd", "efgh", "ij"], (2, 2), False, False)
+    editor.key("home")
+    assert editor.rows(5, 9) == (["abcd", "efgh", "ij"], (0, 0), False, False)
+
+def test_between_two_rows_the_cursor_is_at_the_start_of_the_next():
+    editor, _ = typed(*"abcdefghij")
+    editor.cursor = 4
+    assert editor.rows(5, 9)[1] == (1, 0)
+
+def test_letters_with_separate_accents_fill_the_row():
+    editor = Editor()
+    editor.text = unicodedata.normalize("NFD", "ế" * 30)
+    assert [cells(row) for row in editor.rows(11, 9)[0]] == [10, 10, 10]
+
+def test_a_long_line_is_broken_after_a_word():
+    editor, _ = typed(*"make the header sticky")
+    assert editor.rows(12, 9)[0] == ["make the ", "header ", "sticky"]
+
+@pytest.mark.parametrize("text", ["x" * 300, "漢" * 150, "one two " * 40, unicodedata.normalize("NFD", "ế" * 200), "a " + "b" * 90, " " * 100])
+@pytest.mark.parametrize("width", [2, 3, 10, 76])
+def test_no_letter_is_lost_and_the_cursor_always_fits(text, width):
+    editor = Editor()
+    editor.text = text
+    for editor.cursor in range(0, len(text) + 1, 7):
+        found, (y, x), above, below = editor.rows(width, 1000)
+        assert "".join(found) == text and not above and not below and all(cells(row) < width or len(row) == 1 for row in found)
+        assert 0 <= y < len(found) and x <= cells(found[y])
+
+def test_the_cursor_is_where_the_next_letter_goes():
+    editor, _ = typed(*"one two three four")
+    for editor.cursor in range(len(editor.text) + 1):
+        found, (y, x), _, _ = editor.rows(9, 99)
+        assert len("".join(found[:y])) + x == editor.cursor
+
+def test_only_some_rows_are_shown_around_the_cursor():
+    editor, _ = typed(*"aaaabbbbccccdddd")
+    assert editor.rows(5, 2) == (["cccc", "dddd"], (1, 4), True, False)
+    editor.key("home")
+    assert editor.rows(5, 2) == (["aaaa", "bbbb"], (0, 0), False, True)
 
 def test_wide_characters_move_the_cursor_by_their_cells():
     editor, _ = typed(*"漢字")
-    assert editor.view(10) == ("漢字", 4)
+    assert editor.rows(10, 1)[:2] == (["漢字"], (0, 4))
 
-# ---------- đang suy luận ----------
+def test_a_long_request_does_not_slow_the_typing_down():
+    editor = Editor()
+    editor.text = "/new " + "word ế " * 280
+    editor.cursor = len(editor.text)
+    started = time.perf_counter()
+    for _ in range(20):
+        editor.rows(76, 6)
+    # Trước 3.90 một lần tốn hơn 100 ms; giới hạn rộng để máy bận không làm đỏ giả.
+    assert time.perf_counter() - started < 1.0
+
+# ---------- is thinking ----------
 
 def test_the_dots_jump_while_an_agent_thinks():
     busy = Busy()
     busy.start("coder_1", 100.0)
     texts = [busy.text(100.0 + step * 0.4) for step in range(6)]
     assert [text.count(".") for text in texts] == [1, 2, 3, 1, 2, 3]
-    assert len({text.index("0s") for text in texts[:2]}) == 1 and texts[0].startswith("coder_1 đang suy luận.")
+    assert len({text.index("0s") for text in texts[:2]}) == 1 and texts[0].startswith("coder_1 is thinking.")
 
 def test_the_seconds_are_counted():
     busy = Busy()
     busy.start("coder_1", 100.0)
     assert busy.text(112.9).endswith(" 12s")
 
-def test_an_idle_screen_says_nothing_or_that_it_waits_for_the_owner():
+def test_an_idle_agent_says_nothing():
     busy = Busy()
-    assert busy.text(5.0) == "" and busy.text(5.0, waiting=2) == "2 yêu cầu đang chờ bạn duyệt"
+    assert busy.text(5.0) == ""
     busy.start("coder_1", 5.0)
-    assert "đang suy luận" in busy.text(5.0, waiting=2)
+    assert "is thinking" in busy.text(5.0)
     busy.stop()
     assert busy.text(9.0) == ""
 
@@ -271,13 +319,37 @@ def test_a_small_window_has_no_layout(size):
 def test_the_panes_fill_the_window(size):
     areas = layout(*size)
     assert areas.left + areas.right + 3 == size[1]
-    assert areas.top + areas.bottom + 5 == size[0] and areas.pending + areas.limits + 1 == areas.top
-    assert min(areas.left, areas.right) >= 30 and min(areas.pending, areas.limits) >= 4 and areas.bottom >= areas.top
+    assert areas.top + areas.bottom + 6 == size[0] and areas.pending + areas.limits + 1 == areas.top
+    assert min(areas.left, areas.right) >= 30 and areas.bottom >= areas.top
+
+@pytest.mark.parametrize("size", [(24, 80), (40, 120), (200, 80)])
+def test_the_requests_take_one_row_until_there_is_one(size):
+    empty, waiting = layout(*size), layout(*size, waiting=True)
+    assert empty.pending == 1 and waiting.pending >= 4 and waiting.limits >= 3 and (empty.top, empty.bottom) == (waiting.top, waiting.bottom)
+    assert waiting.pending + waiting.limits + 1 == waiting.top
 
 @pytest.mark.parametrize("wanted, bottom", [(0, 3), (3, 3), (5, 5), (500, 18)])
 def test_the_result_pane_is_as_tall_as_its_lines_up_to_half_of_the_window(wanted, bottom):
     areas = layout(40, 120, wanted)
-    assert areas.bottom == bottom and areas.top + areas.bottom + 5 == 40 and areas.pending + areas.limits + 1 == areas.top
+    assert areas.bottom == bottom and areas.top + areas.bottom + 6 == 40 and areas.pending + areas.limits + 1 == areas.top
+
+@pytest.mark.parametrize("reading", [True, False])
+@pytest.mark.parametrize("waiting", [True, False])
+@pytest.mark.parametrize("wanted", [0, 500])
+@pytest.mark.parametrize("typed_rows", [1, 2, 6])
+def test_the_panes_make_room_for_a_long_request(wanted, waiting, reading, typed_rows):
+    areas = layout(24, 80, wanted, waiting=waiting, reading=reading, typed=typed_rows)
+    assert areas.top + areas.bottom + 5 + typed_rows == 24 and areas.pending + areas.limits + 1 == areas.top
+    assert min(areas.pending, areas.limits) >= 1 and areas.bottom >= 3 and areas.top >= 4
+
+@pytest.mark.parametrize("size, bottom", [((24, 80), 14), ((40, 120), 30)])
+@pytest.mark.parametrize("waiting", [True, False])
+def test_reading_changes_takes_almost_the_whole_window(size, bottom, waiting):
+    areas = layout(*size, 500, waiting=waiting, reading=True)
+    assert areas.bottom == bottom and areas.top == 4 and (areas.pending, areas.limits) == (1, 2)
+
+def test_short_changes_do_not_take_more_than_they_need():
+    assert layout(24, 80, 5, reading=True) == layout(24, 80, 5) and layout(24, 80, 12, reading=True).bottom == 12
 
 # ---------- cả màn hình ----------
 
@@ -323,28 +395,92 @@ def test_each_kind_of_news_has_its_own_pane():
     where = {word: next(i for i, line in enumerate(lines) if word in line) for word in ("hello chat", "act_001", "7/14", "some result")}
     assert where["hello chat"] < where["some result"] and where["act_001"] < where["7/14"] < where["some result"]
 
-def test_the_dots_are_on_the_last_row_of_the_conversation():
+def status(made, size=(24, 80), now=100.0):
+    """Dòng trạng thái: ngay trên ô gõ, dưới một đường kẻ."""
+    lines = text_of(made, size, now)
+    assert lines[-4].startswith("├──") and lines[-2].startswith("│> ")
+    return lines[-3].strip("│").strip()
+
+def test_the_status_line_is_empty_when_there_is_nothing_to_do():
+    assert status(screen()) == ""
+
+def test_the_dots_are_in_the_status_line():
     made = screen()
     for number in range(50):
         made.event("chat", f"chat {number}")
     made.event("busy", "coder_1", 88.0)
     lines = text_of(made)
-    row = next(i for i, line in enumerate(lines) if "coder_1 đang suy luận" in line)
-    assert "12s" in lines[row] and "chat 49" in lines[row - 1] and "Kết quả" in lines[row + 1]
+    row = next(i for i, line in enumerate(lines) if "coder_1 is thinking" in line)
+    assert "12s" in lines[row] and row == len(lines) - 3 and "chat 49" in lines[next(i for i, line in enumerate(lines) if "Result" in line) - 1]
     made.event("idle")
-    assert not any("đang suy luận" in line for line in text_of(made))
+    assert not any("is thinking" in line for line in text_of(made))
 
-def test_a_waiting_approval_is_announced_when_no_agent_is_thinking():
+def test_a_waiting_approval_is_announced_even_while_an_agent_is_thinking():
     made = screen()
     made.event("pending", ["act_001 a", "act_002 b"], 2)
-    assert any("2 yêu cầu đang chờ bạn duyệt" in line for line in text_of(made))
+    assert status(made) == "2 requests waiting for you · /pending"
+    made.event("busy", "coder_1", 88.0)
+    assert status(made) == "coder_1 is thinking.   12s · 2 requests waiting for you · /pending"
+
+@pytest.mark.parametrize("tasks, said", [
+    ([("task_1", "ready", "")], "task_1 is ready · /changes task_1"),
+    ([("task_1", "paused", "raise-calls task_1 <n>")], "task_1 is paused · /raise-calls task_1 <n>"),
+    ([("task_1", "paused", "")], "task_1 is paused · /state task_1"),
+    ([("task_1", "draft", "")], ""),
+    ([("task_1", "ready", ""), ("task_2", "paused", ""), ("task_3", "ready", ""), ("task_4", "draft", "")], "task_2 is paused · /state task_2 · 2 more, see Limits"),
+])
+def test_the_status_line_names_the_next_step(tasks, said):
+    made = screen()
+    made.event("tasks", tasks)
+    assert status(made) == said
+
+def test_a_request_comes_before_a_task_that_is_ready():
+    made = screen()
+    made.event("tasks", [("task_1", "ready", "")])
+    made.event("pending", ["act_001 a"], 1)
+    assert status(made) == "1 request waiting for you · /pending"
+    made.event("pending", [], 0)
+    assert status(made) == "task_1 is ready · /changes task_1"
+
+def test_changes_that_were_read_can_be_applied_next():
+    made = screen()
+    made.event("tasks", [("task_1", "ready", "")])
+    changes(made, count=3)
+    assert status(made) == "task_1 is read · /apply task_1 or /discard task_1"
+
+def test_a_task_that_worked_again_must_be_read_again():
+    made = screen()
+    made.event("tasks", [("task_1", "ready", "")])
+    changes(made, count=3)
+    made.event("tasks", [("task_1", "draft", "")])
+    made.event("tasks", [("task_1", "ready", "")])
+    assert status(made) == "task_1 is ready · /changes task_1" and enter(made, "apply task_1") is None
+
+def test_the_next_step_stays_while_the_conversation_goes_on():
+    made = screen()
+    made.event("tasks", [("task_1", "ready", "")])
+    for number in range(50):
+        made.event("chat", f"chat {number}")
+    assert status(made) == "task_1 is ready · /changes task_1"
+
+def test_the_status_line_never_types_or_sends_anything():
+    made = screen()
+    made.event("tasks", [("task_1", "ready", "")])
+    text_of(made)
+    assert made.key("enter") is None and made._editor.text == ""
+
+def test_no_request_is_said_in_words():
+    made = screen()
+    assert any("nothing waits for you" in line for line in text_of(made))
+    made.event("pending", ["act_001 a"], 1)
+    assert not any("nothing waits for you" in line for line in text_of(made))
 
 def test_a_request_of_several_lines_is_one_request():
     made = screen()
     made.event("pending", ["act_001 fs.delete", "  args"], 1)
-    assert any("1 yêu cầu đang chờ bạn duyệt" in line for line in text_of(made))
+    assert any("1 request waiting for you" in line for line in text_of(made))
     made.event("pending", [], 0)
-    assert not any("yêu cầu" in line for line in text_of(made))
+    assert not any("waiting for you" in line for line in text_of(made))
 
 def test_a_long_request_can_be_read_to_its_end():
     made = screen()
@@ -366,7 +502,7 @@ def test_the_same_pending_list_again_keeps_the_place_being_read():
     made.key("tab")
     made.key("pgdn")
     before = text_of(made)
-    assert before[1:6] != top[1:6]
+    assert before[1:5] != top[1:5]
     made.event("pending", ["act_001 " + "x" * 500], 1)
     assert text_of(made) == before
 
@@ -374,9 +510,9 @@ def test_tab_moves_the_focus_and_marks_it():
     made = screen()
     marks = []
     for _ in range(5):
-        marks.append(next(name for name in ("Kết quả", "Hội thoại", "Chờ duyệt", "Hạn mức") if any(f"[{name}" in line for line in text_of(made))))
+        marks.append(next(name for name in ("Result", "Chat", "Requests", "Limits") if any(f"[{name}" in line for line in text_of(made))))
         made.key("tab")
-    assert marks == ["Kết quả", "Hội thoại", "Chờ duyệt", "Hạn mức", "Kết quả"]
+    assert marks == ["Result", "Chat", "Requests", "Limits", "Result"]
 
 def test_page_keys_scroll_only_the_focused_pane():
     made = screen()
@@ -385,13 +521,13 @@ def test_page_keys_scroll_only_the_focused_pane():
     changes(made)
     made.key("pgdn")
     lines = text_of(made)
-    assert any("chat 49" in line for line in lines) and not any("line 0 " in line for line in lines) and any("line 10 " in line for line in lines)
+    assert any("chat 49" in line for line in lines) and not any("line 0 " in line for line in lines) and any("line 14 " in line for line in lines)
 
 def test_a_page_keeps_one_line_of_the_page_before():
     made = screen()
     changes(made)
     made.key("pgdn")
-    assert any("line 9 " in line for line in text_of(made))
+    assert any("line 13 " in line for line in text_of(made))
 
 def test_an_empty_line_is_not_sent():
     assert screen().key("enter") is None
@@ -403,6 +539,43 @@ def test_a_new_command_replaces_the_old_result():
     made.event("result", "fresh")
     lines = text_of(made)
     assert any("fresh" in line for line in lines) and not any("line 0" in line for line in lines)
+
+def write_request(made, text):
+    for key in text:
+        made.key(key)
+
+def test_a_long_request_is_wrapped_in_the_input():
+    made = screen()
+    write_request(made, "/new " + "make the header sticky " * 8 + "END")
+    grid, (y, x) = made.render(24, 80, 100.0)
+    lines = ["".join(text for text, _ in row) for row in grid]
+    assert len(lines) == 24 and {cells(line) for line in lines} == {80}
+    first = next(i for i, line in enumerate(lines) if line.startswith("│> /new make"))
+    assert first == 24 - 1 - 3 and lines[first + 1].startswith("│  ") and "END" in lines[y] and lines[y][:x].endswith("END") and y == 22
+    made.key("home")
+    assert made.render(24, 80, 100.0)[1] == (20, 3)
+
+def test_the_input_stops_growing_and_says_that_there_is_more():
+    made = screen()
+    write_request(made, "/new " + "word " * 300)
+    lines = text_of(made)
+    typing = [line for line in lines if "word" in line]
+    assert len(typing) == 6 and typing[0].startswith("│↑ ") and all(line.startswith("│  ") for line in typing[1:])
+    made.key("home")
+    typing = [line for line in text_of(made) if "word" in line]
+    assert typing[0].startswith("│> /new ") and typing[-1].startswith("│↓ ")
+
+def test_a_sent_request_gives_the_rows_back():
+    made = screen()
+    before = text_of(made)
+    write_request(made, "/new " + "word " * 100)
+    assert text_of(made) != before and made.key("enter").startswith("new word") and text_of(made) == before
+
+def test_a_long_request_is_sent_whole_as_one_line():
+    made = screen()
+    text = "make the header sticky " * 30
+    write_request(made, "/new " + text)
+    assert made.key("enter") == "new " + text.strip()
 
 def test_news_never_lands_in_the_line_being_typed():
     made = screen()
@@ -428,7 +601,7 @@ def test_a_tiny_window_does_not_break(size):
 # ---------- apply chỉ sau khi đọc tới cuối ----------
 
 def refused(made):
-    return any("cuộn tới cuối" in line for line in text_of(made))
+    return any("scroll to the end" in line for line in text_of(made))
 
 def test_a_short_apply_waits_until_the_end_was_on_the_screen():
     made = screen()
@@ -464,6 +637,83 @@ def test_a_result_that_is_still_arriving_is_not_read():
     made.event("result", "  | +x", "diff")
     text_of(made)
     assert enter(made, "apply task_1") is None
+
+def result_title(made, size=(24, 80)):
+    return next(line for line in text_of(made, size) if "Result" in line)
+
+def test_the_title_says_how_much_of_the_changes_was_shown():
+    made = screen()
+    changes(made)
+    assert "[Result 1-14/100 · 14%]" in result_title(made)
+    made.key("pgdn")
+    assert "[Result 14-27/100 · 27%]" in result_title(made)
+    made.key("end")
+    text_of(made)
+    assert "[Result 87-100/100 · read]" in result_title(made)
+    made.key("home")
+    assert "[Result 1-14/100 · read]" in result_title(made)
+
+def test_changes_that_fit_have_no_progress():
+    made = screen()
+    changes(made, count=3)
+    assert "[Result]" in result_title(made)
+
+def test_other_results_have_no_progress():
+    made = screen()
+    made.event("command", "help")
+    for number in range(100):
+        made.event("result", f"row {number}")
+    made.event("done")
+    assert "[Result 1-10/100]" in result_title(made)
+
+def test_looking_at_changes_moves_the_focus_to_them_once():
+    made = screen()
+    made.key("tab")
+    changes(made)
+    assert "[Result" in result_title(made)
+    made.key("tab")
+    made.event("chat", "news")
+    lines = text_of(made)
+    # Tab sang ô khác thì các ô trở lại cỡ thường, và phần đang đọc vẫn còn.
+    assert any("[Chat" in line for line in lines) and "Result 1-10/100" in result_title(made)
+
+def test_another_command_leaves_the_focus_alone():
+    made = screen()
+    made.key("tab")
+    made.event("command", "usage")
+    assert any("[Chat" in line for line in text_of(made))
+
+def test_the_next_command_gives_the_window_back():
+    made = screen()
+    changes(made)
+    made.event("command", "pending")
+    for number in range(100):
+        made.event("result", f"row {number}")
+    assert "Result 1-10/100" in result_title(made)
+
+def test_the_status_line_says_how_to_read_on():
+    made = screen()
+    made.event("tasks", [("task_1", "ready", "")])
+    changes(made)
+    assert status(made) == "PgDn or Ctrl-F shows more of task_1, End goes to its end"
+    made.key("end")
+    text_of(made)
+    assert status(made) == "task_1 is read · /apply task_1 or /discard task_1"
+
+def test_a_request_is_not_hidden_while_changes_are_read():
+    made = screen()
+    changes(made)
+    made.event("pending", ["act_001 fs.delete", "  args"], 1)
+    lines = text_of(made)
+    assert any("act_001 fs.delete" in line for line in lines) and status(made) == "1 request waiting for you · /pending"
+
+def test_a_new_size_keeps_the_place_and_does_not_skip_unread_rows():
+    made = screen()
+    changes(made)
+    made.key("pgdn")
+    for size in [(40, 120), (24, 80), (10, 40), (24, 80)]:
+        text_of(made, size)
+    assert enter(made, "apply task_1") is None and any("line 13 " in line for line in text_of(made))
 
 def test_two_looks_in_a_row_need_the_second_one_to_be_read():
     made = screen()
@@ -503,9 +753,33 @@ def test_an_apply_uses_up_the_reading():
     enter(made, "apply task_1")
     assert enter(made, "apply task_1") is None
 
-@pytest.mark.parametrize("line", ["bogus", "approve", "apply", "x" * 200, "approve act_001"])
+@pytest.mark.parametrize("line", ["bogus", "approve", "x" * 200, "approve act_001"])
 def test_every_other_command_goes_to_the_console_as_typed(line):
     assert enter(screen(), line) == line
+
+def test_the_only_draft_needs_no_name():
+    made = screen()
+    made.event("drafts", ["task_7"])
+    assert enter(made, "changes") == "changes task_7"
+    made.event("command", "changes task_7")
+    made.event("result", "  | +x", "diff")
+    made.event("done")
+    text_of(made)
+    assert enter(made, "apply") == "apply task_7" and enter(made, "discard") == "discard task_7"
+
+def test_a_short_apply_still_needs_the_end_to_be_seen():
+    made = screen()
+    made.event("drafts", ["task_1"])
+    assert enter(made, "apply") is None and refused(made)
+    changes(made)
+    assert enter(made, "apply") is None
+
+@pytest.mark.parametrize("line", ["changes", "c", "apply", "discard"])
+@pytest.mark.parametrize("drafts, said", [([], "no draft with changes"), (["task_1", "task_2"], "which one: task_1, task_2")])
+def test_a_missing_name_is_never_guessed(line, drafts, said):
+    made = screen()
+    made.event("drafts", drafts)
+    assert enter(made, line) is None and any(said in shown for shown in text_of(made, (40, 160)))
 
 def test_no_single_key_ever_approves():
     made = screen()
@@ -576,9 +850,33 @@ def test_every_row_of_a_long_message_has_the_bar():
 
 def test_titles_have_no_bar_so_an_agent_cannot_write_one():
     made = screen()
-    message(made, lines=["▌ lead_1 → coder_1 · task · task_1", "▌ ━━ TRẢ LỜI CHO BẠN · lead_1"])
+    message(made, lines=["▌ lead_1 → coder_1 · task · task_1", "▌ ━━ ANSWER FOR YOU · lead_1"])
     lines = text_of(made, (40, 120))
     assert sum("▌" in line for line in lines) == 2 and any(line.startswith("│coder_1 → lead_1 · report · task_1") for line in lines)
+
+def test_the_task_is_named_only_when_it_changes():
+    made = screen()
+    for task in ("task_1", "task_1", "task_2", "task_1"):
+        made.event("message", "coder_1", "lead_1", "report", task, ["▌ x"])
+    titles = [line.split("│")[1].strip() for line in text_of(made, (50, 120)) if "→" in line]
+    assert titles == [f"coder_1 → lead_1 · report{task}" for task in (" · task_1", "", " · task_2", " · task_1")]
+
+def test_the_answer_always_names_its_task():
+    made = screen()
+    message(made)
+    made.event("answer", "task_1", "lead_1", ["▌ x"])
+    message(made)
+    lines = text_of(made, (50, 120))
+    assert sum("ANSWER FOR YOU · lead_1 · task_1" in line for line in lines) == 1 and sum("report · task_1" in line for line in lines) == 1
+
+def test_after_an_answer_only_another_task_is_named():
+    made = screen()
+    message(made)
+    made.event("answer", "task_2", "lead_1", ["▌ x"])
+    for task in ("task_2", "task_1"):
+        made.event("message", "lead_1", "coder_1", "task", task, ["▌ y"])
+    titles = [line.split("│")[1].strip() for line in text_of(made, (50, 120)) if "lead_1 → coder_1" in line]
+    assert titles == ["lead_1 → coder_1 · task", "lead_1 → coder_1 · task · task_1"]
 
 def test_a_message_has_an_empty_line_before_it_but_not_at_the_top():
     made = screen()
@@ -591,16 +889,16 @@ def test_the_answer_for_the_owner_has_a_full_wide_title():
     made = screen()
     message(made)
     made.event("answer", "task_1", "lead_1", ["▌ all good"])
-    title = parts(made, "TRẢ LỜI CHO BẠN")[0]
+    title = parts(made, "ANSWER FOR YOU")[0]
     assert "7" in re.findall(r"\d+", title[1])
-    assert title[0].startswith("━━ TRẢ LỜI CHO BẠN · lead_1 · task_1 ━") and title[0].endswith("━") and title[1].startswith("\x1b[1")
-    assert any("harness chưa kiểm chứng" in line for line in text_of(made, (40, 120))) and parts(made, "all good")[0][0] == "▌"
+    assert title[0].startswith("━━ ANSWER FOR YOU · lead_1 · task_1 ━") and title[0].endswith("━") and title[1].startswith("\x1b[1")
+    assert any("not checked by the harness" in line for line in text_of(made, (40, 120))) and parts(made, "all good")[0][0] == "▌"
 
 def test_the_title_of_the_answer_follows_the_width_of_the_window():
     made = screen()
     made.event("answer", "task_1", "lead_1", ["▌ x"])
     for size in [(40, 120), (24, 80), (50, 200)]:
-        assert parts(made, "TRẢ LỜI", size)[0][0].endswith("━━")
+        assert parts(made, "ANSWER", size)[0][0].endswith("━━")
 
 def work(made, *names, agent="lead_1", verb="read"):
     for name in names:
@@ -610,12 +908,12 @@ def test_reading_several_files_in_a_row_is_one_dim_line():
     made = screen()
     work(made, "workspace/src/a.css", "workspace/src/b.js", "workspace/src/a.css")
     lines = [line for line in text_of(made, (40, 160)) if "lead_1" in line]
-    assert len(lines) == 1 and "· lead_1 đọc 2 tệp: a.css, b.js" in lines[0] and parts(made, "đọc", (40, 160))[0][1] == DIM
+    assert len(lines) == 1 and "· lead_1 read 2 files: a.css, b.js" in lines[0] and parts(made, "read 2", (40, 160))[0][1] == DIM
 
 def test_a_single_file_is_shown_with_its_whole_path():
     made = screen()
     work(made, "workspace/src/a.css", verb="write")
-    assert any("· lead_1 ghi workspace/src/a.css" in line for line in text_of(made, (40, 160)))
+    assert any("· lead_1 wrote workspace/src/a.css" in line for line in text_of(made, (40, 160)))
 
 def test_only_the_same_work_of_the_same_agent_in_a_row_is_joined():
     made = screen()
@@ -625,12 +923,12 @@ def test_only_the_same_work_of_the_same_agent_in_a_row_is_joined():
     message(made)
     work(made, "e", agent="coder_1", verb="write")
     lines = [line for line in text_of(made, (50, 160)) if "│· " in line]
-    assert ["đọc 2 tệp: a, b" in lines[0], "ghi c" in lines[1], "coder_1 ghi d" in lines[2], "coder_1 ghi e" in lines[3], len(lines)] == [True] * 4 + [4]
+    assert ["read 2 files: a, b" in lines[0], "wrote c" in lines[1], "coder_1 wrote d" in lines[2], "coder_1 wrote e" in lines[3], len(lines)] == [True] * 4 + [4]
 
 def test_many_files_are_counted_not_listed():
     made = screen()
     work(made, *(f"f{number}" for number in range(9)))
-    assert any("đọc 9 tệp: f0, f1, f2, f3, +5" in line for line in text_of(made, (40, 160)))
+    assert any("read 9 files: f0, f1, f2, +6" in line for line in text_of(made, (40, 160)))
 
 def test_joining_does_not_move_what_is_being_read():
     made = Pane(follow=True)
@@ -656,12 +954,12 @@ def test_the_result_pane_grows_with_its_lines():
     made = screen()
     def height():
         lines = text_of(made, (40, 120))
-        return len(lines) - 4 - next(i for i, line in enumerate(lines) if "Kết quả" in line)
+        return len(lines) - 5 - next(i for i, line in enumerate(lines) if "Result" in line)
     assert height() == 3
     changes(made, count=8, size=(40, 120))
     assert height() == 8
     changes(made, count=100, size=(40, 120))
-    assert height() == 18
+    assert height() == 30
 
 def test_the_height_of_a_pane_is_counted_at_the_asked_width():
     made = Pane()
@@ -688,7 +986,7 @@ def test_a_command_starts_with_a_slash(line, sent):
 def test_a_line_without_a_slash_is_not_sent_and_the_owner_is_told(line):
     made = screen()
     assert entered(made, line) is None
-    assert any("lệnh phải bắt đầu bằng /" in shown for shown in text_of(made, (40, 160)))
+    assert any("a command starts with /" in shown for shown in text_of(made, (40, 160)))
     made.key("up")
     assert f"> {line.rstrip()}" in text_of(made, (40, 160))[-2]
 
@@ -709,5 +1007,12 @@ def test_the_screen_names_its_commands_with_a_slash():
     enter(made, "apply task_1")
     made.event("answer", "task_1", "lead_1", ["▌ x"])
     text = "\n".join(text_of(made, (40, 200)))
-    assert all(word in text for word in ("gõ /changes task_1", "gõ /answer", "/help, /quit"))
+    assert all(word in text for word in ("first type /changes task_1", "/answer shows", "/help, /quit"))
     assert "/quit" in "".join(text_of(made, (10, 100)))
+
+def test_the_harness_speaks_english_on_the_screen():
+    # Chỉ xét chữ trong mã, không xét docstring: docstring là câu lệnh đứng riêng.
+    tree = ast.parse((Path(__file__).parent.parent / "harness/tui.py").read_text(encoding="utf-8"))
+    notes = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)}
+    texts = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in notes]
+    assert len(texts) > 100 and not [text for text in texts if re.search("[\u00c0-\u01b0\u1ea0-\u1ef9]", text)]

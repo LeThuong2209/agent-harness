@@ -61,8 +61,8 @@ def test_a_file_at_the_limit_is_shown_in_full():
 
 # ---------- lệnh ----------
 
-@pytest.mark.parametrize("line", ["changes", "changes a b", "apply", "apply task_1 abc", f"apply task_1 {HASH.upper()}",
-                                  f"apply task_1 {HASH}a", f"apply task_1 {HASH} x", "discard", "discard a b", "discard a/b"])
+@pytest.mark.parametrize("line", ["changes a b", "changes a/b", "apply task_1 abc", f"apply task_1 {HASH.upper()}",
+                                  f"apply task_1 {HASH}a", f"apply task_1 {HASH} x", "discard a b", "discard a/b"])
 def test_wrong_arguments_are_refused(line):
     with pytest.raises(ConsoleError) as caught:
         parse_command(line)
@@ -169,3 +169,57 @@ def test_a_path_can_never_look_like_a_mode_change():
     for path in ("a mode 0644 -> 0755", "mode=0644->0755 path=a", "a (escaped)"):
         assert show(b"x", b"y", path=path)[0][0] not in (one, show(b"x", b"y", path="a")[0][0])
     assert show(b"x", b"y", path="a\tb")[0][0] == "modified path!=a\\x09b"
+
+# ---------- không ghi tên task (3.89) ----------
+
+class Drafts(FakeGateway):
+    """Gateway giả có sẵn các nháp `names`; nhớ task nào được xem."""
+    def __init__(self, *names):
+        super().__init__({})
+        self.names, self.looked = names, []
+
+    def unapplied(self):
+        return tuple((name, "x") for name in self.names)
+
+    def changes(self, task_id):
+        self.looked.append(task_id)
+        return reviewed()
+
+def told(gateway, *lines):
+    bus, out = FakeBus(), io.StringIO()
+    bus.done = []
+    bus.apply_changes = lambda task, digest, by: bus.done.append(("apply", task, digest)) or SimpleNamespace(checkpoint="cp_0001", files=1, passed=True, verified=None, cleaned=True)
+    bus.discard_draft = lambda task, by: bus.done.append(("discard", task)) or SimpleNamespace(removed=1, cleaned=True)
+    made = Console(bus, gateway, FakeLog(), out)
+    for line in lines:
+        made.handle(line)
+    return bus.done, out.getvalue()
+
+def test_the_only_draft_needs_no_name():
+    gateway = Drafts("task_7")
+    done, text = told(gateway, "changes", "apply", "discard")
+    assert gateway.looked == ["task_7"] and done == [("apply", "task_7", HASH), ("discard", "task_7")]
+    assert "ok apply task_7" in text and "ok discard task_7" in text
+
+@pytest.mark.parametrize("line", ["changes", "apply", "discard"])
+def test_with_several_drafts_none_is_guessed(line):
+    gateway = Drafts("task_1", "task_2")
+    done, text = told(gateway, line)
+    assert done == [] and gateway.looked == [] and "error which_task" in text and f"next: {line} task_1 or {line} task_2\n" in text
+
+@pytest.mark.parametrize("line", ["changes", "apply", "discard"])
+def test_without_a_draft_nothing_happens(line):
+    done, text = told(Drafts(), line)
+    assert done == [] and "error no_draft" in text
+
+def test_an_apply_without_a_name_still_needs_the_changes_first():
+    done, text = told(Drafts("task_7"), "apply")
+    assert done == [] and "error not_reviewed" in text and "next: changes task_7" in text
+
+def test_a_draft_made_after_the_look_stops_the_short_apply():
+    gateway = Drafts("task_1")
+    made_later = lambda: setattr(gateway, "names", ("task_1", "task_2"))
+    looked = gateway.changes
+    gateway.changes = lambda task: (made_later(), looked(task))[1]
+    done, text = told(gateway, "changes", "apply")
+    assert done == [] and "error which_task" in text

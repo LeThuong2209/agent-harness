@@ -53,7 +53,7 @@ class Shown:
         found = [re.search(r"❯ (\d)", line)[1] for line in self.draw() if "❯" in line]
         return found[0] if found else None
 
-ASKING = "Hết token"
+ASKING = "Out of tokens"
 
 # ---------- cửa sổ ----------
 
@@ -62,15 +62,15 @@ def test_no_window_while_no_task_is_stopped():
 
 def test_the_window_says_which_task_and_how_much():
     lines = "\n".join(Shown(STOP).draw())
-    for word in (f"{ASKING} · task_1", "51,240/50,000 token", "6 lần gọi", "1. Thêm 10,000 token", "2. Nhập số khác", "3. Để sau", "Esc"):
+    for word in (f"{ASKING} · task_1", "51,240/50,000 tokens", "6 calls", "1. Add 10,000 tokens", "2. Another number", "3. Later", "Esc"):
         assert word in lines
 
-@pytest.mark.parametrize("used, calls, said", [(44360, 6, "khoảng 2 lần gọi"), (10000, 1, "khoảng 1 lần gọi"), (10001, 1, "khoảng 1 lần gọi"), (100, 1, "khoảng 100 lần gọi")])
+@pytest.mark.parametrize("used, calls, said", [(44360, 6, "about 2 calls"), (10000, 1, "about 1 call"), (10001, 1, "about 1 call"), (100, 1, "about 100 calls")])
 def test_the_default_is_explained_in_calls(used, calls, said):
     assert Shown(("task_1", used, 50, calls)).has(said)
 
 def test_a_task_without_calls_or_tokens_has_no_estimate():
-    assert Shown(("task_1", 60, 50, 0)).has("Thêm 10,000 token ") and not Shown(("task_1", 0, 0, 3)).has("khoảng")
+    assert Shown(("task_1", 60, 50, 0)).has("Add 10,000 tokens ") and not Shown(("task_1", 0, 0, 3)).has("about")
 
 @pytest.mark.parametrize("size", [(24, 80), (31, 97), (50, 200)])
 def test_the_window_keeps_every_row_as_wide_as_the_terminal(size):
@@ -88,7 +88,7 @@ def test_the_text_around_the_window_stays():
     before, after = plain.draw(), shown.draw()
     changed = [index for index, (one, two) in enumerate(zip(before, after)) if one != two]
     assert changed == list(range(changed[0], changed[-1] + 1)) and 8 <= len(changed) <= 14
-    left = after[changed[0]].index("┌─ Hết token")
+    left = after[changed[0]].index("┌─ Out of tokens")
     assert all(one[:left] == two[:left] for one, two in zip(before, after)) and "first line" in after[1]
 
 def test_colors_around_the_window_stay():
@@ -128,13 +128,13 @@ def test_arrows_and_digits_only_move_the_choice(keys, number):
 @pytest.mark.parametrize("key", ["0", "4", "x", "/", " ", "tab", "pgup", "home", "backspace"])
 def test_any_other_key_means_the_owner_is_typing_and_takes_the_choice_away(key):
     shown = Shown(STOP).ready()
-    assert shown.press(key) == [] and shown.chosen() is None and shown.has("chưa được gửi") and shown.screen._editor.text == ""
+    assert shown.press(key) == [] and shown.chosen() is None and shown.has("was not sent") and shown.screen._editor.text == ""
     shown.draw(5.0)
     assert shown.press("enter") == [] and shown.has(ASKING)
 
 def test_a_new_size_of_the_window_is_not_a_key():
     shown = Shown(STOP).ready()
-    assert shown.press("") == [] and shown.chosen() == "1" and not shown.has("chưa được gửi")
+    assert shown.press("") == [] and shown.chosen() == "1" and not shown.has("was not sent")
     assert shown.press("enter") == ["raise-tokens task_1 10000"]
 
 @pytest.mark.parametrize("key, number, sent", [("down", "1", ["raise-tokens task_1 10000"]), ("up", "3", []), ("1", "1", ["raise-tokens task_1 10000"]), ("3", "3", [])])
@@ -142,7 +142,7 @@ def test_after_stray_keys_a_choice_must_be_made_first(key, number, sent):
     shown = Shown(STOP).ready()
     shown.press(*"/usage")
     shown.draw(1.0)
-    assert shown.press(key) == [] and shown.chosen() == number and not shown.has("chưa được gửi")
+    assert shown.press(key) == [] and shown.chosen() == number and not shown.has("was not sent")
     assert shown.press("enter") == sent and not shown.has(ASKING)
 
 @pytest.mark.parametrize("keys", [("esc",), ("3", "enter")])
@@ -167,7 +167,7 @@ def test_a_new_stop_of_the_same_task_is_asked_again():
     shown.press("enter")
     shown.screen.event("stops", [])
     shown.screen.event("stops", [("task_1", 63000, 61240, 8)])
-    assert shown.has("63,000/61,240 token")
+    assert shown.has("63,000/61,240 tokens")
 
 def test_several_tasks_are_asked_one_after_another():
     shown = Shown(STOP, OTHER).ready()
@@ -219,7 +219,7 @@ def test_the_cursor_is_in_the_number_and_hidden_in_the_choices():
 @pytest.mark.parametrize("keys", ["", "0", "000", "x", "²", "٣"])
 def test_a_number_below_one_is_refused_in_the_window(keys):
     shown, sent = custom(*keys, "enter")
-    assert sent == [] and shown.has(ASKING) and shown.has("từ 1 tới")
+    assert sent == [] and shown.has(ASKING) and shown.has("from 1 to")
     assert shown.press("5", "enter") == ["raise-tokens task_1 5"]
 
 def test_the_largest_number_is_what_the_bus_accepts():
@@ -230,17 +230,17 @@ def test_the_largest_number_is_what_the_bus_accepts():
 
 def test_the_default_never_offers_more_than_the_bus_accepts():
     shown = Shown(("task_1", MAX_TASK_TOKENS - 5000, 99_000_000, 10000)).ready()
-    assert shown.has("1. Thêm 5,000 token (khoảng 1 lần gọi)") and shown.press("enter") == ["raise-tokens task_1 5000"]
+    assert shown.has("1. Add 5,000 tokens (about 1 call)") and shown.press("enter") == ["raise-tokens task_1 5000"]
 
 def test_a_very_long_number_stays_inside_the_window():
     shown, _ = custom(*"9" * 500)
-    assert {cells(line) for line in shown.draw()} == {80} and shown.press("enter") == [] and shown.has("từ 1 tới")
+    assert {cells(line) for line in shown.draw()} == {80} and shown.press("enter") == [] and shown.has("from 1 to")
 
 def test_the_refusal_goes_away_with_the_next_key():
     shown, _ = custom("enter")
-    assert shown.has("từ 1 tới")
+    assert shown.has("from 1 to")
     shown.press("5")
-    assert not shown.has("từ 1 tới")
+    assert not shown.has("from 1 to")
 
 def test_pasting_thousands_of_digits_does_not_break_the_screen():
     shown, _ = custom()
@@ -317,7 +317,7 @@ def test_changes_behind_the_window_do_not_count_as_read():
     shown.screen.event("command", line)
     shown.screen.event("result", "ok")
     shown.screen.event("done")
-    assert shown.press(*"/apply task_2", "enter") == [] and shown.has("chưa apply task_2")
+    assert shown.press(*"/apply task_2", "enter") == [] and shown.has("task_2 was not applied")
 
 def test_changes_count_as_read_once_the_window_is_gone():
     shown = looking(STOP).ready()
@@ -474,7 +474,7 @@ def raised(env):
 def test_the_window_opens_and_the_answer_reaches_the_task(env, fake_ollama, terminal):
     limited(env, fake_ollama)
     window = terminal(env)
-    window.wait("Hết token · task_1", "❯ 1. Thêm 10,000 token")
+    window.wait("Out of tokens · task_1", "❯ 1. Add 10,000 tokens")
     time.sleep(0.8)
     window.type("2")
     window.wait("❯ 2.")
@@ -490,7 +490,7 @@ def test_the_window_opens_and_the_answer_reaches_the_task(env, fake_ollama, term
 def test_esc_in_the_terminal_leaves_the_task_stopped(env, fake_ollama, terminal):
     limited(env, fake_ollama)
     window = terminal(env)
-    window.wait("Hết token · task_1")
+    window.wait("Out of tokens · task_1")
     time.sleep(0.8)
     window.type("\x1b")
     window.wait("/raise-tokens task_1 ")
@@ -502,6 +502,6 @@ def test_esc_in_the_terminal_leaves_the_task_stopped(env, fake_ollama, terminal)
 def test_ctrl_c_still_stops_while_the_window_is_open(env, fake_ollama, terminal):
     limited(env, fake_ollama)
     window = terminal(env)
-    window.wait("Hết token · task_1")
+    window.wait("Out of tokens · task_1")
     window.type("\x03")
     assert window.close() == 130 and verify(env["log"]) > 0

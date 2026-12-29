@@ -57,49 +57,51 @@ _FATAL_CODES = frozenset({"log_failed", "effect_unlogged"})
 # (tên lệnh) -> (kiểu từng tham số, mô tả); kiểu có hậu tố `?` là tham số tùy chọn (đứng cuối);
 # kiểu `text` (đứng cuối, bắt buộc) nhận phần còn lại của dòng
 _COMMANDS = {
-    "approve": (("id",), "approve <action_id>: duyệt một lần rồi chạy tiếp"),
-    "approve-rest": (("id",), "approve-rest <action_id>: duyệt và cấp grant cho các yêu cầu cùng mẫu"),
-    "deny": (("id",), "deny <action_id>: từ chối"),
-    "deny-pause": (("id",), "deny-pause <action_id>: từ chối và tạm dừng agent"),
-    "pause": (("id",), "pause <agent>: tạm dừng agent"),
-    "resume": (("id",), "resume <agent>: cho agent chạy lại"),
-    "kill": (("id",), "kill <agent>: dừng hẳn agent"),
-    "killtask": (("id",), "killtask <task>: hủy hẳn task (agent vẫn chạy các task khác)"),
-    "extend": (("id", "count"), "extend <task> <giây>: gia hạn thời gian cho task đã hết giờ"),
-    "raise-calls": (("id", "count"), "raise-calls <task> <n>: cho task đã hết số lần gọi agent chạy tiếp thêm n lần"),
-    "raise-tokens": (("id", "count?"), "raise-tokens <task> [<n>]: cho task đã hết token chạy tiếp thêm n token (không ghi n là 10000)"),
-    "resume-task": (("id", "count"), "resume-task <task> <n>: nới giới hạn hop thêm n"),
-    "raise-budget": (("role", "id", "count"), "raise-budget <role> <task> <n>: nới ngân sách tool thêm n"),
-    "changes": (("id",), "changes <task>: xem mọi thay đổi trong bản nháp của task và hash để áp dụng"),
-    "apply": (("id", "hash?"), "apply <task> [<hash>]: đưa đúng bản vừa xem vào workspace chính, một lần"),
-    "discard": (("id",), "discard <task>: xóa bản nháp của task (hoặc bản nháp cùng tên của phiên cũ)"),
-    "checkpoints": ((), "checkpoints: các lần đã áp dụng, trạng thái và dung lượng"),
-    "rollback": (("id",), "rollback <checkpoint>: đưa các tệp của lần áp dụng đó về bản cũ"),
-    "rollback-task": (("id",), "rollback-task <task>: rollback mọi lần áp dụng của task, mới trước"),
-    "drop-checkpoint": (("id",), "drop-checkpoint <checkpoint>: xóa hẳn checkpoint; sau đó không rollback được lần đó"),
-    "pending": ((), "pending: liệt kê yêu cầu đang chờ duyệt"),
-    "answer": ((), "answer: hiện lại câu trả lời cuối cùng của agent cho bạn"),
-    "state": (("id",), "state <task>: trạng thái task"),
-    "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: xem hoặc đổi model của agent (từ lần gọi kế tiếp)"),
-    "models": ((), "models: liệt kê model có thể chọn của từng agent"),
-    "usage": ((), "usage: số lần gọi của từng agent và từng task, số token của từng task và từng model"),
-    "new": (("text",), "new <yêu cầu>: giao việc mới bằng lời; tự đặt tên task và áp trần (chỉ trong phiên `work`)"),
-    "task": (("id", "id", "text"), "task <agent> <task> <nội dung>: giao việc cho agent (tin nhắn của chủ dự án, type task)"),
-    "say": (("id", "id", "text"), "say <agent> <task> <nội dung>: nhắn thêm cho agent trong task (type question)"),
-    "help": ((), "help: danh sách lệnh"),
-    "quit": ((), "quit: dừng ngay"),
+    "approve": (("id",), "approve <action_id>: allow this request once, then go on"),
+    "approve-rest": (("id",), "approve-rest <action_id>: allow it, and grant later requests of the same kind"),
+    "deny": (("id",), "deny <action_id>: refuse the request"),
+    "deny-pause": (("id",), "deny-pause <action_id>: refuse the request and pause the agent"),
+    "pause": (("id",), "pause <agent>: pause the agent"),
+    "resume": (("id",), "resume <agent>: let a paused agent go on"),
+    "kill": (("id",), "kill <agent>: stop the agent for good"),
+    "killtask": (("id",), "killtask <task>: cancel the task for good (its agents keep working on other tasks)"),
+    "extend": (("id", "count"), "extend <task> <seconds>: give more time to a task that ran out of it"),
+    "raise-calls": (("id", "count"), "raise-calls <task> <n>: allow n more agent calls for a task that used them all"),
+    "raise-tokens": (("id", "count?"), "raise-tokens <task> [<n>]: allow n more tokens for a task that used them all (10000 without n)"),
+    "resume-task": (("id", "count"), "resume-task <task> <n>: allow n more message hops"),
+    "raise-budget": (("role", "id", "count"), "raise-budget <role> <task> <n>: allow n more tool calls for this role"),
+    "changes": (("id?",), "changes [<task>]: show everything the draft of the task changes, and the hash to apply it"),
+    "apply": (("id?", "hash?"), "apply [<task> [<hash>]]: copy exactly the version you just read into the project, once"),
+    "discard": (("id?",), "discard [<task>]: delete the draft of the task (or, without one, every draft that earlier sessions left under that name)"),
+    "checkpoints": ((), "checkpoints: list what was applied, with state and size"),
+    "rollback": (("id",), "rollback <checkpoint>: put the files of that apply back as they were"),
+    "rollback-task": (("id",), "rollback-task <task>: roll back everything applied for the task, newest first"),
+    "drop-checkpoint": (("id",), "drop-checkpoint <checkpoint>: delete the checkpoint for good; that apply can no longer be rolled back"),
+    "pending": ((), "pending: list the requests that wait for you"),
+    "answer": ((), "answer: show the last answer to you again"),
+    "state": (("id",), "state <task>: show the state of the task"),
+    "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: show or change the model of the agent (from its next call)"),
+    "models": ((), "models: list the models each agent can use"),
+    "usage": ((), "usage: calls per agent and per task, tokens per task and per model"),
+    "new": (("text",), "new <request>: start a task in plain words; it gets a name and limits on its own (only in a `work` session)"),
+    "task": (("id", "id", "text"), "task <agent> <task> <text>: give the agent a task (a message from you, of type task)"),
+    "say": (("id", "id", "text"), "say <agent> <task> <text>: tell the agent more within a task (of type question)"),
+    "help": ((), "help: list the commands"),
+    "quit": ((), "quit: stop now"),
 }
 # Cột ý nghĩa của `help` không hẹp hơn mức này, kể cả khi terminal quá nhỏ.
 _MIN_MEANING = 24
+# Không ghi task thì là nháp duy nhất của phiên này đang có thay đổi; không có hoặc có nhiều thì từ chối, không đoán.
+ON_DRAFT = ("changes", "apply", "discard")
 _SHORT = {"a": "approve", "d": "deny", "c": "changes", "u": "usage", "p": "pending"}
 _GROUPS = (
-    ("Duyệt", ("pending", "approve", "approve-rest", "deny", "deny-pause")),
-    ("Thay đổi", ("changes", "apply", "discard", "checkpoints", "rollback", "rollback-task", "drop-checkpoint")),
-    ("Giao việc và xem", ("new", "task", "say", "answer", "state", "usage")),
-    ("Dừng và chạy lại", ("pause", "resume", "kill", "killtask")),
-    ("Nới giới hạn", ("raise-calls", "raise-tokens", "resume-task", "extend", "raise-budget")),
+    ("Requests", ("pending", "approve", "approve-rest", "deny", "deny-pause")),
+    ("Changes (the task can be left out while there is only one draft)", ("changes", "apply", "discard", "checkpoints", "rollback", "rollback-task", "drop-checkpoint")),
+    ("Tasks", ("new", "task", "say", "answer", "state", "usage")),
+    ("Stop and go on", ("pause", "resume", "kill", "killtask")),
+    ("Raise a limit", ("raise-calls", "raise-tokens", "resume-task", "extend", "raise-budget")),
     ("Model", ("model", "models")),
-    ("Khác", ("help", "quit")),
+    ("Other", ("help", "quit")),
 )
 
 class _Eof:
@@ -640,23 +642,27 @@ class Console:
                       f"{self.mark}say {agent} {task} <text> tries again")
         for task_id, hop, limit in self._bus.take_hop_stops():
             task = sanitize(task_id)
-            self._say(f"task {task} stopped: hop {hop} is over the limit {limit}; {self.mark}resume-task {task} <n> continues it")
+            self._stopped(task_id, f"hop {hop} is over the limit {limit}", f"resume-task {task} <n>")
         for task_id, used, limit in self._bus.take_call_stops():
             task = sanitize(task_id)
-            self._say(f"task {task} stopped: {used}/{limit} calls used; {self.mark}raise-calls {task} <n> continues it")
+            self._stopped(task_id, f"{used}/{limit} calls used", f"raise-calls {task} <n>")
         for task_id, used, limit in self._bus.take_token_stops():
             task = sanitize(task_id)
             if used >= MAX_TASK_TOKENS:
                 self._say(f"task {task} stopped: {used}/{limit} tokens used; this is the most a task may use, and it cannot be raised")
                 continue
-            self._say(f"task {task} stopped: {used}/{limit} tokens used; {self.mark}raise-tokens {task} <n> continues it")
+            self._stopped(task_id, f"{used}/{limit} tokens used", f"raise-tokens {task} <n>")
             self._out_of_tokens(task_id, used, limit)
         for task_id, limit in self._bus.take_time_stops():
             task = sanitize(task_id)
-            self._say(f"task {task} stopped: time limit of {limit}s reached; {self.mark}extend {task} <seconds> continues it")
+            self._stopped(task_id, f"time limit of {limit}s reached", f"extend {task} <seconds>")
         for task_id, role, used, limit in self._bus.take_tool_stops():
             task = sanitize(task_id)
-            self._say(f"task {task} stopped: {role} used {used}/{limit} tool calls; {self.mark}raise-budget {role} {task} <n> continues it")
+            self._stopped(task_id, f"{role} used {used}/{limit} tool calls", f"raise-budget {role} {task} <n>")
+
+    def _stopped(self, task_id, why, way):
+        """`way`: lệnh cho task chạy tiếp, không có dấu `/`."""
+        self._say(f"task {sanitize(task_id)} stopped: {why}; {self.mark}{way} continues it")
 
     def _out_of_tokens(self, task_id, used, limit):
         """Giao diện chia ô dùng chỗ này để hỏi chủ dự án; CLI thường chỉ có dòng thông báo."""
@@ -721,6 +727,10 @@ class Console:
 
     def _dispatch(self, command):
         name, args, bus = command.name, command.args, self._bus
+        if name in ON_DRAFT and not args:
+            args = self._only_draft(name)
+            if not args:
+                return
         if name in ("approve", "approve-rest"):
             result = (bus.approve if name == "approve" else bus.approve_rest)(args[0], HUMAN_ID)
             self._say(f"ok {name} {args[0]} status={result.status.value}")
@@ -809,6 +819,15 @@ class Console:
         else:
             self._help()
 
+    def _only_draft(self, name):
+        drafts = [task_id for task_id, _ in self._gateway.unapplied()]
+        if len(drafts) == 1:
+            return tuple(drafts)
+        self._say("error which_task" if drafts else "error no_draft")
+        if drafts:
+            self._say(f"next: {' or '.join(f'{self.mark}{name} {sanitize(task_id)}' for task_id in drafts)}")
+        return ()
+
     def _task_ids(self):
         return [task_id for task_id, _, _ in self._bus.task_calls()]
 
@@ -832,7 +851,7 @@ class Console:
             for name in names:
                 usage, meaning = parts[name]
                 if name in short:
-                    meaning += f" (viết tắt: {self.mark}{short[name]})"
+                    meaning += f" (short: {self.mark}{short[name]})"
                 lines = [meaning]
                 usage = usage.ljust(left)
                 if self._style is not None:

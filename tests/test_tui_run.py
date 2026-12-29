@@ -102,6 +102,33 @@ def test_messages_between_agents_are_shown_once_and_marked():
     made._step()
     assert named(events, "message") == [("lead_1", "coder_1", "task", "task_1", ["▌ one", "▌ ok apply task_1"])] and named(events, "chat") == []
 
+def test_the_file_list_sent_with_a_request_does_not_fill_the_conversation():
+    body = "make it blue\nand big\n\n" + "\n".join(f'- "src/f{number}.py"' for number in range(100))
+    made, events = console(Bus([said(body, from_="human", to="lead_1")]))
+    made._step()
+    (*_, lines), = named(events, "message")
+    assert lines[:3] == ["▌ make it blue", "▌ and big", "▌ "] and len(lines) == 8
+    assert ("chat", "note: 95 more lines were sent with this message") in [event[:2] for event in events]
+
+def test_the_words_of_a_new_task_are_remembered(monkeypatch):
+    sent = []
+    monkeypatch.setattr("harness.console.Console.new_task", lambda self, text: sent.append((text, self._own)))
+    console()[0].new_task("make it blue")
+    assert sent == [("make it blue", "make it blue")]
+
+def test_only_the_words_of_the_owner_are_shown_for_a_new_task():
+    made, events = console()
+    made._own = "make it blue"
+    made._bus.history = (said("make it blue\n\nFiles of the project\n- a", from_="human", to="lead_1"),)
+    made._step()
+    assert named(events, "message")[0][-1] == ["▌ make it blue"] and ("chat", "note: 3 more lines were sent with this message", None) in events
+
+@pytest.mark.parametrize("from_, count", [("human", 8), ("lead_1", 100)])
+def test_short_requests_and_the_words_of_agents_are_never_cut(from_, count):
+    made, events = console(Bus([said("\n".join("x" * count), from_=from_)]))
+    made._step()
+    assert len(named(events, "message")[0][-1]) == count and named(events, "chat") == []
+
 def test_results_of_the_harness_are_not_shown_as_conversation():
     made, events = console(Bus([said("{}", from_="harness", type_=MessageType.RESULT)]))
     made._step()
@@ -163,7 +190,56 @@ def test_the_limits_show_calls_and_tokens():
     made, events = console()
     made._step()
     (lines,), = named(events, "limits")
-    assert lines == ["task_1  running", "  7/14 lần gọi", "  32,084/50,000 token (64%)", "task_2  running", "  1 lần gọi", "  5 token"]
+    assert lines == ["task_2  running", "  1 calls · 5 tokens", "task_1  running", "  7/14 calls · 32k/50k tokens"]
+
+@pytest.mark.parametrize("used, limit, said", [(0, None, "0 tokens"), (9999, 10000, "9,999/10k tokens"), (49_999, 50_000, "49k/50k tokens"), (51_240, 50_000, "51k/50k tokens"),
+                                               (1_234_567, 2_000_000, "1,234k/2,000k tokens")])
+def test_large_numbers_of_tokens_are_short(used, limit, said):
+    bus = Bus()
+    bus.task_calls, bus.task_tokens = lambda: [("task_1", 2, 9)], lambda: [("task_1", used, limit)]
+    made, events = console(bus)
+    made._step()
+    assert named(events, "limits")[0][0][1] == f"  2/9 calls · {said}"
+
+def test_the_limits_mark_an_estimate():
+    made, events = console()
+    made._used = lambda: [("task_1", "m", 1, 1, 5, 5, True), ("task_2", "m", 1, 1, 5, 5, False)]
+    made._step()
+    assert named(events, "limits")[0][0] == ["task_2  running", "  1 calls · 5 tokens", "task_1  running", "  7/14 calls · ~32k/50k tokens"]
+
+def test_the_tasks_that_need_the_owner_or_still_work_come_first():
+    states = {"task_1": "running", "task_2": "awaiting_merge", "task_3": "paused_time", "task_4": "done", "task_5": "waiting_approval", "task_6": "killed", "task_7": "awaiting_merge"}
+    bus = Bus()
+    bus.task_calls, bus.task_tokens, bus.task_state = lambda: [(name, 1, 9) for name in states], lambda: [], states.get
+    made, events = console(bus)
+    made._step()
+    assert [line.split()[0] for line in named(events, "limits")[0][0][::2]] == ["task_5", "task_1", "task_3", "task_7", "task_2", "task_6", "task_4"]
+
+def tasks_of(states, drafts=(), stops=()):
+    bus = Bus()
+    bus.task_calls, bus.task_tokens, bus.task_state = lambda: [(name, 1, 9) for name in states], lambda: [], states.get
+    bus.take_call_stops = lambda: [stops.pop()] if stops else []
+    made, events = console(bus)
+    made._gateway.unapplied = lambda: [(name, "x") for name in drafts]
+    made._step()
+    return made, events
+
+def test_the_screen_is_told_what_each_task_needs():
+    states = {"task_1": "awaiting_merge", "task_2": "running", "task_3": "paused_budget", "task_4": "awaiting_merge"}
+    _, events = tasks_of(states, drafts=["task_1", "task_2"], stops=[("task_3", 9, 9)])
+    assert named(events, "tasks")[-1] == ([("task_1", "ready", ""), ("task_2", "draft", ""), ("task_3", "paused", "raise-calls task_3 <n>")],)
+
+def test_the_screen_knows_every_draft_even_of_a_paused_task():
+    states = {"task_1": "awaiting_merge", "task_2": "running", "task_3": "paused_budget"}
+    _, events = tasks_of(states, drafts=["task_1", "task_2", "task_3"])
+    assert named(events, "drafts") == [(["task_1", "task_2", "task_3"],)]
+
+def test_a_task_that_goes_on_is_no_longer_called_paused():
+    states = {"task_1": "paused_budget"}
+    made, events = tasks_of(states, stops=[("task_1", 9, 9)])
+    states["task_1"] = "running"
+    made._step()
+    assert named(events, "tasks")[-1] == ([],)
 
 def test_panes_that_did_not_change_are_not_sent_again():
     made, events = console(Bus(waiting=["act_001"]), {"act_001": request(path="x")})
@@ -221,7 +297,7 @@ def test_every_command_in_help_has_a_slash():
     lines = [text for text, _ in named(events, "result")]
     assert sum(line.startswith("/") for line in lines) == len(_COMMANDS)
     assert {line for line in lines if re.match(r"[^\s/]", line)} == {f"{title}:" for title, _ in _GROUPS}
-    assert "(viết tắt: /a)" in " ".join(" ".join(lines).split())
+    assert "(short: /a)" in " ".join(" ".join(lines).split())
 
 STOPS = [("take_hop_stops", ("task_1", 11, 10), "/resume-task task_1"), ("take_call_stops", ("task_1", 4, 4), "/raise-calls task_1"),
          ("take_token_stops", ("task_1", 9, 9), "/raise-tokens task_1"), ("take_time_stops", ("task_1", 60), "/extend task_1"),
@@ -541,16 +617,16 @@ def after_screen(text):
 def test_a_whole_task_from_the_first_message_to_goodbye(env, terminal):
     env["scenario"].write_text(TALK, encoding="utf-8")
     window = terminal(env, size=(60, 110))
-    lines = window.wait("human → lead_1 · task · task_1", "lead_1 → coder_1 · task · task_1", "▌ please-write-it", "· coder_1 ghi workspace/src/new.py", "━━ TRẢ LỜI CHO BẠN · lead_1 · task_1 ━", "▌ all-done-here", "Hội thoại",
-                        "Chờ duyệt", "Hạn mức", "4 lần gọi", "> ")
+    lines = window.wait("human → lead_1 · task · task_1", "lead_1 → coder_1 · task ", "▌ please-write-it", "· coder_1 wrote workspace/src/new.py", "━━ ANSWER FOR YOU · lead_1 · task_1 ━", "▌ all-done-here", "Chat",
+                        "Requests", "Limits", "4 calls", "> ")
     assert {tui.cells(line) for line in lines} == {110} and lines[0][0] + lines[0][-1] + lines[-1][0] + lines[-1][-1] == "┌┐└┘"
-    where = [next(i for i, line in enumerate(lines) if word in line) for word in ("start-now", "please-write-it", "coder_1 ghi", "written", "TRẢ LỜI")]
+    where = [next(i for i, line in enumerate(lines) if word in line) for word in ("start-now", "please-write-it", "coder_1 wrote", "written", "ANSWER")]
     assert where == sorted(where)
     window.type("/answer\r")
     window.wait("  | all-done-here")
-    window.type("/changes task_1\r")
+    window.type("/changes\r")
     window.wait("created mode=0644 path=workspace/src/new.py", "  | +x = 1", "to apply: /apply task_1")
-    window.type("/apply task_1\r")
+    window.type("/apply\r")
     window.wait("ok apply task_1 checkpoint=cp_0001 files=1")
     window.type("/quit\r")
     assert window.close() == 0
@@ -560,7 +636,7 @@ def test_a_whole_task_from_the_first_message_to_goodbye(env, terminal):
 
 def test_an_approval_is_shown_and_given_by_its_id(env, terminal):
     window = terminal(env)
-    window.wait("act_001 fs.delete agent=coder_1", "1 yêu cầu đang chờ bạn duyệt")
+    window.wait("act_001 fs.delete agent=coder_1", "1 request waiting for you · /pending")
     window.type("/a act_001\r")
     window.wait("ok approve act_001 status=executed")
     window.type("/quit\r")
@@ -584,7 +660,7 @@ def test_the_dots_move_while_a_model_thinks_and_quit_does_not_wait_for_it(env, f
     seen = set()
     deadline = time.monotonic() + 10
     while len(seen) < 3 and time.monotonic() < deadline:
-        seen |= {len(found[1]) for line in window.screen() if (found := re.search(r"coder_1 đang suy luận(\.+) ", line))}
+        seen |= {len(found[1]) for line in window.screen() if (found := re.search(r"coder_1 is thinking(\.+) ", line))}
     assert seen == {1, 2, 3}
     window.wait(" 2s")
     started = time.monotonic()
@@ -596,7 +672,7 @@ def test_typing_works_while_a_model_thinks(env, fake_claude, terminal):
     claude_scenario(env)
     fake_claude.queue(claude_ok(schema_message("lead_1", "report", "late")), sleep=30)
     window = terminal(env, **with_claude_first(fake_claude))
-    window.wait("suy luận")
+    window.wait("is thinking")
     window.type("tiếng Việt")
     window.wait("│> tiếng Việt ")
     window.type("\x03")
@@ -608,13 +684,13 @@ def test_the_window_can_shrink_and_grow(env, terminal):
     window.resize(10, 40)
     window.wait("80x24")
     window.resize(40, 130)
-    assert {tui.cells(line) for line in window.wait("act_001 fs.delete", "Kết quả")} == {130}
+    assert {tui.cells(line) for line in window.wait("act_001 fs.delete", "Result")} == {130}
     window.type("/quit\r")
     assert window.close() == 0
 
 def test_no_color_turns_the_colors_off(env, terminal):
     window = terminal(env, NO_COLOR="1")
-    window.wait("next: /approve act_001", "1 yêu cầu đang chờ bạn duyệt")
+    window.wait("next: /approve act_001", "1 request waiting for you")
     window.type("/quit\r")
     assert window.close() == 0
     assert not re.search(r"\x1b\[(\d+;)*3[1-7]m", window.text())
@@ -623,13 +699,13 @@ def test_no_color_turns_the_colors_off(env, terminal):
 def test_accents_survive_a_locale_without_utf8(env, terminal, name):
     # Linux tối giản, WSL hay SSH từ máy khác: locale được yêu cầu không có trên máy thì hệ thống rơi về ASCII.
     window = terminal(env, LC_ALL=name)
-    window.wait("next: /approve act_001", "1 yêu cầu đang chờ bạn duyệt")
+    window.wait("next: /approve act_001", "1 request waiting for you")
     window.type("/quit\r")
     assert window.close() == 0
 
 def test_a_terminal_without_colors_shows_every_line(env, terminal):
     window = terminal(env, TERM="xterm-mono")
-    window.wait("next: /approve act_001", "1 yêu cầu đang chờ bạn duyệt")
+    window.wait("next: /approve act_001", "1 request waiting for you")
     window.type("/quit\r")
     assert window.close() == 0
 
@@ -659,7 +735,7 @@ def test_a_draft_left_behind_goes_on_in_the_panes(env, terminal):
     assert first.close() == 0
     env["log"] = env["tmp"] / "second.log"
     window = terminal(env, "--resume", "task_1")
-    window.wait("note: resumed task_1, 1 file(s) changed", "next: /changes task_1, or /say <agent> task_1 <text>", "task_1  awaiting_merge", "0 lần gọi")
+    window.wait("note: resumed task_1, 1 file(s) changed", "next: /changes task_1, or /say <agent> task_1 <text>", "task_1  awaiting_merge", "0 calls", "task_1 is ready · /changes task_1")
     window.type("/changes task_1\r")
     window.wait("to apply: /apply task_1")
     window.type("/apply task_1\r")
@@ -677,6 +753,11 @@ def test_work_opens_the_panes_and_takes_a_plain_request(env, terminal):
     window = terminal(env, argv=["work", env["workspace"]])
     window.wait("/new <what you want>")
     window.type("/new Thêm nút Clear " + "vào form " * 40 + "\r")
-    window.wait("ok new lead_1 task_1", "all-done-here", "/14 lần gọi")
+    window.wait("ok new lead_1 task_1", "all-done-here", "/14 calls")
+    window.type("/new " + "dài quá thì xuống dòng " * 9 + "HẾT")
+    lines = window.wait("│> /new dài", "HẾT")
+    assert next(i for i, line in enumerate(lines) if "HẾT" in line) - next(i for i, line in enumerate(lines) if "│> /new" in line) >= 1
+    window.type("\x7f" * 300)
+    window.wait("│>  ")
     window.type("/quit\r")
     assert window.close() == 0

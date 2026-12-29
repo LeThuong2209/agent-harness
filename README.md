@@ -98,15 +98,17 @@ Inside a session every command starts with `/`.
 | --- | --- |
 | `/new <request>` | Start a task in plain words |
 | `/say <agent> <task> <text>` | Add something to a running task |
-| `/changes <task>` | Show everything the agents changed in the draft |
-| `/apply <task>` | Copy the draft you just read into your project |
-| `/discard <task>` | Throw the draft away |
+| `/changes` | Show everything the agents changed in the draft |
+| `/apply` | Copy the draft you just read into your project |
+| `/discard` | Throw the draft away |
 | `/checkpoints`, `/rollback <checkpoint>` | List what was applied, and undo it |
 | `/pending`, `/approve <id>`, `/deny <id>` | Answer an agent that asks for permission |
 | `/pause <agent>`, `/resume <agent>`, `/kill <agent>` | Stop one agent, for now or for good |
 | `/usage` | Calls and tokens, per task and per model |
 | `/raise-tokens <task> [<n>]`, `/raise-calls <task> <n>` | Let a task that hit its limit go on (10,000 tokens unless you say otherwise) |
 | `/help`, `/quit` | Everything else, and the way out |
+
+`/changes`, `/apply` and `/discard` work on the only draft of the session. With several drafts, add the task: `/apply task_2`.
 
 From your shell:
 
@@ -174,7 +176,6 @@ agent ── proposes ──▶ bus ──▶ gateway ──▶ policy ──▶
 - **The log has a limit.** Removing the last lines goes unnoticed unless you saved an anchor elsewhere (`harness verify <log> --anchor <N>:<HASH>`).
 - Agents work one after another, not in parallel. A draft holds up to 50 MB, 10 MB per file.
 - Installing packages and committing are not carried out for agents. You do that yourself.
-- `/help` inside a session is in Vietnamese for now. The table above covers the everyday commands.
 
 ## Development
 
