@@ -568,7 +568,7 @@ class Console:
                 elif not self.handle(item):
                     code = self._finish("quit", 0)
                     if code == 0 and self._style is not None:
-                        self._style.goodbye(self._out, width=shutil.get_terminal_size().columns)
+                        self._style.goodbye(self._out, width=self._columns())
                     return code
         except KeyboardInterrupt:
             self._say("interrupted")
@@ -652,6 +652,9 @@ class Console:
         except Exception:
             # Chỉ để nhắc: không được đổi mã thoát hay chặn dòng neo.
             pass
+
+    def _columns(self):
+        return shutil.get_terminal_size().columns
 
     def _say(self, text, kind=None):
         self._out.write((text if self._style is None else self._style.paint(text, kind)) + "\n")
@@ -750,7 +753,7 @@ class Console:
                 lines = [meaning]
                 usage = usage.ljust(left)
                 if self._style is not None:
-                    room = max(shutil.get_terminal_size().columns - left - 2, _MIN_MEANING)
+                    room = max(self._columns() - left - 2, _MIN_MEANING)
                     lines = textwrap.wrap(meaning, room, break_on_hyphens=False)
                     usage = self._style.paint(usage, "command")
                 self._say(f"{usage}  {lines[0]}", "quote")

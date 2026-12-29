@@ -14,7 +14,7 @@ _RED, _GREEN, _YELLOW, _CYAN = "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[36m"
 _BOLD, _DIM, _ALERT = "\x1b[1m", "\x1b[2m", "\x1b[1;33m"
 # Theo đầu dòng của harness. Dòng chứa chữ của agent luôn có tiền tố `  |` nên không khớp dòng nào ở đây.
 _STARTS = (
-    (re.compile(r"error |fatal "), _RED),
+    (re.compile(r"error[ :]|fatal "), _RED),
     (re.compile(r"approval needed: "), _ALERT),
     (re.compile(r"warning: |task \S+ stopped: |agent \S+ in task "), _YELLOW),
     (re.compile(r"ok "), _GREEN),

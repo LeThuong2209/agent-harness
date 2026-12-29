@@ -1,13 +1,27 @@
-"""Giao diện chia ô trong terminal (3.68). Phần này chỉ tính toán: nhận tin và phím, trả về các dòng cần vẽ; không chạm terminal.
+"""Giao diện chia ô trong terminal (`run --tui`, 3.68).
+
+Nửa đầu chỉ tính toán: `Screen` nhận tin và phím, trả về các dòng cần vẽ. Nửa sau nối với phiên chạy: lõi (`TuiConsole.serve`, tức mọi
+việc chạm Bus và Gateway) ở một luồng riêng, còn `run` là luồng duy nhất chạm terminal; hai bên chỉ trao đổi qua hàng đợi.
 
 Chữ đưa vào đã được console làm sạch. Dòng dài thì xuống dòng, phần nối luôn có dấu riêng ở đầu, nên chữ của agent không bao giờ
 đứng ở đầu dòng như một thông báo của harness.
 """
+import contextlib
+import curses
+import queue
+import re
+import shutil
+import sys
+import threading
+import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
-from harness.console import MAX_LINE, ConsoleError, parse_command
-from harness.style import Style
+from harness.bus import HARNESS_ID
+from harness.console import MAX_LINE, Console, ConsoleError, parse_command, render_args
+from harness.review import quoted
+from harness.style import Activity, Style
+from harness.text import sanitize
 
 MIN_ROWS, MIN_COLS = 24, 80
 # Hội thoại chỉ giữ chừng này dòng trên màn hình; log vẫn đủ. Ô kết quả không có trần: diff phải đọc được hết.
@@ -19,7 +33,7 @@ _MORE_QUOTED = "  |>"
 _QUOTED = ("  | ", "  |!")
 _DOT_SECONDS = 0.4
 _CYAN, _BOLD, _DIM = "\x1b[36m", "\x1b[1m", "\x1b[2m"
-_HELP = " Tab đổi ô · PgUp/PgDn cuộn · ↑↓ lệnh cũ · gõ help để xem lệnh "
+_HELP = " Tab đổi ô · PgUp/PgDn hoặc Ctrl-B/F cuộn · ↑↓ lệnh cũ · help, quit "
 
 # ---------- chữ ----------
 
@@ -45,13 +59,19 @@ def fit(text, width):
     text = text[:_cut(text, width)]
     return text + " " * (width - cells(text))
 
+def _break(text, width):
+    """Chỗ cắt một hàng: sau khoảng trắng cuối cùng nếu nó ở nửa sau của hàng, không thì ngay khi đầy."""
+    end = _cut(text, width)
+    space = text.rfind(" ", 0, end) + 1
+    return space if end < len(text) and space > width // 2 else end
+
 def wrap(text, width):
     """Cắt một dòng thành nhiều hàng. Bỏ bốn ký tự đầu của các hàng sau rồi nối lại thì được đúng dòng gốc."""
-    end = _cut(text, width)
+    end = _break(text, width)
     rows, rest = [text[:end]], text[end:]
     mark = _MORE_QUOTED if text.startswith(_QUOTED) else _MORE
     while rest:
-        end = max(_cut(rest, width - len(mark)), 1)
+        end = max(_break(rest, width - len(mark)), 1)
         rows.append(mark + rest[:end])
         rest = rest[end:]
     return rows
@@ -245,11 +265,12 @@ def layout(rows, cols):
 
 class Screen:
     """Trạng thái cả màn hình. Chỉ luồng vẽ dùng: `event` nhận tin từ luồng lõi, `key` nhận phím, `render` trả các dòng cần vẽ."""
-    _ORDER = ("result", "chat", "pending")
+    _ORDER = ("result", "chat", "pending", "limits")
 
     def __init__(self):
         self._panes = {"chat": Pane(follow=True, limit=MAX_CHAT), "pending": Pane(), "limits": Pane(), "result": Pane()}
         self._shown = {"pending": [], "limits": []}
+        self._waiting = 0
         self._focus = "result"
         self._editor = Editor()
         self._busy = Busy()
@@ -262,7 +283,11 @@ class Screen:
     def event(self, name, *args):
         if name in ("chat", "result"):
             self._panes[name].add(*args)
-        elif name in self._shown:
+        elif name == "pending":
+            # Một yêu cầu chiếm nhiều dòng, nên số yêu cầu đi kèm riêng.
+            lines, self._waiting = args
+            self._show(name, lines)
+        elif name == "limits":
             self._show(name, *args)
         elif name == "busy":
             self._busy.start(*args)
@@ -335,7 +360,7 @@ class Screen:
         }
         if self._changes_of is not None and self._done and self._panes["result"].seen_end and self._asked[self._changes_of] <= 0:
             self._read.add(self._changes_of)
-        left = self._pad(views["chat"], areas.top - 1) + [(self._busy.text(now, len(self._shown["pending"])), _CYAN)]
+        left = self._pad(views["chat"], areas.top - 1) + [(self._busy.text(now, self._waiting), _CYAN)]
         right = self._pad(views["pending"], areas.pending) + [None] + self._pad(views["limits"], areas.limits)
         grid = [[("┌", None), self._title("chat", "Hội thoại", areas.left), ("┬", None), self._title("pending", "Chờ duyệt", areas.right), ("┐", None)]]
         for (text, color), side in zip(left, right):
@@ -368,3 +393,304 @@ class Screen:
         if rows > 1:
             lines[-1] = "> " + self._editor.view(max(cols - 2, 2))[0]
         return [[(fit(line, cols), None)] for line in lines]
+
+# ---------- lõi gửi tin sang màn hình ----------
+
+# Đặt vào hàng đợi lệnh khi người dùng bấm Ctrl-C (tín hiệu chỉ tới luồng vẽ) hoặc khi màn hình hỏng.
+INTERRUPT = object()
+_BORDERS = 2
+_MAX_REQUEST = 100_000
+_MAX_STRAY = 2000
+
+class _Quiet(Style):
+    """Lời chào để `run` in sau khi đã trả lại terminal."""
+    def goodbye(self, out, **kwargs):
+        pass
+
+class TuiConsole(Console):
+    """`Console` gửi từng dòng sang màn hình: kết quả của lệnh đang chạy vào ô Kết quả, mọi thứ khác vào ô Hội thoại."""
+    def __init__(self, bus, gateway, log, adapters=None, turns=None, *, post):
+        super().__init__(bus, gateway, log, None, adapters, turns=turns, style=_Quiet(False))
+        self._post = post
+        self._in_command = False
+        self._closing = False
+        self._told = 0
+        self._sent = {}
+        # Các dòng lúc kết thúc phiên, để in lại ở màn hình thường.
+        self.last = []
+
+    def serve(self, lines, idle=1.0):
+        # Việc đã giao trong scenario phải hiện trước những gì nó gây ra.
+        self._publish()
+        return super().serve(lines, idle)
+
+    def handle(self, line):
+        if line is INTERRUPT:
+            self._closing = True
+            raise KeyboardInterrupt
+        self._post("command", line)
+        self._in_command = True
+        try:
+            return super().handle(line)
+        finally:
+            self._in_command = False
+            self._post("done")
+            self._publish()
+
+    def _step(self):
+        super()._step()
+        self._publish()
+
+    def _finish(self, reason, code):
+        self._closing = True
+        return super()._finish(reason, code)
+
+    def _columns(self):
+        return super()._columns() - _BORDERS
+
+    def _say(self, text, kind=None):
+        if self._closing or text.startswith("fatal "):
+            self.last.append(text)
+        self._post("result" if self._in_command else "chat", text, kind)
+
+    def _publish(self):
+        history = self._bus.history
+        for message in history[self._told:]:
+            # Kết quả của từng việc đã có dòng `* agent ...`; nội dung tệp đọc được thì quá dài để hiện ở đây.
+            if message.from_ != HARNESS_ID:
+                self._post("chat", f"{sanitize(message.from_)} → {sanitize(message.to)}  {message.type.value}  {sanitize(message.task_id)}", "title")
+                for line in message.body.split("\n"):
+                    self._post("chat", quoted(line), "quote")
+        self._told = len(history)
+        requests = [lines for action_id in self._bus.pending_approvals() if (lines := self._request(action_id))]
+        self._send("pending", [line for lines in requests for line in lines], len(requests))
+        self._send("limits", self._limits())
+
+    def _send(self, name, lines, *more):
+        if self._sent.get(name, []) != lines:
+            self._sent[name] = lines
+            self._post(name, lines, *more)
+
+    def _request(self, action_id):
+        request = self._gateway.request(action_id)
+        if request is None:
+            return []
+        return [f"{sanitize(action_id)} {sanitize(request.action)} agent={sanitize(request.agent_id)} task={sanitize(request.task_id)}",
+                "  " + render_args(request.args, _MAX_REQUEST)]
+
+    def _limits(self):
+        tokens = {task_id: (used, limit) for task_id, used, limit in self._bus.task_tokens()}
+        lines = []
+        for task_id, used, limit in self._bus.task_calls():
+            spent, most = tokens.get(task_id, (0, None))
+            lines += [f"{sanitize(task_id)}  {self._bus.task_state(task_id)}", f"  {used if limit is None else f'{used}/{limit}'} lần gọi",
+                      f"  {spent:,} token" if most is None else f"  {spent:,}/{most:,} token ({spent * 100 // most}%)"]
+        return lines
+
+class ScreenActivity(Activity):
+    """Như `Activity`, nhưng lúc agent bắt đầu thì chạy dấu chấm thay vì in một dòng."""
+    def __init__(self, post, clock=time.monotonic):
+        super().__init__(lambda text: post("chat", text), clock)
+        self._post = post
+
+    def started(self, agent_id, task_id):
+        now = self._clock()
+        self._post("busy", sanitize(agent_id), now)
+        return now
+
+    def finished(self, agent_id, started):
+        self._post("idle")
+        super().finished(agent_id, started)
+
+class Lines:
+    """Thay stdout và stderr khi màn hình đang vẽ: mỗi dòng in lạc thành một dòng sạch trong ô Hội thoại."""
+    def __init__(self, post):
+        self._post = post
+        self._rest = ""
+
+    def write(self, text):
+        *lines, self._rest = (self._rest + text).split("\n")
+        for line in lines:
+            self._post("chat", sanitize(line, _MAX_STRAY))
+        return len(text)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+# ---------- terminal ----------
+
+_WAIT_MS = 100
+_MAX_KEYS = 500
+_JOIN_SECONDS = 10
+_KEYS = {
+    "\n": "enter", "\r": "enter", curses.KEY_ENTER: "enter", "\t": "tab", "\x7f": "backspace", "\b": "backspace",
+    curses.KEY_BACKSPACE: "backspace", curses.KEY_DC: "delete", curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right",
+    curses.KEY_UP: "up", curses.KEY_DOWN: "down", curses.KEY_HOME: "home", curses.KEY_END: "end", "\x01": "home", "\x05": "end",
+    # Terminal của macOS giữ PgUp/PgDn cho riêng nó, nên có thêm Ctrl-B và Ctrl-F.
+    curses.KEY_PPAGE: "pgup", curses.KEY_NPAGE: "pgdn", "\x02": "pgup", "\x06": "pgdn",
+}
+
+def key_name(raw):
+    return _KEYS.get(raw, raw if isinstance(raw, str) else "")
+
+def usable():
+    """Có terminal thật ở cả hai đầu và terminal đó di chuyển được con trỏ không."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        curses.setupterm()
+        return curses.tigetstr("cup") is not None
+    except curses.error:
+        return False
+
+def _in_terminal(call, color):
+    """Như `curses.wrapper`, nhưng chỉ bật màu khi được phép và luôn giữ màu nền của terminal."""
+    window = curses.initscr()
+    try:
+        curses.noecho()
+        curses.cbreak()
+        window.keypad(True)
+        curses.set_escdelay(25)
+        # Hỏi tới màu khi chưa bật thì curses báo lỗi, và dòng đó sẽ không được vẽ.
+        color = color and curses.has_colors()
+        if color:
+            curses.start_color()
+            curses.use_default_colors()
+            for number in range(1, 8):
+                curses.init_pair(number, number, -1)
+        return call(window, color)
+    finally:
+        window.keypad(False)
+        curses.echo()
+        curses.nocbreak()
+        curses.endwin()
+
+def _attribute(code, color):
+    """Mã màu của `Style` đổi sang thuộc tính curses."""
+    result = 0
+    for number in map(int, re.findall(r"\d+", code or "")):
+        if number == 1:
+            result |= curses.A_BOLD
+        elif number == 2:
+            result |= curses.A_DIM
+        elif color:
+            result |= curses.color_pair(number - 30)
+    return result
+
+def _draw(window, screen, color):
+    grid, cursor = screen.render(*window.getmaxyx(), time.monotonic())
+    window.erase()
+    for y, row in enumerate(grid):
+        x = 0
+        # curses báo lỗi sau khi đã vẽ ô cuối cùng của màn hình, và khi cửa sổ vừa bị thu nhỏ: khung hình sau sẽ đúng.
+        with contextlib.suppress(curses.error):
+            for text, code in row:
+                window.addstr(y, x, text, _attribute(code, color))
+                x += cells(text)
+    with contextlib.suppress(curses.error):
+        curses.curs_set(0 if cursor is None else 1)
+    if cursor is not None:
+        with contextlib.suppress(curses.error):
+            window.move(*cursor)
+    window.refresh()
+
+def _read_keys(window):
+    """Chờ phím đầu tiên một lát, rồi lấy luôn các phím đã có sẵn (dán cả đoạn)."""
+    keys = []
+    window.timeout(_WAIT_MS)
+    with contextlib.suppress(curses.error):
+        while len(keys) < _MAX_KEYS:
+            keys.append(key_name(window.get_wch()))
+            window.timeout(0)
+    return keys
+
+class _App:
+    def __init__(self, session, events):
+        self._session = session
+        self._events = events
+        self._lines = queue.Queue()
+        self._screen = Screen()
+        self._core = threading.Thread(target=self._serve, daemon=True)
+        self._code = None
+        self.milestones = []
+        self.failure = None
+
+    def _serve(self):
+        code = 1
+        try:
+            code = self._session.serve(self._lines)
+        except Exception as exc:
+            # Chỉ tên loại lỗi: nội dung lỗi có thể chứa chữ của agent.
+            self.failure = f"error: the session failed ({type(exc).__name__})"
+        finally:
+            self._events.put(("end", code))
+
+    def _take(self):
+        while True:
+            try:
+                name, *args = self._events.get_nowait()
+            except queue.Empty:
+                return
+            if name == "end":
+                self._code = args[0]
+                continue
+            if name == "chat" and args[0].startswith("milestone "):
+                self.milestones.append(args[0])
+            self._screen.event(name, *args)
+
+    def loop(self, window, color):
+        self._core.start()
+        stopping = False
+        while True:
+            try:
+                self._take()
+                if self._code is not None:
+                    return self._code
+                _draw(window, self._screen, color)
+                for key in _read_keys(window):
+                    line = self._screen.key(key)
+                    if line is not None:
+                        # Như luồng đọc stdin của CLI: `kill` và `quit` cắt ngay lần gọi model đang chặn lõi.
+                        self._session.urgent(line)
+                        self._lines.put(line)
+            except KeyboardInterrupt:
+                if stopping:
+                    return 130
+                stopping = True
+                self._interrupt()
+
+    def _interrupt(self):
+        self._session.urgent("quit")
+        self._lines.put(INTERRUPT)
+
+    def close(self):
+        """Màn hình hỏng: vẫn để lõi khép phiên (ghi log, in neo)."""
+        self._interrupt()
+        if self._core.ident is None:
+            self._core.start()
+        self._core.join(_JOIN_SECONDS)
+        self._take()
+
+def run(session, events, out, color):
+    """Chạy phiên trong màn hình chia ô rồi trả lại terminal. Trả về mã thoát như `Console.serve`; 1 nếu giao diện hỏng."""
+    app = _App(session, events)
+    stray = Lines(lambda *event: events.put(event))
+    with contextlib.redirect_stdout(stray), contextlib.redirect_stderr(stray):
+        try:
+            code = _in_terminal(app.loop, color)
+        except KeyboardInterrupt:
+            code = 130
+            app.close()
+        except Exception as exc:
+            app.close()
+            code, app.failure = 1, f"error: the interface failed ({type(exc).__name__})"
+    style = Style(color)
+    for line in [*app.milestones, *([app.failure] if app.failure else []), *session.last]:
+        out.write(style.paint(line) + "\n")
+    out.flush()
+    if code == 0:
+        style.goodbye(out, width=shutil.get_terminal_size().columns)
+    return code

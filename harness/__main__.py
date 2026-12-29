@@ -1,5 +1,8 @@
+import contextlib
 import fcntl
+import io
 import os
+import queue
 import stat
 import sys
 import weakref
@@ -15,11 +18,13 @@ from harness.sandbox import SandboxError
 from harness.sandbox_config import load_sandbox
 from harness.schema import SchemaError
 from harness.style import Activity, WatchedGateway, WatchedTurns, style_for
+from harness.text import sanitize
+from harness import tui
 
 USAGE = (
     "usage: python -m harness verify <log> [--anchor <N>:<HASH>] [--milestones]\n"
     "       python -m harness run <policy> --scenario <file> [--log <file>] [--workspace <dir>]\n"
-    "                             [--model <agent>=<model>]... [--effort <agent>=<level>]... [--log-content] [--sandbox] [--net] [--draft | --no-draft]\n"
+    "                             [--model <agent>=<model>]... [--effort <agent>=<level>]... [--log-content] [--sandbox] [--net] [--draft | --no-draft] [--tui]\n"
     "       python -m harness sandbox-status <policy> [--workspace <dir>]\n"
     "       python -m harness sandbox-recover <policy> [--workspace <dir>] [--log <file>] [--include-unknown]\n"
     "       python -m harness rollback <policy> <checkpoint> [--workspace <dir>] [--log <file>]"
@@ -33,6 +38,7 @@ _SANDBOX = "--sandbox"
 _NET = "--net"
 _DRAFT = "--draft"  # mặc định; vẫn nhận để lệnh cũ chạy được
 _NO_DRAFT = "--no-draft"
+_TUI = "--tui"
 _OVERRIDES = {"--model": "models", "--effort": "efforts"}
 
 def _override(text, seen):
@@ -49,7 +55,7 @@ def _parse_run(argv):
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg in (_LOG_CONTENT, _SANDBOX, _NET, _DRAFT, _NO_DRAFT):
+        if arg in (_LOG_CONTENT, _SANDBOX, _NET, _DRAFT, _NO_DRAFT, _TUI):
             if arg in options:
                 return None
             options[arg] = True
@@ -388,23 +394,49 @@ def _build(policy_path, options, overrides, watch=None):
             bus.set_task_hop_limit(task.task_id, task.max_hop)
     return bus, gateway, log, adapters, turns
 
+def _start(parsed, watch):
+    """Như `_build`, nhưng báo lỗi cấu hình ra stderr và trả `None`."""
+    try:
+        return _build(*parsed, watch=watch)
+    except (PolicyError, ScenarioError, AuditLogError, GatewayError, ApprovalError, BusError, SchemaError, AdapterError,
+            SandboxError) as exc:
+        # Chỉ in mã lỗi: các lỗi này không chép nội dung file hay nội dung agent.
+        print(exc, file=sys.stderr)
+    except OSError:
+        print("error: cannot open the log file", file=sys.stderr)
+    return None
+
+def _run_tui(parsed):
+    if not tui.usable():
+        print("error: --tui needs a terminal", file=sys.stderr)
+        return 2
+    events, notes = queue.Queue(), io.StringIO()
+    def post(*event):
+        events.put(event)
+    # Màn hình sắp che hết những gì đã in: giữ lại để hiện trong ô Hội thoại.
+    with contextlib.redirect_stderr(notes):
+        built = _start(parsed, tui.ScreenActivity(post))
+    if built is None:
+        print(notes.getvalue(), end="", file=sys.stderr)
+        return 2
+    for line in notes.getvalue().splitlines():
+        post("chat", sanitize(line, 2000))
+    bus, gateway, log, adapters, turns = built
+    console = tui.TuiConsole(bus, gateway, log, adapters, turns, post=post)
+    return tui.run(console, events, sys.stdout, color=not os.environ.get("NO_COLOR"))
+
 def _run(argv):
     parsed = _parse_run(argv)
     if parsed is None:
         print(USAGE, file=sys.stderr)
         return 2
+    if _TUI in parsed[1]:
+        return _run_tui(parsed)
     style = style_for(sys.stdout, os.environ)
-    watch = None if style is None else Activity(lambda text: print(style.paint(text), flush=True))
-    try:
-        bus, gateway, log, adapters, turns = _build(*parsed, watch=watch)
-    except (PolicyError, ScenarioError, AuditLogError, GatewayError, ApprovalError, BusError, SchemaError, AdapterError,
-            SandboxError) as exc:
-        # Chỉ in mã lỗi: các lỗi này không chép nội dung file hay nội dung agent.
-        print(exc, file=sys.stderr)
+    built = _start(parsed, None if style is None else Activity(lambda text: print(style.paint(text), flush=True)))
+    if built is None:
         return 2
-    except OSError:
-        print("error: cannot open the log file", file=sys.stderr)
-        return 2
+    bus, gateway, log, adapters, turns = built
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(errors="replace")
     console = Console(bus, gateway, log, sys.stdout, adapters, turns=turns, style=style)

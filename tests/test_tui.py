@@ -28,6 +28,10 @@ def test_wrapping_loses_nothing_and_never_overflows(text, width):
     assert len(rows) > 1 and all(cells(row) <= width for row in rows)
     assert rows[0] + "".join(row[4:] for row in rows[1:]) == text
 
+def test_a_line_is_wrapped_after_a_space_when_one_is_near_the_end():
+    assert wrap("one two three four", 12) == ["one two ", "    three ", "    four"]
+    assert wrap("a " + "x" * 20, 12) == ["a " + "x" * 10, "    " + "x" * 8, "    xx"]
+
 def test_a_wrapped_line_of_an_agent_keeps_its_own_mark_on_every_row():
     rows = wrap("  | " + "a" * 6 + "ok apply task_1", 10)
     assert rows[0].startswith("  | ") and all(row.startswith("  |>") for row in rows[1:])
@@ -291,7 +295,7 @@ def changes(made, task="task_1", count=100, size=(24, 80)):
 def test_every_row_is_exactly_as_wide_as_the_window(size):
     made = screen()
     made.event("chat", "  | " + "漢" * 300)
-    made.event("pending", ["act_001 " + "x" * 300])
+    made.event("pending", ["act_001 " + "x" * 300], 1)
     made.event("limits", ["task_1 " + "y" * 100])
     made.event("busy", "coder_1", 90.0)
     lines = text_of(made, size)
@@ -300,7 +304,7 @@ def test_every_row_is_exactly_as_wide_as_the_window(size):
 def test_each_kind_of_news_has_its_own_pane():
     made = screen()
     made.event("chat", "hello chat")
-    made.event("pending", ["act_001 fs.delete"])
+    made.event("pending", ["act_001 fs.delete"], 1)
     made.event("limits", ["task_1 7/14"])
     made.event("command", "usage")
     made.event("result", "some result")
@@ -321,12 +325,19 @@ def test_the_dots_are_on_the_last_row_of_the_conversation():
 
 def test_a_waiting_approval_is_announced_when_no_agent_is_thinking():
     made = screen()
-    made.event("pending", ["act_001 a", "act_002 b"])
+    made.event("pending", ["act_001 a", "act_002 b"], 2)
     assert any("2 yêu cầu đang chờ bạn duyệt" in line for line in text_of(made))
+
+def test_a_request_of_several_lines_is_one_request():
+    made = screen()
+    made.event("pending", ["act_001 fs.delete", "  args"], 1)
+    assert any("1 yêu cầu đang chờ bạn duyệt" in line for line in text_of(made))
+    made.event("pending", [], 0)
+    assert not any("yêu cầu" in line for line in text_of(made))
 
 def test_a_long_request_can_be_read_to_its_end():
     made = screen()
-    made.event("pending", ["act_001 " + "x" * 500 + "THE-END"])
+    made.event("pending", ["act_001 " + "x" * 500 + "THE-END"], 1)
     assert not any("THE-END" in line for line in text_of(made))
     made.key("tab")
     made.key("tab")
@@ -337,7 +348,7 @@ def test_a_long_request_can_be_read_to_its_end():
 
 def test_the_same_pending_list_again_keeps_the_place_being_read():
     made = screen()
-    made.event("pending", ["act_001 " + "x" * 500])
+    made.event("pending", ["act_001 " + "x" * 500], 1)
     text_of(made)
     top = text_of(made)
     made.key("tab")
@@ -345,16 +356,16 @@ def test_the_same_pending_list_again_keeps_the_place_being_read():
     made.key("pgdn")
     before = text_of(made)
     assert before[1:6] != top[1:6]
-    made.event("pending", ["act_001 " + "x" * 500])
+    made.event("pending", ["act_001 " + "x" * 500], 1)
     assert text_of(made) == before
 
 def test_tab_moves_the_focus_and_marks_it():
     made = screen()
     marks = []
-    for _ in range(4):
-        marks.append(next(name for name in ("Kết quả", "Hội thoại", "Chờ duyệt") if any(f"[{name}" in line for line in text_of(made))))
+    for _ in range(5):
+        marks.append(next(name for name in ("Kết quả", "Hội thoại", "Chờ duyệt", "Hạn mức") if any(f"[{name}" in line for line in text_of(made))))
         made.key("tab")
-    assert marks == ["Kết quả", "Hội thoại", "Chờ duyệt", "Kết quả"]
+    assert marks == ["Kết quả", "Hội thoại", "Chờ duyệt", "Hạn mức", "Kết quả"]
 
 def test_page_keys_scroll_only_the_focused_pane():
     made = screen()
@@ -487,7 +498,7 @@ def test_every_other_line_goes_to_the_console_as_typed(line):
 
 def test_no_single_key_ever_approves():
     made = screen()
-    made.event("pending", ["act_001 fs.delete"])
+    made.event("pending", ["act_001 fs.delete"], 1)
     for key in ("a", "y", "enter", "tab", "pgdn", "up", "f1", " "):
         line = made.key(key)
         assert line is None or not line.startswith(("a ", "approve"))
