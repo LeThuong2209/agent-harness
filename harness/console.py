@@ -17,7 +17,7 @@ import yaml
 from harness.approvals import ApprovalError
 from harness.auditlog import AuditLogError
 from harness.checkpoint import CheckpointError
-from harness.bus import ALL_ID, HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_HOPS, MAX_TASK_SECONDS
+from harness.bus import ALL_ID, HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_HOPS, MAX_TASK_SECONDS, MAX_TASK_TOKENS
 from harness.gateway import GatewayError
 from harness.llm import DEFAULT_MAX_CALLS, DEFAULT_TIMEOUT, EFFORTS, AdapterError, LlmAdapter, check_effort, check_model
 from harness.mock import MockAgent
@@ -59,6 +59,7 @@ _COMMANDS = {
     "killtask": (("id",), "killtask <task>: hủy hẳn task (agent vẫn chạy các task khác)"),
     "extend": (("id", "count"), "extend <task> <giây>: gia hạn thời gian cho task đã hết giờ"),
     "raise-calls": (("id", "count"), "raise-calls <task> <n>: cho task đã hết số lần gọi agent chạy tiếp thêm n lần"),
+    "raise-tokens": (("id", "count"), "raise-tokens <task> <n>: cho task đã hết token chạy tiếp thêm n token"),
     "resume-task": (("id", "count"), "resume-task <task> <n>: nới giới hạn hop thêm n"),
     "raise-budget": (("role", "id", "count"), "raise-budget <role> <task> <n>: nới ngân sách tool thêm n"),
     "changes": (("id",), "changes <task>: xem mọi thay đổi trong bản nháp của task và hash để áp dụng"),
@@ -72,7 +73,7 @@ _COMMANDS = {
     "state": (("id",), "state <task>: trạng thái task"),
     "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: xem hoặc đổi model của agent (từ lần gọi kế tiếp)"),
     "models": ((), "models: liệt kê model có thể chọn của từng agent"),
-    "usage": ((), "usage: số lần gọi và cài đặt model của từng agent, số lần gọi của từng task"),
+    "usage": ((), "usage: số lần gọi và cài đặt model của từng agent, số lần gọi và số token của từng task"),
     "task": (("id", "id", "text"), "task <agent> <task> <nội dung>: giao việc cho agent (tin nhắn của chủ dự án, type task)"),
     "say": (("id", "id", "text"), "say <agent> <task> <nội dung>: nhắn thêm cho agent trong task (type question)"),
     "help": ((), "help: danh sách lệnh"),
@@ -169,6 +170,8 @@ class TaskSpec:
     time_limit: int | None = None
     max_calls: int | None = None
     max_hop: int | None = None
+    # Trần tổng số token (vào cộng ra) của mọi agent trong task; None là không giới hạn.
+    max_tokens: int | None = None
 
 @dataclass(frozen=True)
 class Scenario:
@@ -255,7 +258,7 @@ def _agent(value, path):
     return AgentSpec(agent_id, role, raw["kind"], [], parse(raw.get("options"), f"{path}.options"))
 
 def _task(value, path, agent_ids):
-    raw = _mapping(value, path, {"to", "task_id", "body", "time_limit", "max_calls", "max_hop"}, {"to", "task_id", "body"})
+    raw = _mapping(value, path, {"to", "task_id", "body", "time_limit", "max_calls", "max_hop", "max_tokens"}, {"to", "task_id", "body"})
     to = _ident(raw["to"], f"{path}.to")
     if to not in agent_ids:
         _invalid(f"{path}.to", "unknown agent")
@@ -271,7 +274,10 @@ def _task(value, path, agent_ids):
     hops = raw.get("max_hop")
     if "max_hop" in raw and not (type(hops) is int and 1 <= hops <= MAX_TASK_HOPS):
         _invalid(f"{path}.max_hop", "expected a whole number from 1 to 100")
-    return TaskSpec(to, _ident(raw["task_id"], f"{path}.task_id"), body, limit, calls, hops)
+    tokens = raw.get("max_tokens")
+    if "max_tokens" in raw and not (type(tokens) is int and 1 <= tokens <= MAX_TASK_TOKENS):
+        _invalid(f"{path}.max_tokens", "expected a whole number from 1 to 100000000")
+    return TaskSpec(to, _ident(raw["task_id"], f"{path}.task_id"), body, limit, calls, hops, tokens)
 
 def _parse_scenario(data):
     root = _mapping(data, "scenario", {"version", "agents", "tasks"}, {"version", "agents"})
@@ -296,6 +302,8 @@ def _parse_scenario(data):
             _invalid("scenario.tasks", "entries of one task must have the same max_calls")
         if first.max_hop != task.max_hop:
             _invalid("scenario.tasks", "entries of one task must have the same max_hop")
+        if first.max_tokens != task.max_tokens:
+            _invalid("scenario.tasks", "entries of one task must have the same max_tokens")
     return Scenario(agents, tasks)
 
 def load_scenario(path):
@@ -556,6 +564,9 @@ class Console:
         for task_id, used, limit in self._bus.take_call_stops():
             task = sanitize(task_id)
             self._say(f"task {task} stopped: {used}/{limit} calls used; raise-calls {task} <n> continues it")
+        for task_id, used, limit in self._bus.take_token_stops():
+            task = sanitize(task_id)
+            self._say(f"task {task} stopped: {used}/{limit} tokens used; raise-tokens {task} <n> continues it")
         for task_id, limit in self._bus.take_time_stops():
             task = sanitize(task_id)
             self._say(f"task {task} stopped: time limit of {limit}s reached; extend {task} <seconds> continues it")
@@ -635,6 +646,9 @@ class Console:
         elif name == "raise-calls":
             total = bus.raise_task_calls(args[0], args[1], HUMAN_ID)
             self._say(f"ok raise-calls {args[0]} total={total}")
+        elif name == "raise-tokens":
+            total = bus.raise_task_tokens(args[0], args[1], HUMAN_ID)
+            self._say(f"ok raise-tokens {args[0]} total={total}")
         elif name == "resume-task":
             bus.resume_task(args[0], args[1])
             self._say(f"ok resume-task {args[0]} {args[1]}")
@@ -779,6 +793,8 @@ class Console:
             self._say("no model adapters")
         for task_id, used, limit in self._bus.task_calls():
             self._say(f"task {sanitize(task_id)} calls={used}/{'-' if limit is None else limit}")
+        for task_id, used, limit in self._bus.task_tokens():
+            self._say(f"task {sanitize(task_id)} tokens={used}/{'-' if limit is None else limit}")
 
     def _pending(self):
         shown = 0

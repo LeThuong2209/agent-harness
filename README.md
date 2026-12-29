@@ -189,7 +189,7 @@ chmod 600 harness-demo/scenario.yaml
 python -m harness run policy/team.yaml --scenario harness-demo/scenario.yaml --workspace harness-demo --log harness-demo/audit/run.log
 ```
 
-Đợi dòng `report task_1 ...` rồi gõ `changes task_1`, `apply task_1 <hash vừa in>`, `quit`. Gõ `help` để xem mọi lệnh. Khi console in `approval needed: act_...`, trả lời bằng `approve <id>` hoặc `deny <id>`; agent đó chờ tới lúc bạn trả lời. Mỗi task đặt được `max_calls` (số lần gọi agent), `time_limit` (giây) và `max_hop` (số lượt chuyển tin, mặc định 10; nhóm bốn agent nên để 20). Dùng model thật thì đổi `kind: mock` thành `ollama`, `claude-cli` hoặc `codex-cli` kèm `options` (`model`; hai CLI cần thêm `effort`); lần gọi model sẽ tính vào hạn mức của bạn. Xong thì xóa `harness-demo/`.
+Đợi dòng `report task_1 ...` rồi gõ `changes task_1`, `apply task_1 <hash vừa in>`, `quit`. Gõ `help` để xem mọi lệnh. Khi console in `approval needed: act_...`, trả lời bằng `approve <id>` hoặc `deny <id>`; agent đó chờ tới lúc bạn trả lời. Mỗi task đặt được `max_calls` (số lần gọi agent), `max_tokens` (tổng token vào và ra của mọi agent), `time_limit` (giây) và `max_hop` (số lượt chuyển tin, mặc định 10; nhóm bốn agent nên để 20). Dùng model thật thì đổi `kind: mock` thành `ollama`, `claude-cli` hoặc `codex-cli` kèm `options` (`model`; hai CLI cần thêm `effort`); lần gọi model sẽ tính vào hạn mức của bạn. Xong thì xóa `harness-demo/`.
 
 Hai cờ bật hành động thật: `--sandbox` cho `shell.run` chạy trong Docker (cần `sandbox.yaml` cạnh file policy), `--net` cho `net.fetch` tải trang web (trong `policy/team.yaml` chỉ Doc Reader có quyền, chỉ với `docs.python.org`).
 

@@ -28,3 +28,7 @@ class AgentAdapter(ABC):
     def receive_many(self, messages, context):
         """Nhận nhiều tin kết quả của cùng một task trong một lần. Bus chỉ gọi khi `batch_chars` > 0."""
         raise NotImplementedError
+
+    def take_tokens(self):
+        """Số token của lần gọi vừa xong; mỗi lần gọi chỉ trả một lần. Agent không gọi model thì là 0."""
+        return 0

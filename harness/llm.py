@@ -291,6 +291,7 @@ class LlmAdapter(AgentAdapter):
         self._call_cancel = None
         self._turn_lock = threading.Lock()
         self._calls = 0
+        self._spent = 0
         self._failures = 0
         self._opened_at = None
 
@@ -383,12 +384,19 @@ class LlmAdapter(AgentAdapter):
         duration = int(round((self._clock() - started) * 1000))
         if error is None or error.code != "cancelled":
             self._outcome(error is None)
+        output_chars = len(reply) if isinstance(reply, str) else 0
+        # Không có số token (lần gọi lỗi, bị hủy, Ollama) thì ước lượng: mỗi ký tự là một token. Có thể thiếu, vì CLI tự thêm lời nhắc riêng.
+        self._spent = (prompt_chars if tokens[0] is None else tokens[0]) + (output_chars if tokens[1] is None else tokens[1])
         self._record(context, called=True, ok=error is None, code=None if error is None else error.code, duration=duration,
-                     prompt=prompt_chars, output=len(reply) if isinstance(reply, str) else 0, tokens=tokens)
+                     prompt=prompt_chars, output=output_chars, tokens=tokens)
         if error is not None:
             raise error
         self._history.add(context.task_id, user, reply)
         return outputs
+
+    def take_tokens(self):
+        spent, self._spent = self._spent, 0
+        return spent
 
     def _finish_call(self, finished):
         with self._turn_lock:

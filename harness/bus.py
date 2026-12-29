@@ -44,6 +44,10 @@ MAX_TASK_SECONDS = 86400
 _CALLS = "calls"
 # Trần cứng của tổng số lần gọi một task, tính cả các lần nới.
 MAX_TASK_CALLS = 100_000
+# Hết số token của task (3.60): `raise_task_tokens` gỡ.
+_TOKENS = "tokens"
+# Trần cứng của tổng số token một task, tính cả các lần nới.
+MAX_TASK_TOKENS = 100_000_000
 MAX_TASK_HOPS = 100
 # Action Lead dùng để kết thúc task (Giai đoạn 4, bước 4A); role khác gửi thì chỉ được ghi lại.
 _FINISH = "task.report"
@@ -192,6 +196,9 @@ def _valid_seconds(value):
 def _valid_calls(value):
     return _is_int(value) and 1 <= value <= MAX_TASK_CALLS
 
+def _valid_tokens(value):
+    return _is_int(value) and 1 <= value <= MAX_TASK_TOKENS
+
 class _Registered:
     def __init__(self, role, adapter):
         self.role = role
@@ -252,10 +259,13 @@ class Bus:
         self._call_limits = {}
         self._calls_used = Counter()
         self._call_stops = []
+        self._token_limits = {}
+        self._tokens_used = Counter()
         self._hop_stops = []
         # Task đã dừng mà chưa báo, theo thứ tự dừng; giữ tới khi báo được (xem `_take_stops`).
         self._time_stops = {}
         self._tool_stops = {}
+        self._token_stops = {}
         self._turn = None
 
     @property
@@ -356,6 +366,10 @@ class Bus:
             if self._out_of_calls(message.task_id):
                 self._held.append(message)
                 self._stop_for_calls(message.task_id)
+                continue
+            if self._out_of_tokens(message.task_id):
+                self._held.append(message)
+                self._stop_for_tokens(message.task_id)
                 continue
             steps += 1
             messages = [message, *self._take_results(message)]
@@ -582,6 +596,46 @@ class Bus:
         """`(task_id, số lần đã gọi, trần hoặc None)` của mọi task, đã sắp xếp. Chỉ đọc."""
         return [(task_id, self._calls_used[task_id], self._call_limits.get(task_id)) for task_id in sorted(self._tasks)]
 
+    def set_task_token_limit(self, task_id, limit):
+        """Đặt trần tổng số token (vào cộng ra) của mọi agent trong một task, tính cả phần đã dùng."""
+        if task_id not in self._tasks:
+            raise BusError("unknown_task", "task is not known")
+        if task_id in self._killed_tasks:
+            raise BusError("task_killed", "task was killed")
+        if not _valid_tokens(limit):
+            raise BusError("bad_config", "limit must be an integer from 1 to 100000000")
+        if self._paused_for(task_id, _TOKENS):
+            raise BusError("bad_state", "task is paused for tokens")
+        self._token_limits[task_id] = limit
+        # Khóa log không được chứa chữ "token": audit log sẽ che giá trị.
+        self._log.append("control", {"command": "set_task_token_limit", "task_id": task_id, "limit": limit})
+
+    def raise_task_tokens(self, task_id, extra, by):
+        """Chủ dự án cho một task đã hết token chạy tiếp. Trần mới là số đã dùng cộng `extra`; trả về trần mới."""
+        if by != HUMAN_ID:
+            raise BusError("bad_approver", "only the project owner may raise the tokens of a task")
+        if task_id not in self._tasks:
+            raise BusError("unknown_task", "task is not known")
+        if task_id in self._killed_tasks:
+            raise BusError("task_killed", "task was killed")
+        if not _is_int(extra) or extra < 1:
+            raise BusError("bad_extra", "extra must be an integer >= 1")
+        if not self._paused_for(task_id, _TOKENS):
+            raise BusError("bad_state", "task is not paused for tokens")
+        # Lần gọi cuối thường vượt trần cũ, nên cộng từ số đã dùng: nới xong thì chắc chắn gọi được tiếp.
+        total = self._tokens_used[task_id] + extra
+        if not _valid_tokens(total):
+            raise BusError("bad_config", "the total tokens of a task cannot exceed 100000000")
+        self._token_limits[task_id] = total
+        self._unpause_task(task_id, _TOKENS)
+        self._log.append("control", {"command": "raise_tokens", "task_id": task_id, "extra": extra, "total": total, "by": by})
+        self._release()
+        return total
+
+    def task_tokens(self):
+        """`(task_id, số token đã dùng, trần hoặc None)` của mọi task, đã sắp xếp. Chỉ đọc."""
+        return [(task_id, self._tokens_used[task_id], self._token_limits.get(task_id)) for task_id in sorted(self._tasks)]
+
     def _take_stops(self, stops, reason):
         """Lấy các lần dừng còn hiệu lực. Bỏ task đã hủy hoặc đã được gỡ; task đã báo cáo thì giữ lại, chờ chủ dự án mở lại."""
         taken = []
@@ -599,6 +653,10 @@ class Bus:
     def take_tool_stops(self):
         """Các lần dừng vì hết ngân sách tool chưa báo: `(task_id, role, đã dùng, trần)`. Mỗi lần dừng chỉ trả một lần."""
         return [(task_id, *stop) for task_id, stop in self._take_stops(self._tool_stops, _TOOL)]
+
+    def take_token_stops(self):
+        """Các lần dừng vì hết token chưa báo: `(task_id, đã dùng, trần)`. Mỗi lần dừng chỉ trả một lần."""
+        return [(task_id, *stop) for task_id, stop in self._take_stops(self._token_stops, _TOKENS)]
 
     def take_hop_stops(self):
         """Các lần dừng vì vượt hop chưa báo cho chủ dự án: `(task_id, hop, trần)`. Mỗi lần chỉ trả về một lần."""
@@ -706,6 +764,27 @@ class Bus:
         used, limit = self._calls_used[task_id], self._call_limits[task_id]
         self._call_stops.append((task_id, used, limit))
         self._alert("call_limit_exceeded", task_id=task_id, used=used, limit=limit)
+
+    def _out_of_tokens(self, task_id):
+        limit = self._token_limits.get(task_id)
+        return limit is not None and self._tokens_used[task_id] >= limit
+
+    def _stop_for_tokens(self, task_id):
+        self._pause_task(task_id, _TOKENS)
+        used, limit = self._tokens_used[task_id], self._token_limits[task_id]
+        self._token_stops[task_id] = (used, limit)
+        self._alert("token_limit_exceeded", task_id=task_id, used=used, limit=limit)
+
+    def _add_tokens(self, agent_id, task_id):
+        """Cộng số token của lần gọi vừa xong, kể cả lần gọi lỗi. Adapter báo số sai thì cảnh báo và không cộng."""
+        try:
+            count = self._agents[agent_id].adapter.take_tokens()
+            if not _is_int(count) or count < 0:
+                raise ValueError("take_tokens must return an integer >= 0")
+        except Exception as exc:
+            self._alert("adapter_error", agent=agent_id, task_id=task_id, error_type=type(exc).__name__)
+            return
+        self._tokens_used[task_id] += count
 
     def _paused_for(self, task_id, reason):
         return reason in self._pause_reasons.get(task_id, ())
@@ -840,6 +919,8 @@ class Bus:
             else:
                 self._alert("adapter_error", agent=agent_id, task_id=task_id, error_type=type(exc).__name__)
             return
+        finally:
+            self._add_tokens(agent_id, task_id)
         if not isinstance(outputs, list):
             self._alert("bad_output", agent=agent_id, task_id=task_id,
                         output_type=type(outputs).__name__)
