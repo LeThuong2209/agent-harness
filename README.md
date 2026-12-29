@@ -23,7 +23,7 @@ That is the whole installation: `uv` brings its own Python 3.13, keeps everythin
 
 **Before you start, you need:**
 
-- macOS. Linux should work but has not been tested. Windows is not supported.
+- macOS or Linux. On Windows, use WSL2 (see [Windows](#windows) below).
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), for example `brew install uv`.
 - Access to this repository. It is private: ask the owner for an invitation, then run `gh auth login` and `gh auth setup-git` once.
 - [Claude Code](https://code.claude.com/docs) and/or the [Codex CLI](https://github.com/openai/codex), installed and signed in **with your own account**. With both, Codex leads and Claude writes; with only one, it plays both parts. Last tested with Claude Code 2.1.358 and Codex 0.180.0.
@@ -34,6 +34,17 @@ If your shell cannot find `harness`, run `uv tool update-shell` and open a new t
 | --- | --- |
 | Update | `uv tool upgrade agent-harness` |
 | Remove | `uv tool uninstall agent-harness` |
+
+### Windows
+
+The harness runs inside [WSL2](https://learn.microsoft.com/windows/wsl/install), the Linux that ships with Windows. It does not run in PowerShell or the Command Prompt.
+
+1. In PowerShell as administrator: `wsl --install`, then restart and open Ubuntu.
+2. **Inside Ubuntu**, install `uv`, `gh`, and Claude Code and/or Codex, and sign in to them there. A copy installed on the Windows side does not count: `which claude codex` must not show a path under `/mnt/c`.
+3. Install the harness with the same `uv tool install` command as above.
+4. Keep your projects in the Linux home folder, such as `~/code/my-app`, not under `/mnt/c`. Files there usually look writable by everyone, and the harness then stops with `project_unsafe`.
+
+The test suite passes on Linux, but WSL2 itself has not been tried yet. If something breaks there, please report it.
 
 ## Quick start
 
@@ -118,6 +129,8 @@ By default no command really runs. For Python projects, agents can run `pytest` 
    programs: {pytest: /usr/local/bin/pytest}
    # Only if Docker cannot be reached (common with Docker Desktop):
    # docker_host: unix:///Users/<you>/.docker/run/docker.sock
+   # On Linux and WSL2, where Docker is usually installed here:
+   # docker: /usr/bin/docker
    ```
 4. Start with `harness --sandbox`
 

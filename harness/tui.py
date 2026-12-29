@@ -8,6 +8,7 @@ Chữ đưa vào đã được console làm sạch. Dòng dài thì xuống dòn
 """
 import contextlib
 import curses
+import locale
 import queue
 import re
 import shutil
@@ -803,12 +804,21 @@ class _App:
         self._core.join(_JOIN_SECONDS)
         self._take()
 
+def _use_utf8():
+    """curses bỏ mất chữ có dấu khi locale không phải UTF-8 (thiếu locale, `LC_ALL=C`): đổi sang một locale UTF-8 có trên máy."""
+    for name in ("C.UTF-8", "UTF-8", "en_US.UTF-8"):
+        if locale.nl_langinfo(locale.CODESET).upper() == "UTF-8":
+            return
+        with contextlib.suppress(locale.Error):
+            locale.setlocale(locale.LC_CTYPE, name)
+
 def run(session, events, out, color):
     """Chạy phiên trong màn hình chia ô rồi trả lại terminal. Trả về mã thoát như `Console.serve`; 1 nếu giao diện hỏng."""
     app = _App(session, events)
     stray = Lines(lambda *event: events.put(event))
     with contextlib.redirect_stdout(stray), contextlib.redirect_stderr(stray):
         try:
+            _use_utf8()
             code = _in_terminal(app.loop, color)
         except KeyboardInterrupt:
             code = 130

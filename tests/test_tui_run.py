@@ -619,6 +619,14 @@ def test_no_color_turns_the_colors_off(env, terminal):
     assert window.close() == 0
     assert not re.search(r"\x1b\[(\d+;)*3[1-7]m", window.text())
 
+@pytest.mark.parametrize("name", ["C", "xx_XX.UTF-8"])
+def test_accents_survive_a_locale_without_utf8(env, terminal, name):
+    # Linux tối giản, WSL hay SSH từ máy khác: locale được yêu cầu không có trên máy thì hệ thống rơi về ASCII.
+    window = terminal(env, LC_ALL=name)
+    window.wait("next: /approve act_001", "1 yêu cầu đang chờ bạn duyệt")
+    window.type("/quit\r")
+    assert window.close() == 0
+
 def test_a_terminal_without_colors_shows_every_line(env, terminal):
     window = terminal(env, TERM="xterm-mono")
     window.wait("next: /approve act_001", "1 yêu cầu đang chờ bạn duyệt")
