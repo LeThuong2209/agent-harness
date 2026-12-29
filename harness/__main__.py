@@ -14,6 +14,7 @@ from harness.policy import PolicyError, load_policy
 from harness.sandbox import SandboxError
 from harness.sandbox_config import load_sandbox
 from harness.schema import SchemaError
+from harness.style import Activity, WatchedGateway, WatchedTurns, style_for
 
 USAGE = (
     "usage: python -m harness verify <log> [--anchor <N>:<HASH>] [--milestones]\n"
@@ -335,8 +336,11 @@ def _announce(gateway):
     if left.checkpoints:
         print(f"warning: unfinished checkpoints: {', '.join(left.checkpoints)}; apply is blocked, use rollback <checkpoint>", file=sys.stderr)
 
-def _build(policy_path, options, overrides):
-    """Dựng log, gateway, bus và đăng ký agent theo scenario. Lỗi cấu hình ném ra cho `_run` báo."""
+def _build(policy_path, options, overrides, watch=None):
+    """Dựng log, gateway, bus và đăng ký agent theo scenario. Lỗi cấu hình ném ra cho `_run` báo.
+
+    `watch` (`Activity`): báo từng việc của agent ra màn hình; không có thì dùng đúng các lớp gốc.
+    """
     policy = load_policy(policy_path)
     scenario = load_scenario(options["--scenario"])
     workspace = options.get("--workspace", ".")
@@ -357,9 +361,13 @@ def _build(policy_path, options, overrides):
     if fetcher is not None:
         print("note: network on, net.fetch downloads https pages for the roles that have it", file=sys.stderr)
     log = _open_log(options.get("--log", DEFAULT_LOG))
-    gateway = ToolGateway(policy, workspace, ApprovalQueue(log, workspace), log, sandbox=sandbox, drafts=drafts, fetcher=fetcher)
+    settings = {"sandbox": sandbox, "drafts": drafts, "fetcher": fetcher}
+    queue = ApprovalQueue(log, workspace)
+    if watch is None:
+        gateway, turns = ToolGateway(policy, workspace, queue, log, **settings), TurnCancels()
+    else:
+        gateway, turns = WatchedGateway(policy, workspace, queue, log, watch=watch, **settings), WatchedTurns(watch)
     _announce(gateway)
-    turns = TurnCancels()
     bus = Bus(log, gateway=gateway, log_content=_LOG_CONTENT in options, turns=turns)
     adapters = {}
     for spec in scenario.agents:
@@ -385,8 +393,10 @@ def _run(argv):
     if parsed is None:
         print(USAGE, file=sys.stderr)
         return 2
+    style = style_for(sys.stdout, os.environ)
+    watch = None if style is None else Activity(lambda text: print(style.paint(text), flush=True))
     try:
-        bus, gateway, log, adapters, turns = _build(*parsed)
+        bus, gateway, log, adapters, turns = _build(*parsed, watch=watch)
     except (PolicyError, ScenarioError, AuditLogError, GatewayError, ApprovalError, BusError, SchemaError, AdapterError,
             SandboxError) as exc:
         # Chỉ in mã lỗi: các lỗi này không chép nội dung file hay nội dung agent.
@@ -397,7 +407,7 @@ def _run(argv):
         return 2
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(errors="replace")
-    console = Console(bus, gateway, log, sys.stdout, adapters, turns=turns)
+    console = Console(bus, gateway, log, sys.stdout, adapters, turns=turns, style=style)
     return console.serve(start_reader(sys.stdin, console.urgent))
 
 def main(argv):

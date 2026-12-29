@@ -61,7 +61,7 @@ def test_a_file_at_the_limit_is_shown_in_full():
 
 # ---------- lệnh ----------
 
-@pytest.mark.parametrize("line", ["changes", "changes a b", "apply task_1", "apply task_1 abc", f"apply task_1 {HASH.upper()}",
+@pytest.mark.parametrize("line", ["changes", "changes a b", "apply", "apply task_1 abc", f"apply task_1 {HASH.upper()}",
                                   f"apply task_1 {HASH}a", f"apply task_1 {HASH} x", "discard", "discard a b", "discard a/b"])
 def test_wrong_arguments_are_refused(line):
     with pytest.raises(ConsoleError) as caught:

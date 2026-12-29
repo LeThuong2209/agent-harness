@@ -29,6 +29,7 @@ from harness.policy import _StrictLoader
 from harness.roles import Role
 from harness.schema import MAX_BODY_CHARS, MessageType
 from harness.review import exact, is_escaped, is_test, quoted, render
+from harness.style import table
 from harness.text import MAX_SHOW, sanitize
 
 MAX_LINE = 200
@@ -63,7 +64,7 @@ _COMMANDS = {
     "resume-task": (("id", "count"), "resume-task <task> <n>: nới giới hạn hop thêm n"),
     "raise-budget": (("role", "id", "count"), "raise-budget <role> <task> <n>: nới ngân sách tool thêm n"),
     "changes": (("id",), "changes <task>: xem mọi thay đổi trong bản nháp của task và hash để áp dụng"),
-    "apply": (("id", "hash"), "apply <task> <hash>: đưa đúng bản vừa xem vào workspace chính, một lần"),
+    "apply": (("id", "hash?"), "apply <task> [<hash>]: đưa đúng bản vừa xem vào workspace chính, một lần"),
     "discard": (("id",), "discard <task>: xóa bản nháp của task (hoặc bản nháp cùng tên của phiên cũ)"),
     "checkpoints": ((), "checkpoints: các lần đã áp dụng, trạng thái và dung lượng"),
     "rollback": (("id",), "rollback <checkpoint>: đưa các tệp của lần áp dụng đó về bản cũ"),
@@ -79,6 +80,16 @@ _COMMANDS = {
     "help": ((), "help: danh sách lệnh"),
     "quit": ((), "quit: dừng ngay"),
 }
+_SHORT = {"a": "approve", "d": "deny", "c": "changes", "u": "usage", "p": "pending"}
+_GROUPS = (
+    ("Duyệt", ("pending", "approve", "approve-rest", "deny", "deny-pause")),
+    ("Thay đổi", ("changes", "apply", "discard", "checkpoints", "rollback", "rollback-task", "drop-checkpoint")),
+    ("Giao việc và xem", ("task", "say", "state", "usage")),
+    ("Dừng và chạy lại", ("pause", "resume", "kill", "killtask")),
+    ("Nới giới hạn", ("raise-calls", "raise-tokens", "resume-task", "extend", "raise-budget")),
+    ("Model", ("model", "models")),
+    ("Khác", ("help", "quit")),
+)
 
 class _Eof:
     def __repr__(self):
@@ -114,7 +125,8 @@ def parse_command(line):
     tokens = line.split()
     if not tokens:
         return None
-    spec = _COMMANDS.get(tokens[0])
+    name = _SHORT.get(tokens[0], tokens[0])
+    spec = _COMMANDS.get(name)
     if spec is None:
         raise ConsoleError("unknown_command", "unknown command")
     kinds = spec[0]
@@ -125,7 +137,7 @@ def parse_command(line):
     if not required <= len(tokens) - 1 <= len(kinds):
         raise ConsoleError("bad_arguments", "wrong number of arguments")
     args = tuple(_argument(kind.rstrip("?"), token, i) for i, (kind, token) in enumerate(zip(kinds, tokens[1:]), start=1))
-    return Command(tokens[0], args)
+    return Command(name, args)
 
 def _argument(kind, token, position):
     if kind == "id" and _IDENT.fullmatch(token):
@@ -437,13 +449,17 @@ def kept_lines(folders):
     return [f"note: folder kept, it is not empty: {_path(folder)}" for folder in folders]
 
 class Console:
-    def __init__(self, bus, gateway, log, out, adapters=None, turns=None):
+    def __init__(self, bus, gateway, log, out, adapters=None, turns=None, style=None):
         self._bus = bus
         self._turns = turns
         self._adapters = adapters or {}
         self._gateway = gateway
         self._log = log
         self._out = out
+        # `Style` khi đầu ra là terminal; `None` thì mọi dòng giữ nguyên dạng cũ cho script đọc.
+        self._style = style
+        # Bản vừa hiện trọn vẹn của từng task, để `apply` không cần hash. Gateway vẫn tự so lại với bản nháp.
+        self._shown = {}
 
     def handle(self, line):
         """Chạy một dòng lệnh. Trả về False khi gặp `quit`. Chỉ lỗi ghi log mới được ném ra."""
@@ -595,7 +611,7 @@ class Console:
         task = sanitize(task_id)
         self._say(f"report {task} from={sanitize(agent_id)} dropped={dropped} (the agent's own words, not checked by the harness)")
         for line in body.split("\n"):
-            self._say(quoted(line))
+            self._say(quoted(line), "quote")
         if dropped:
             self._say(f"warning: {dropped} undelivered message(s) dropped; some work may be unfinished")
         # Không có nháp thì không gợi ý `discard`: lệnh đó sẽ tìm tới nháp cùng tên của phiên cũ.
@@ -630,8 +646,8 @@ class Console:
             # Chỉ để nhắc: không được đổi mã thoát hay chặn dòng neo.
             pass
 
-    def _say(self, text):
-        self._out.write(text + "\n")
+    def _say(self, text, kind=None):
+        self._out.write((text if self._style is None else self._style.paint(text, kind)) + "\n")
         self._out.flush()
 
     def _dispatch(self, command):
@@ -672,7 +688,14 @@ class Console:
         elif name == "changes":
             self._changes(args[0])
         elif name == "apply":
-            done = bus.apply_changes(args[0], args[1], HUMAN_ID)
+            digest = self._shown.pop(args[0], None)
+            if len(args) > 1:
+                digest = args[1]
+            if digest is None:
+                self._say("error not_reviewed")
+                self._say(f"next: changes {args[0]} shows what would be applied; if it hides a file, apply needs the hash it prints")
+                return
+            done = bus.apply_changes(args[0], digest, HUMAN_ID)
             self._say(f"ok apply {args[0]} checkpoint={done.checkpoint} files={done.files}")
             if not done.passed:
                 self._say("warning: no passing run on the applied version")
@@ -704,8 +727,14 @@ class Console:
             bus.post_human(args[0], args[2], args[1], kind)
             self._say(f"ok {name} {args[0]} {args[1]}")
         else:
-            for _, text in _COMMANDS.values():
-                self._say(text)
+            self._help()
+
+    def _help(self):
+        short = {name: letter for letter, name in _SHORT.items()}
+        for title, names in _GROUPS:
+            self._say(f"{title}:", "title")
+            for name in names:
+                self._say(_COMMANDS[name][1] + (f" (viết tắt: {short[name]})" if name in short else ""))
 
     def _warn_unverified(self, verified):
         # None: policy không có Verifier, không có gì để chờ.
@@ -744,6 +773,7 @@ class Console:
         self._say(f"ok rollback-task {task_id} done={len(names)}/{len(names)}")
 
     def _changes(self, task_id):
+        self._shown.pop(task_id, None)
         review = self._gateway.changes(task_id)
         if not review.files:
             self._say(f"no changes in {task_id}")
@@ -754,14 +784,14 @@ class Console:
         if tests:
             self._say(f"warning: {tests} test file(s) changed; read them before trusting a passing run")
         for folder in review.folders:
-            self._say(f"new folder {_path(folder)}")
+            self._say(f"new folder {_path(folder)}", "title")
         hidden, escaped = 0, False
         for change, old, new in files:
             lines, partial = render(change, old, new)
             hidden += partial
             escaped = escaped or any(map(is_escaped, lines))
-            for line in lines:
-                self._say(line)
+            for index, line in enumerate(lines):
+                self._say(line, "diff" if index else "title")
         if escaped:
             self._say("note: lines marked |! hold control characters, shown as \\x.. or \\u....; a real backslash there is doubled")
         for run in review.runs:
@@ -777,7 +807,10 @@ class Console:
             draft = review.draft
             self._say(f"warning: {hidden} file(s) not shown; new: {sanitize(str(draft.root), 1000)} "
                       f"old: {sanitize(str(draft.store / draft.base_id / 'files'), 1000)}")
-        self._say(f"to apply: apply {task_id} {review.digest}")
+        else:
+            self._shown[task_id] = review.digest
+        short = self._style is not None and not hidden
+        self._say(f"to apply: apply {task_id}" + ("" if short else f" {review.digest}"))
 
     def _model(self, args):
         adapter, problem = _model_adapter(self._adapters, args[0])
@@ -801,7 +834,27 @@ class Console:
         if shown == 0:
             self._say("no models listed")
 
+    def _usage_table(self):
+        rows = [("AGENT", "MODEL", "EFFORT", "CALLS", "TURNS", "CIRCUIT")]
+        for agent_id, adapter in self._model_adapters():
+            state = adapter.describe()
+            rows.append((sanitize(agent_id), sanitize(state["model"]), state["effort"] or "-", f"{state['calls']}/{state['max_calls']}",
+                         "-" if state["turns"] is None else str(state["turns"]), state["circuit"]))
+        for line in table(rows) if len(rows) > 1 else ["no model adapters"]:
+            self._say(line)
+        tokens = {task_id: (used, limit) for task_id, used, limit in self._bus.task_tokens()}
+        rows = [("TASK", "CALLS", "TOKENS")]
+        for task_id, used, limit in self._bus.task_calls():
+            spent, most = tokens.get(task_id, (0, None))
+            rows.append((sanitize(task_id), str(used) if limit is None else f"{used}/{limit}",
+                         f"{spent:,}" if most is None else f"{spent:,}/{most:,} ({spent * 100 // most}%)"))
+        for line in table(rows) if len(rows) > 1 else []:
+            self._say(line)
+
     def _usage(self):
+        if self._style is not None:
+            self._usage_table()
+            return
         adapters = self._model_adapters()
         for agent_id, adapter in adapters:
             state = adapter.describe()
