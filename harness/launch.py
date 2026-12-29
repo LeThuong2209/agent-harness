@@ -18,7 +18,7 @@ HELP = (
     "usage: harness [the options of work]   open the project of this folder; the first time, propose a configuration\n"
     "       harness init [--yes]            only create harness.yaml and harness.policy.yaml in this folder\n"
     "       harness <command> ...           any command below, for example: harness verify .harness/audit/work.log\n\n"
-)
+) + USAGE.replace("python -m harness", "harness")
 
 def _same(path, others):
     return any(os.path.samefile(path, other) for other in others)
@@ -100,7 +100,7 @@ def _set_up(folder, yes, ask):
 
 def _open(argv, ask):
     if _parse_work([".", *argv]) is None:
-        print(HELP + USAGE, file=sys.stderr)
+        print(HELP, file=sys.stderr)
         return 2
     start = os.getcwd()
     folder = find_project(start)
@@ -114,7 +114,7 @@ def _open(argv, ask):
 
 def main(argv, ask=None):
     if argv in (["-h"], ["--help"]):
-        print(HELP + USAGE)
+        print(HELP)
         return 0
     if argv and argv[0] in _COMMANDS:
         return run_command(argv)
@@ -129,5 +129,5 @@ def main(argv, ask=None):
     except OSError:
         print("error: cannot read this folder", file=sys.stderr)
         return 2
-    print(HELP + USAGE, file=sys.stderr)
+    print(HELP, file=sys.stderr)
     return 2

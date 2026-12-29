@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-harness"
+version = "0.1.0"
+description = "Lets coding agents work on your project without letting them touch it until you say so."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = ["PyYAML==6.0.4"]
+classifiers = ["Private :: Do Not Upload"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["harness"]
+shared-scripts = {"bin/harness" = "harness"}

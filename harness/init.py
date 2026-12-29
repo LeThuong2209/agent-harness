@@ -254,8 +254,8 @@ def _dump(comment, data):
 def create(plan):
     """Ghi cả hai tệp hoặc không ghi gì."""
     texts = (
-        (POLICY_FILE, _dump("# Quyền của từng agent trong dự án này. Chỉ chủ dự án sửa. forbidden_paths luôn thắng fs_read và fs_write.\n", plan.policy)),
-        (FILE, _dump("# Agent, model và các trần cho mỗi việc giao bằng /new. Chỉ chủ dự án sửa. max_calls trong options tính cho cả phiên.\n", plan.project)),
+        (POLICY_FILE, _dump("# What each agent may do in this project. Only you should edit this file. forbidden_paths always wins over fs_read and fs_write.\n", plan.policy)),
+        (FILE, _dump("# The agents, their models, and the limits of each task started with /new. Only you should edit this file. max_calls in options counts for the whole session.\n", plan.project)),
     )
     written = []
     try:

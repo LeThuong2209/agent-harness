@@ -3,6 +3,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 import pytest
 from harness import launch
 from harness.console import ScenarioError
@@ -168,6 +169,38 @@ def test_a_configuration_in_the_harness_folder_is_not_opened(command, home):
     save(repo, CONFIG)
     result = call(command, repo, "--no-tui", stdin="quit\n")
     assert result.returncode == 2 and "folder_refused" in result.stderr and not (repo / ".harness").exists()
+
+# ---------- cài bằng `uv tool install` ----------
+
+@pytest.fixture
+def installed(tmp_path):
+    """Bố cục mà `uv tool install` tạo ra: tệp lệnh nằm cạnh `python` trong một môi trường ảo, mã nằm ngoài thư mục đó."""
+    root = tmp_path / "tools" / "agent-harness"
+    (root / "bin").mkdir(parents=True)
+    (root / "pyvenv.cfg").write_text("", encoding="utf-8")
+    shutil.copy2(ROOT / "bin" / "harness", root / "bin" / "harness")
+    python = root / "bin" / "python"
+    python.write_text(f'#!/bin/sh\necho "$0"\nexec "{sys.executable}" -c "import sys; print(sys.argv)" "$@"\n', encoding="utf-8")
+    python.chmod(0o755)
+    (tmp_path / "links").mkdir()
+    (tmp_path / "links" / "harness").symlink_to(root / "bin" / "harness")
+    return tmp_path / "links" / "harness", python
+
+def test_the_installed_command_uses_the_python_next_to_it(installed, site):
+    link, python = installed
+    result = call(link, site, "init")
+    first, args = result.stdout.splitlines()
+    assert result.returncode == 0 and os.path.samefile(first, python) and "'-I'" in args and args.endswith("'init']")
+
+def test_the_package_ships_the_command_and_the_tested_library():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    pinned = [line for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines() if line.lower().startswith("pyyaml")]
+    assert [name.lower() for name in data["project"]["dependencies"]] == [name.lower() for name in pinned]
+    assert data["tool"]["hatch"]["build"]["targets"]["wheel"] == {"packages": ["harness"], "shared-scripts": {"bin/harness": "harness"}}
+
+def test_the_help_shows_commands_an_installed_user_can_type(command, site):
+    shown = call(command, site, "--help").stdout
+    assert "python -m" not in shown and "harness rollback" in shown
 
 # ---------- cảnh báo tệp test ----------
 

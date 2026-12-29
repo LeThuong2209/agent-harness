@@ -181,6 +181,10 @@ def test_the_files_are_private(folder):
     made(folder)
     assert [stat.S_IMODE((folder / name).stat().st_mode) for name in ("harness.yaml", "harness.policy.yaml")] == [0o600, 0o600]
 
+def test_the_comments_in_the_files_are_in_english(folder):
+    made(folder)
+    assert all((folder / name).read_text(encoding="utf-8").isascii() for name in ("harness.yaml", "harness.policy.yaml"))
+
 @pytest.mark.parametrize("name", ["harness.yaml", "harness.policy.yaml"])
 def test_an_existing_file_is_never_replaced(folder, name):
     plan = init.propose(folder, BOTH)

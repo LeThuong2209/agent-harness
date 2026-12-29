@@ -9,9 +9,14 @@ while [ -L "$self" ]; do
     esac
 done
 root=$(cd -P "$(dirname "$self")/.." && pwd) || exit 2
-python=$root/venv/bin/python
+# Cài bằng `uv tool install`: tệp này nằm cạnh Python của môi trường riêng. Chạy từ kho mã: Python nằm trong venv/.
+if [ -f "$root/pyvenv.cfg" ]; then
+    python=$root/bin/python
+else
+    python=$root/venv/bin/python
+fi
 if [ ! -x "$python" ]; then
-    echo "error: $python is missing; create the venv of the harness first" >&2
+    echo "error: $python is missing; install the harness again (see README.md; a checkout needs its venv)" >&2
     exit 2
 fi
 exec "$python" -I -c 'import sys; sys.path.append(sys.argv.pop(1)); from harness.launch import main; sys.exit(main(sys.argv[1:]))' "$root" "$@"
