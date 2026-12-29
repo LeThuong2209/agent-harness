@@ -1,7 +1,8 @@
 """Nạp cấu hình sandbox của chủ dự án (Giai đoạn 3, bước D3).
 
 File `sandbox.yaml` nằm **cạnh file policy** và do chủ dự án viết: `image` (ghim digest hoặc id), `programs` (tên -> đường
-dẫn tuyệt đối trong container) và `docker` (tùy chọn, đường dẫn tuyệt đối của chương trình `docker` trên máy). Thư mục chứa
+dẫn tuyệt đối trong container), `docker` (tùy chọn, đường dẫn tuyệt đối của chương trình `docker` trên máy) và `dependencies`
+(tùy chọn, dấu của danh sách thư viện lúc `harness setup-tests` dựng image). Thư mục chứa
 nó phải ngoài tầm với của agent: ngoài workspace, hoặc (sau khi giải symlink) trong vùng `forbidden_paths` của policy, và
 **chính hai file** (policy và `sandbox.yaml`) phải khớp một mẫu vùng cấm. Mọi lỗi là `SandboxError("bad_config")` với câu cố
 định, không chép nội dung file. Thiếu hoặc sai thì không dựng sandbox: không bao giờ chạy lệnh trực tiếp trên máy.
@@ -16,7 +17,7 @@ from harness.sandbox import DockerSandbox, SandboxError, check_docker_host
 CONFIG_NAME = "sandbox.yaml"
 MAX_CONFIG_BYTES = 64 * 1024
 DEFAULT_DOCKER = "/usr/local/bin/docker"
-_KEYS = frozenset({"image", "programs", "docker", "docker_host"})
+_KEYS = frozenset({"image", "programs", "docker", "docker_host", "dependencies"})
 _MODES = (0o400, 0o600)
 _STATE = os.path.join(".harness", "sandbox", "state")
 
@@ -98,7 +99,7 @@ def _parse(text):
     if not isinstance(data, dict) or not all(isinstance(key, str) for key in data):
         _fail("the sandbox configuration must be a mapping")
     if not {"image", "programs"} <= data.keys() or not data.keys() <= _KEYS:
-        _fail("the sandbox configuration must have image and programs, and no other keys except docker and docker_host")
+        _fail("the sandbox configuration must have image and programs, and no other keys except docker, docker_host and dependencies")
     return data
 
 def load_sandbox(policy_path, workspace, forbidden):

@@ -50,7 +50,7 @@ You type the same commands, but the harness runs inside a Docker container that 
 - The first run, and the first run after an update, prepares the container. The first time this downloads about 500 MB.
 - You sign in inside the container, even if Claude Code or Codex already works on your computer. `harness login` adds another account later.
 - Windows drives do not show file permissions to Docker, so the harness cannot tell who may change its configuration, and asks you: *Allow once* asks again the next time you open the project, *Always allow* remembers that one folder.
-- Agents cannot run your tests (`--sandbox`) in this version.
+- Agents cannot run your tests (`harness setup-tests`) in this version.
 - Do not set `PYTHONPATH` to a project folder: code in it could then run outside the container when you start the harness.
 - Uninstalling leaves the image and your sign-ins in Docker. In Docker Desktop, delete the `agent-harness` image and the `agent-harness-home` volume.
 
@@ -123,32 +123,30 @@ From your shell:
 
 ## Configuration
 
-Setup creates two files in your project. They are yours: agents can neither read nor write them, and the harness never overwrites them.
+Setup creates two files in your project. They are yours: agents can neither read nor write them, and the harness changes them only when you agree to it in `harness setup-tests`.
 
 - **`harness.policy.yaml`** says what each role may read, write and run. Anything not listed is denied, and `forbidden_paths` always wins.
-- **`harness.yaml`** names the agents, their models, and the limits every task gets: by default 14 model calls, 50,000 tokens and 15 minutes. A small change to a small web page has used about 40,000 tokens, so raise `max_tokens` for bigger work. When a task runs out of tokens, a window asks whether to add 10,000, another amount, or leave it paused.
+- **`harness.yaml`** names the agents, their models, and the limits every task gets: by default 14 model calls, 50,000 tokens and 15 minutes, or 20 calls and 90,000 tokens when an agent runs the tests. A small change to a small web page has used about 40,000 tokens, so raise `max_tokens` for bigger work. When a task runs out of tokens, a window asks whether to add 10,000, another amount, or leave it paused.
 
 Logs, drafts and backups live in `.harness/`, which git ignores on its own.
 
 ### Letting agents run your tests
 
-By default no command really runs. For Python projects, agents can run `pytest` inside a locked-down Docker container:
+For Python projects, one agent can write the code and another run the tests. With Docker running, type this once in your project:
 
-1. In a checkout of this repository, build the image: `docker build -t harness-sandbox sandbox`
-2. Get its id: `docker image inspect --format '{{.Id}}' harness-sandbox`
-3. Next to `harness.policy.yaml`, create `sandbox.yaml` and make it private with `chmod 600 sandbox.yaml`:
+```bash
+harness setup-tests
+```
 
-   ```yaml
-   image: sha256:<the id from step 2>
-   programs: {pytest: /usr/local/bin/pytest}
-   # Only if Docker cannot be reached (common with Docker Desktop):
-   # docker_host: unix:///Users/<you>/.docker/run/docker.sock
-   # On Linux and WSL2, where Docker is usually installed here:
-   # docker: /usr/bin/docker
-   ```
-4. Start with `harness --sandbox`
+It lists the packages your project asks for in `requirements*.txt` and `pyproject.toml`, asks you, and builds a Docker image with `pytest` and those packages. After that, every task goes like this: the coder writes code and tests, the verifier runs `pytest`, and what fails goes back to the coder, at most twice. `/changes` tells you whether the tests passed on exactly the version you are looking at.
 
-The image holds `pytest` and nothing else, so tests that import other packages need an image of your own.
+- The coder cannot run anything, and the verifier cannot change a file.
+- Tests run on a read-only copy, in a container without network, never directly on your computer. The network is used only while the image is built.
+- The first test run of a task starts on its own; each later one asks you, because the output of a test may try to steer an agent.
+- Run the command again when your packages change; the harness reminds you. If Docker is off, the session goes on without tests and says so.
+- A project set up by an older version is updated after you agree, and your old files are kept in `.harness/backup`.
+
+What does not work: packages without a ready-made wheel for Linux, packages from anywhere but PyPI, tests that need the network or a database, folders with spaces in their path, and Windows.
 
 ## How it keeps you in charge
 

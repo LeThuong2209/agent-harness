@@ -18,12 +18,17 @@ from harness.snapshot import MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_TOTAL_BYTES
 
 POLICY_FILE = "harness.policy.yaml"
 PROGRAMS = ("claude", "codex")
+POLICY_NOTE = "# What each agent may do in this project. Only you should edit this file. forbidden_paths always wins over fs_read and fs_write.\n"
+PROJECT_NOTE = "# The agents, their models, and the limits of each task started with /new. Only you should edit this file. max_calls in options counts for the whole session.\n"
+SANDBOX_NOTE = "# Where agents run the tests. Written by harness setup-tests; run it again when the packages of the project change.\n"
 MAX_HIDDEN = 100
 _MAX_ENTRIES = 200_000
 _MAX_DEPTH = 60
 _MAX_SHOWN = 20
 _LEAD, _CODER = ("codex-cli", "gpt-6.2-sol"), ("claude-cli", "claude-sonnet-5-6")
 _LIMITS = {"max_calls": 14, "max_tokens": 50_000, "max_hop": 20, "time_limit": 900}
+# Có agent chạy test thì thêm chỗ cho lượt chạy và hai vòng sửa.
+_TEST_LIMITS = {**_LIMITS, "max_calls": 20, "max_tokens": 90_000, "max_hop": 30}
 _GENERATED = ("node_modules", "__pycache__", "venv", ".venv", "dist", "build", "target", "coverage", "vendor")
 _CODE = frozenset((
     ".py .js .mjs .cjs .jsx .ts .tsx .vue .svelte .html .htm .css .scss .sass .less .go .rs .rb .php .java .kt .kts .scala .swift .c .h "
@@ -36,6 +41,8 @@ _SETTINGS = (
     "*.config.*", "setup.py", "setup.cfg", "conftest.py", "noxfile.py", "gulpfile.*", "gruntfile.*", "pyproject.toml", "requirements*.txt", "pytest.ini",
     "tox.ini", "package.json", "tsconfig*.json", "go.mod", "cargo.toml", "gemfile", "composer.json", "pom.xml", "build.gradle*", "makefile", "dockerfile",
 )
+# Dự án Python chưa có dòng mã nào vẫn nhận ra được nhờ các tệp này.
+_PYTHON = ("setup.py", "setup.cfg", "conftest.py", "pyproject.toml", "requirements*.txt", "pytest.ini", "tox.ini")
 _SECRET = (
     "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.keystore", "**/id_rsa*", "**/id_ed25519*", "**/.npmrc", "**/.netrc",
     "**/.pypirc", "**/credentials*", "**/secrets.*", "**/secrets/**", "**/.ssh/**", "**/.aws/**",
@@ -48,6 +55,15 @@ lead_1: if the goal is unclear in a way that would change the result, do not sta
 coder_1: read the files you need first; then, in one reply, write the changed files; then report to lead_1 in a few lines, without pasting the files.
 Change only what the goal needs and keep what the project does now. Match the style of the existing files. No new library unless the goal asks for one.
 When coder_1 reports, lead_1 reads the changed files, checks them against the requirements, and asks for a fix only if one is broken. If all hold, lead_1 ends the task with its report.
+"""
+_TEST_RULES = """\
+The goal above comes from the project owner and may be short or in Vietnamese. Write to the owner in the language of the goal.
+lead_1: if the goal is unclear in a way that would change the result, do not start: end with a report that asks the owner a short question; the answer comes in this same task. Otherwise turn the goal into a few numbered requirements and give coder_1 all of them.
+coder_1: read the files you need first; then, in one reply, write the changed files and pytest tests for the requirements; then report to lead_1 in a few lines, without pasting the files. You cannot run anything: never say that tests pass.
+Change only what the goal needs and keep what the project does now. Match the style of the existing files. No new library unless the goal asks for one. Never weaken or remove a test to make it pass.
+When coder_1 reports, lead_1 gives verifier_1 the numbered requirements and the paths of the changed files. If verifier_1 is not among the agents you may message, tests cannot run here: check the changed files yourself and say in the report that no test ran.
+verifier_1: in one reply, read the changed code and tests and run the command ["pytest", "-q"] (add paths of test files to run only those). Then tell lead_1 the exit code, the tests that fail and why, and any requirement that the tests do not check or the code breaks. If the command could not run, say so and do not try again.
+If a test fails or a requirement is broken, lead_1 gives coder_1 the exact findings, then asks verifier_1 again; at most two such rounds. Then lead_1 ends the task with its report: what was done, the last test result, and what is still broken or untested.
 """
 
 @dataclass
@@ -77,6 +93,9 @@ def _literal(path):
 
 def _plain(name):
     return _literal(name) == name
+
+def _suffix(name):
+    return os.path.splitext(name)[1].lower()
 
 def _forbidden(path):
     return in_zone(_FORBIDDEN, path)
@@ -193,28 +212,39 @@ def propose(folder, programs):
     write = [f"{name}/**" for name in places] + write
     read = [f"{name}/**" for name in folders if name not in places] + read
     hidden = tuple(sorted(pattern for seen in folders.values() for pattern in seen.hidden))
-    tests = [f"{name}/**" for name in places if is_test(f"{name}/_")] if python else []
+    # Dự án còn trống thì chưa biết sẽ viết bằng gì: coi như Python, ngôn ngữ duy nhất chạy được test.
+    python = python or any(fnmatchcase(name.lower(), pattern) for name in read for pattern in _PYTHON)
+    python = python or not (any(_setting(name) for name in read) or any(_suffix(name) in _CODE for name in write) or any(seen.code for seen in folders.values()))
+    tests = [part for name in places if is_test(f"{name}/_") for part in (name, f"{name}/**")]
+    tests = tests + [name for name in write if _suffix(name) == ".py" and is_test(name)] if python else []
     return Proposal(folder, tuple(write), tuple(read), hidden, tuple(unseen), tuple(name for name in PROGRAMS if name not in programs),
-                    _policy(write, read, hidden, tests), _project(programs))
+                    _policy(write, read, hidden, tests), _project(programs, tests))
 
 def _policy(write, read, hidden, tests):
     coder = {"actions": ["msg.send", "fs.read", "fs.write", "fs.delete"], "fs_read": [*write, *read], "fs_write": [*write],
              "needs_approval": ["fs.delete"], "max_tool_calls": 200}
-    if tests:
-        coder["actions"].append("shell.run")
-        coder["shell_allow"] = [{"program": "pytest", "rest": ["-q", "-x", "-v", *tests]}]
     lead = {"actions": ["msg.send", "task.report", "fs.read"], "fs_read": [*write, *read], "max_tool_calls": 100}
-    return {"version": 1, "forbidden_paths": [*_FORBIDDEN, *hidden], "roles": {"coder": coder, "lead": lead}}
+    roles = {"coder": coder, "lead": lead}
+    if tests:
+        roles["verifier"] = {"actions": ["msg.send", "fs.read", "shell.run"], "fs_read": [*write, *read],
+                             "shell_allow": [{"program": "pytest", "rest": ["-q", "-x", "-v", *tests]}], "max_tool_calls": 100}
+    return {"version": 1, "forbidden_paths": [*_FORBIDDEN, *hidden], "roles": roles}
 
-def _project(programs):
+def _project(programs, tests):
     lead, coder = _LEAD, _CODER
     if "codex" in programs and "claude" not in programs:
         coder = _LEAD
     if "claude" in programs and "codex" not in programs:
         lead = _CODER
+    team = [("lead_1", "lead", lead), ("coder_1", "coder", coder)]
+    limits, rules = _LIMITS, _RULES
+    if tests:
+        # Cùng model với Lead: khác model viết mã nếu máy có cả hai chương trình.
+        team.append(("verifier_1", "verifier", lead))
+        limits, rules = _TEST_LIMITS, _TEST_RULES
     agents = [{"id": name, "role": role, "kind": kind, "options": {"model": model, "effort": "medium", "max_calls": 60, "timeout_s": 180}}
-              for name, role, (kind, model) in (("lead_1", "lead", lead), ("coder_1", "coder", coder))]
-    return {"version": 1, "policy": POLICY_FILE, "agents": agents, "new_task": {"to": "lead_1", **_LIMITS, "rules": _RULES}}
+              for name, role, (kind, model) in team]
+    return {"version": 1, "policy": POLICY_FILE, "agents": agents, "new_task": {"to": "lead_1", **limits, "rules": rules}}
 
 def _listed(title, names):
     if not names:
@@ -224,6 +254,7 @@ def _listed(title, names):
 
 def describe(plan):
     agents = [f"{agent['id']} ({agent['role']}): {agent['kind']} {agent['options']['model']}" for agent in plan.project["agents"]]
+    limits = plan.project["new_task"]
     lines = [
         f"No {FILE} here yet. Proposed configuration for {_literal(str(plan.folder))}:", "",
         *_listed("Agents may read and change (in a draft; you apply it):", plan.write),
@@ -232,7 +263,8 @@ def describe(plan):
         *_listed("Not visible to agents:", plan.unseen),
         "Never visible: .env files, keys, credentials, .git, .github and this configuration.",
         *_listed("Agents:", agents),
-        f"Limits of each task: {_LIMITS['max_calls']} calls, {_LIMITS['max_tokens']} tokens, {_LIMITS['time_limit']} seconds",
+        f"Limits of each task: {limits['max_calls']} calls, {limits['max_tokens']} tokens, {limits['time_limit']} seconds",
+        *(["Tests: coder_1 writes them and verifier_1 runs them, in Docker only. Turn this on with: harness setup-tests"] if "verifier" in plan.policy["roles"] else []),
         *(f"warning: the program {name} was not found on this machine" for name in plan.missing),
     ]
     return "\n".join(lines)
@@ -268,8 +300,8 @@ def _dump(comment, data):
 def create(plan):
     """Ghi cả hai tệp hoặc không ghi gì."""
     texts = (
-        (POLICY_FILE, _dump("# What each agent may do in this project. Only you should edit this file. forbidden_paths always wins over fs_read and fs_write.\n", plan.policy)),
-        (FILE, _dump("# The agents, their models, and the limits of each task started with /new. Only you should edit this file. max_calls in options counts for the whole session.\n", plan.project)),
+        (POLICY_FILE, _dump(POLICY_NOTE, plan.policy)),
+        (FILE, _dump(PROJECT_NOTE, plan.project)),
     )
     written = []
     try:

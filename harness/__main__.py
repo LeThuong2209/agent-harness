@@ -8,6 +8,7 @@ import stat
 import sys
 import time
 import weakref
+from dataclasses import replace
 from harness.approvals import ApprovalError, ApprovalQueue
 from harness.auditlog import AuditLog, AuditLogError, chain_summary, parse_anchor
 from harness.bus import HUMAN_ID, Bus, BusError, TurnCancels
@@ -53,6 +54,7 @@ _TASK_FILE = "--task-file"
 # Khóa nội bộ của `options`, không phải cờ.
 _PROJECT = "project"
 _GOAL = "goal"
+_NOTES = "notes"
 _OVERRIDES = {"--model": "models", "--effort": "efforts"}
 
 def _override(text, seen):
@@ -413,6 +415,8 @@ def _build(policy_path, options, overrides, watch=None):
     else:
         check_exposure(policy, project)
         scenario = project.scenario
+    for note in options.get(_NOTES, ()):
+        print(note, file=sys.stderr)
     workspace = options.get("--workspace", ".")
     # Sandbox dựng trước khi mở log: cấu hình sai thì dừng, không để lại gì và không bao giờ chạy lệnh trên máy.
     sandbox = load_sandbox(policy_path, workspace, policy.forbidden_paths) if _SANDBOX in options else None
@@ -515,8 +519,10 @@ def _usage():
     print(USAGE, file=sys.stderr)
     return 2
 
-def _work(argv, allowed=None):
-    """`allowed`: câu trả lời của chủ dự án cho ổ đĩa không giữ quyền tệp (`harness.launch`)."""
+def _work(argv, allowed=None, prepare=None):
+    """`allowed`: câu trả lời của chủ dự án cho ổ đĩa không giữ quyền tệp (`harness.launch`).
+
+    `prepare(project, options)`: quyết định có chạy test thật trong phiên này không (`harness.setup_tests.for_session`)."""
     parsed = _parse_work(argv)
     if parsed is None:
         return _usage()
@@ -525,7 +531,14 @@ def _work(argv, allowed=None):
         project = load_project(folder, allowed)
         if _TASK_FILE in options:
             options[_GOAL] = read_task_text(options[_TASK_FILE], allowed is not None)
-    except ScenarioError as exc:
+        if prepare is not None:
+            found = prepare(project, options)
+            agents = [agent for agent in project.scenario.agents if agent.agent_id not in found.without]
+            project = replace(project, scenario=replace(project.scenario, agents=agents))
+            options[_NOTES] = found.notes
+            if found.sandbox:
+                options[_SANDBOX] = True
+    except (ScenarioError, PolicyError) as exc:
         print(exc, file=sys.stderr)
         return 2
     options[_PROJECT] = project

@@ -128,6 +128,9 @@ class FakeGateway:
     def request(self, action_id):
         return self.requests.get(action_id)
 
+    def last_check(self, task_id):
+        return None
+
 class FakeLog:
     def __init__(self, fail=False):
         self.entries = []

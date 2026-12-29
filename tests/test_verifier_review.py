@@ -1,10 +1,15 @@
+import dataclasses
+import io
 import pytest
 from harness import sandbox as sb
-from harness.gateway import _MAX_RUNS, Applied, Run, Status
+from harness.console import Console
+from harness.console import test_words as words_of
+from harness.gateway import _MAX_RUNS, Applied, GatewayError, Run, Status
 from harness.policy import load_policy, parse_policy
 from harness.review import MAX_LINE_CHARS
 from harness.roles import Role
 from test_apply import T, worked
+from test_console import FakeBus, FakeGateway, FakeLog
 from test_draft import A
 from test_gateway import ShellProbe, c2_command, ctx, delete, make, outside, policy_data, write, ws
 from test_review import HASH, Bus, change, reviewed, typed
@@ -212,3 +217,72 @@ def test_apply_warns_but_still_applies(verdict, warned):
     bus.result = Applied("cp_0001", 1, True, True, verdict)
     _, lines = typed(f"apply task_1 {HASH}", bus)
     assert lines == ["ok apply task_1 checkpoint=cp_0001 files=1", *([NOT_VERIFIED] if warned else [])]
+
+# ---------- kết quả test bằng lời (3.92) ----------
+
+def result(code):
+    return sb.SandboxResult(code, "", False, 0.1)
+
+@pytest.mark.parametrize("code, words", [(0, "tests passed"), (1, "tests FAILED"), (2, "tests FAILED"), (5, "no tests were found")])
+def test_the_result_of_the_tester_in_words(boxed, code, words):
+    run(boxed, Role.VERIFIER, result(code))
+    assert words_of(boxed[0].last_check("task_1")) == words
+
+@pytest.mark.parametrize("codes, words", [((0, 1), "tests FAILED"), ((1, 0), "tests passed")])
+def test_the_words_are_about_the_last_run(boxed, codes, words):
+    for code in codes:
+        run(boxed, Role.VERIFIER, result(code))
+    assert words_of(boxed[0].last_check("task_1")) == words
+
+def test_a_run_that_did_not_finish_and_no_run_are_different(boxed):
+    gw, probe = boxed
+    assert words_of(gw.last_check("task_1")) == "tests have not run"
+    run(boxed, Role.CODER)
+    assert words_of(gw.last_check("task_1")) == "tests have not run"
+    probe.failure = sb.SandboxError("timeout", "x")
+    gw.execute(ctx(Role.VERIFIER), c2_command("-q"))
+    assert words_of(gw.last_check("task_1")) == "tests could not run"
+
+def test_a_result_for_an_older_version_does_not_count(boxed):
+    run(boxed, Role.VERIFIER)
+    boxed[0].execute(ctx(), write(A, "later"))
+    assert words_of(boxed[0].last_check("task_1")) == "tests have not run"
+
+def test_looking_at_the_result_is_not_looking_at_the_changes(boxed):
+    run(boxed, Role.VERIFIER)
+    boxed[0].last_check("task_1")
+    with pytest.raises(GatewayError) as caught:
+        boxed[0].apply_changes("task_1", "a" * 64, "human")
+    assert caught.value.code == "not_reviewed"
+
+def test_without_a_tester_in_the_policy_there_is_nothing_to_say(make, ws):
+    data = policy_data(approval=())
+    del data["roles"]["verifier"]
+    gw = make(policy=parse_policy(data), drafts=True, sandbox=ShellProbe(ws))
+    worked(gw)
+    assert words_of(gw.last_check("task_1")) is None
+
+@pytest.mark.parametrize("code, line", [(0, "tests passed on this version"), (1, "warning: tests FAILED on this version"), (5, "warning: no tests were found on this version")])
+def test_changes_say_how_the_tests_went(code, line):
+    ran = Run(("pytest", "-q"), code, (), {}, None, Role.VERIFIER)
+    _, lines = typed("changes task_1", review=dataclasses.replace(reviewed(runs=[ran]), verified=code == 0))
+    assert line in lines
+
+def test_changes_of_a_pair_say_nothing_about_a_tester():
+    _, lines = typed("changes task_1", review=reviewed())
+    assert not any("tests " in line for line in lines)
+
+@pytest.mark.parametrize("found, line", [((Run((), 0, (), {}, None, Role.VERIFIER),), "tests passed on this version"), ((), "warning: tests have not run on this version")])
+def test_a_finished_task_says_how_the_tests_went(found, line):
+    out, gateway = io.StringIO(), FakeGateway()
+    gateway.unapplied, gateway.last_check = lambda: [("task_1", "d")], lambda task: found
+    Console(FakeBus(), gateway, FakeLog(), out)._report("task_1", "lead_1", "done", 0)
+    assert line in out.getvalue().splitlines()
+
+def test_a_result_that_cannot_be_read_does_not_hide_the_report():
+    out, gateway = io.StringIO(), FakeGateway()
+    def broken(task):
+        raise GatewayError("source_changed", "x")
+    gateway.unapplied, gateway.last_check = lambda: [("task_1", "d")], broken
+    Console(FakeBus(), gateway, FakeLog(), out)._report("task_1", "lead_1", "done", 0)
+    assert "next: changes task_1" in out.getvalue() and "tests" not in out.getvalue()

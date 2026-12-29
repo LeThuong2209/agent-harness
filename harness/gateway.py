@@ -471,6 +471,14 @@ class ToolGateway:
             return None
         return self._passed([run for run in runs if run.role is Role.VERIFIER])
 
+    def last_check(self, task_id):
+        """Các lần Verifier chạy trên đúng bản nháp hiện tại, cũ trước; None nếu policy không có role đó. Không tính là chủ dự án đã xem."""
+        if Role.VERIFIER not in self._policy.roles:
+            return None
+        with self._owner():
+            draft = self._require_draft(task_id)
+            return tuple(run for run in self._matching_runs(draft, self._diff(draft)) if run.role is Role.VERIFIER)
+
     def changes(self, task_id):
         """Mọi thay đổi của bản nháp. Chỉ bản vừa trả về mới áp dụng được."""
         with self._owner() as root_fd:

@@ -4,7 +4,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from harness import init, trust
+from harness import init, setup_tests, trust
 from harness.__main__ import USAGE, _parse_work, _work
 from harness.__main__ import main as run_command
 from harness.console import ScenarioError
@@ -17,6 +17,7 @@ _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 HELP = (
     "usage: harness [the options of work]   open the project of this folder; the first time, propose a configuration\n"
     "       harness init [--yes]            only create harness.yaml and harness.policy.yaml in this folder\n"
+    "       harness setup-tests [--yes]     let an agent run the tests of this Python project, in Docker\n"
     "       harness <command> ...           any command below, for example: harness verify .harness/audit/work.log\n\n"
 ) + USAGE.replace("python -m harness", "harness")
 
@@ -73,11 +74,14 @@ def prepare_state(folder):
     # Dự án đã chạy bằng `python -m harness work` thì ghi tiếp chuỗi log cũ.
     return str(old if old.is_file() and not own.exists() else own)
 
-def _ask():
+def _agree(question):
     try:
-        return input("Create these two files? [y/N] ").strip().lower() in ("y", "yes")
+        return input(question).strip().lower() in ("y", "yes")
     except EOFError:
         return False
+
+def _ask():
+    return _agree("Create these two files? [y/N] ")
 
 def _choose():
     """`once`, `always`, hoặc None khi chủ dự án không đồng ý."""
@@ -125,6 +129,20 @@ def _set_up(folder, yes, ask):
     print(f"created {FILE} and {init.POLICY_FILE}; only you should edit them")
     return 0
 
+def _set_up_tests(yes, ask):
+    folder = find_project(os.getcwd())
+    if folder is None:
+        raise ScenarioError("no_project", f"there is no {FILE} here yet; run harness once in the folder of your project")
+    check_folder(folder)
+    prepare_state(folder)
+    if yes:
+        return setup_tests.run(folder, lambda question: True)
+    if ask is not None:
+        return setup_tests.run(folder, lambda question: ask())
+    if not sys.stdin.isatty():
+        raise ScenarioError("no_terminal", "cannot ask without a terminal; use harness setup-tests --yes")
+    return setup_tests.run(folder, _agree)
+
 def _open(argv, ask, choose):
     if _parse_work([".", *argv]) is None:
         print(HELP, file=sys.stderr)
@@ -140,7 +158,7 @@ def _open(argv, ask, choose):
     if not ready:
         return 1
     log = [] if "--log" in argv else ["--log", prepare_state(folder)]
-    return _work([str(folder), *argv, *log], allowed=allowed)
+    return _work([str(folder), *argv, *log], allowed=allowed, prepare=setup_tests.for_session)
 
 def main(argv, ask=None, choose=None):
     if argv in (["-h"], ["--help"]):
@@ -151,6 +169,8 @@ def main(argv, ask=None, choose=None):
     try:
         if argv in (["init"], ["init", _YES]):
             return _set_up(Path(os.path.realpath(os.getcwd())), _YES in argv, ask)
+        if argv in (["setup-tests"], ["setup-tests", _YES]):
+            return _set_up_tests(_YES in argv, ask)
         if not argv or argv[0].startswith("-"):
             return _open(argv, ask, choose)
     except ScenarioError as exc:

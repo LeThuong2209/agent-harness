@@ -481,6 +481,18 @@ def error_lines(exc):
         lines += [f"  roll back or drop {name} first" for name in exc.checkpoints]
     return lines
 
+def test_words(runs):
+    """Kết quả lần chạy test gần nhất trên đúng một bản, bằng lời; None nếu dự án không có agent chạy test."""
+    if runs is None:
+        return None
+    if not runs:
+        return "tests have not run"
+    last = runs[-1]
+    if last.error is not None or last.exit_code is None:
+        return "tests could not run"
+    # `pytest` thoát 5 khi không tìm thấy test nào.
+    return {0: "tests passed", 5: "no tests were found"}.get(last.exit_code, "tests FAILED")
+
 def _path(path):
     """Như ở tiêu đề của `render`: `path!=` nghĩa là đường dẫn có ký tự bị escape."""
     text, escaped = exact(path)
@@ -679,8 +691,22 @@ class Console:
             self._say(f"warning: {dropped} undelivered message(s) dropped; some work may be unfinished")
         # Không có nháp thì không gợi ý `discard`: lệnh đó sẽ tìm tới nháp cùng tên của phiên cũ.
         changed = any(name == task_id for name, _ in self._gateway.unapplied())
+        if changed:
+            self._say_tests(self._checked(task_id))
         steps = f"{self.mark}changes {task}, then {self.mark}apply or {self.mark}discard" if changed else f"no draft changes in {task}"
         self._say(f"next: {steps}; {self.mark}task or {self.mark}say reopens it")
+
+    def _checked(self, task_id):
+        """Các lần chạy test trên bản vừa xong. Không đọc được thì thôi: `changes` sẽ nói đủ, còn báo cáo vẫn phải hiện."""
+        try:
+            return self._gateway.last_check(task_id)
+        except (ValueError, OSError):
+            return None
+
+    def _say_tests(self, runs):
+        words = test_words(runs)
+        if words is not None:
+            self._say(f"{'' if words == 'tests passed' else 'warning: '}{words} on this version")
 
     def _announce(self, *answer):
         self._show_answer(*answer)
@@ -926,6 +952,8 @@ class Console:
             self._say(f"{who}run on this version: {outcome} {sanitize(shlex.join(run.command))}")
         if not review.runs:
             self._say("warning: no command has run on this version")
+        if review.verified is not None:
+            self._say_tests([run for run in review.runs if run.role is Role.VERIFIER])
         self._warn_unverified(review.verified)
         if review.verified:
             self._say("note: the verifier's exit=0 is the result of its command, not its opinion; read its report before you apply")

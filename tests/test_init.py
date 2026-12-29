@@ -1,11 +1,12 @@
 import json
 import os
+import re
 import stat
 import time
 import pytest
 import yaml
 from harness import init, launch, snapshot
-from harness.normalize import path_matches
+from harness.normalize import command_allowed, path_matches, split_command
 from harness.policy import load_policy
 from harness.project import check_exposure, load_project
 from harness.roles import Role
@@ -80,14 +81,57 @@ def test_private_files_are_out_of_reach(folder, path):
     policy = made(folder)[1]
     assert path_matches(path, policy.forbidden_paths, case_sensitive=False)
 
-def test_only_python_projects_may_ask_for_pytest(folder):
-    fill(folder, "src/a.js")
-    assert "shell.run" not in made(folder)[1].roles[Role.CODER].actions
+# ---------- agent chạy test (3.90) ----------
 
-def test_a_python_project_may_run_pytest_on_its_tests_only(folder):
+def ids(project):
+    return [agent.agent_id for agent in project.scenario.agents]
+
+@pytest.mark.parametrize("names", [["src/a.js"], ["index.html"], ["package.json"], ["src/a.js", "package.json"]])
+def test_without_python_there_is_no_tester(folder, names):
+    fill(folder, *names)
+    project, policy = made(folder)
+    assert ids(project) == ["lead_1", "coder_1"] and Role.VERIFIER not in policy.roles and "verifier_1" not in project.rules
+    assert project.limits == {"max_calls": 14, "max_tokens": 50_000, "max_hop": 20, "time_limit": 900}
+
+@pytest.mark.parametrize("names", [["src/a.py", "tests/test_a.py"], ["main.py"], ["requirements.txt"], ["requirements-dev.txt", "README.md"], ["pyproject.toml"], [], ["README.md"]])
+def test_a_python_or_empty_project_gets_a_tester(folder, names):
+    fill(folder, *names)
+    project, policy = made(folder)
+    assert ids(project) == ["lead_1", "coder_1", "verifier_1"] and Role.VERIFIER in policy.roles and "verifier_1" in project.rules
+    assert project.limits == {"max_calls": 20, "max_tokens": 90_000, "max_hop": 30, "time_limit": 900}
+
+def test_the_tester_runs_pytest_on_the_tests_only(folder):
     fill(folder, "src/a.py", "tests/test_a.py")
-    rule, = made(folder)[1].roles[Role.CODER].shell_allow
-    assert rule.program == "pytest" and rule.rest == ("-q", "-x", "-v", "tests/**")
+    rule, = made(folder)[1].roles[Role.VERIFIER].shell_allow
+    assert rule.program == "pytest" and rule.rest == ("-q", "-x", "-v", "tests", "tests/**")
+
+def test_test_files_at_the_root_can_be_run(folder):
+    fill(folder, "main.py", "test_main.py")
+    rule, = made(folder)[1].roles[Role.VERIFIER].shell_allow
+    assert "test_main.py" in rule.rest and "main.py" not in rule.rest
+
+def test_the_one_who_writes_runs_nothing_and_the_one_who_runs_writes_nothing(folder):
+    fill(folder, "src/a.py", "tests/test_a.py")
+    roles = made(folder)[1].roles
+    assert "shell.run" not in roles[Role.CODER].actions | roles[Role.LEAD].actions
+    assert set(roles[Role.VERIFIER].actions) == {"msg.send", "fs.read", "shell.run"} and roles[Role.VERIFIER].fs_write == ()
+    assert roles[Role.VERIFIER].fs_read == roles[Role.CODER].fs_read
+
+def test_the_rules_give_the_tester_a_command_that_the_policy_allows(folder):
+    fill(folder, "src/a.py", "tests/test_a.py")
+    project, policy = made(folder)
+    command = json.loads(re.search(r'\["pytest".*?\]', project.rules)[0])
+    assert command_allowed(policy.roles[Role.VERIFIER].shell_allow, *split_command(command))
+
+@pytest.mark.parametrize("programs, kind", [(BOTH, "codex-cli"), (("claude",), "claude-cli"), (("codex",), "codex-cli"), ((), "codex-cli")])
+def test_the_tester_is_not_the_model_that_writes_when_there_is_a_choice(folder, programs, kind):
+    assert made(folder, programs)[0].scenario.agents[2].kind == kind
+
+def test_the_proposal_names_the_tester_and_how_to_turn_it_on(folder):
+    text = init.describe(init.propose(folder, BOTH))
+    assert "verifier_1 (verifier): codex-cli" in text and "harness setup-tests" in text
+    fill(folder, "a.js")
+    assert "setup-tests" not in init.describe(init.propose(folder, BOTH))
 
 # ---------- thứ harness không nhận ----------
 
@@ -161,6 +205,7 @@ def test_a_symlink_at_the_root_is_never_followed(folder, tmp_path):
 @pytest.mark.parametrize("programs, kinds", [(BOTH, ["codex-cli", "claude-cli"]), (("claude",), ["claude-cli", "claude-cli"]), (("codex",), ["codex-cli", "codex-cli"]),
                                              ((), ["codex-cli", "claude-cli"])])
 def test_the_agents_use_the_programs_on_this_machine(folder, programs, kinds):
+    fill(folder, "src/a.js")
     project = made(folder, programs)[0]
     assert [agent.kind for agent in project.scenario.agents] == kinds and project.to == "lead_1"
 
@@ -206,7 +251,7 @@ def test_a_dangling_symlink_is_not_written_through(folder, tmp_path):
 @pytest.fixture
 def opened(monkeypatch):
     calls = []
-    monkeypatch.setattr(launch, "_work", lambda argv, allowed=None: calls.append(argv) or 0)
+    monkeypatch.setattr(launch, "_work", lambda argv, allowed=None, prepare=None: calls.append(argv) or 0)
     return calls
 
 def test_the_first_run_asks_then_creates_and_opens(folder, opened, monkeypatch, capsys):
@@ -283,7 +328,7 @@ def test_a_task_runs_and_is_applied_with_the_proposed_policy(folder):
     act = {"kind": "action", "action": "fs.write", "args": {"path": "app/main.py", "content": "changed"}}
     scripts = {"lead_1": [[{"kind": "message", "to": "coder_1", "type": "task", "body": "do it"}]],
                "coder_1": [[act, {**act, "args": {"path": "harness.policy.yaml", "content": "open"}}, {"kind": "action", "action": "fs.read", "args": {"path": ".env"}}]]}
-    data["agents"] = [{"id": agent["id"], "role": agent["role"], "kind": "mock", "script": scripts[agent["id"]]} for agent in data["agents"]]
+    data["agents"] = [{"id": agent["id"], "role": agent["role"], "kind": "mock", "script": scripts.get(agent["id"], [])} for agent in data["agents"]]
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     before = (folder / "harness.policy.yaml").read_bytes()
     log = launch.prepare_state(folder)

@@ -29,7 +29,7 @@ def shared(site, monkeypatch):
 @pytest.fixture
 def opened(monkeypatch):
     calls = []
-    monkeypatch.setattr(launch, "_work", lambda argv, allowed=None: calls.append(allowed) or 0)
+    monkeypatch.setattr(launch, "_work", lambda argv, allowed=None, prepare=None: calls.append(allowed) or 0)
     return calls
 
 def never():

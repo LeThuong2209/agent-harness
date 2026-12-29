@@ -20,7 +20,8 @@ from fakes import claude_ok, schema_message
 from harness import tui
 from harness.auditlog import verify
 from harness.console import _COMMANDS, _GROUPS
-from harness.gateway import Applied, Status
+from harness.gateway import Applied, Run, Status
+from harness.roles import Role
 from harness.schema import Message, MessageType, TrustLevel
 from test_cli_run import ROOT, args_for, claude_scenario, env, run_cli, with_claude_first
 from test_console import FakeBus, FakeGateway, FakeLog
@@ -228,6 +229,15 @@ def test_the_screen_is_told_what_each_task_needs():
     states = {"task_1": "awaiting_merge", "task_2": "running", "task_3": "paused_budget", "task_4": "awaiting_merge"}
     _, events = tasks_of(states, drafts=["task_1", "task_2"], stops=[("task_3", 9, 9)])
     assert named(events, "tasks")[-1] == ([("task_1", "ready", ""), ("task_2", "draft", ""), ("task_3", "paused", "raise-calls task_3 <n>")],)
+
+def test_the_result_of_the_tests_goes_with_a_ready_task_only():
+    states = {"task_1": "awaiting_merge", "task_2": "running"}
+    made, events = tasks_of(states, drafts=["task_1", "task_2"])
+    made._gateway.last_check = lambda task: (Run((), 1, (), {}, None, Role.VERIFIER),)
+    for task in ("task_1", "task_2"):
+        made._report(task, "lead_1", "done", 0)
+    made._step()
+    assert named(events, "tasks")[-1] == ([("task_1", "ready", "tests FAILED"), ("task_2", "draft", "")],)
 
 def test_the_screen_knows_every_draft_even_of_a_paused_task():
     states = {"task_1": "awaiting_merge", "task_2": "running", "task_3": "paused_budget"}

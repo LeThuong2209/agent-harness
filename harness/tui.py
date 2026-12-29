@@ -19,7 +19,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from harness.bus import HARNESS_ID, HUMAN_ID, MAX_TASK_TOKENS
-from harness.console import DEFAULT_TOKENS, ON_DRAFT, Console, ConsoleError, line_limit, parse_command, render_args
+from harness.console import DEFAULT_TOKENS, ON_DRAFT, Console, ConsoleError, line_limit, parse_command, render_args, test_words
 from harness.gateway import Status
 from harness.review import quoted
 from harness.style import Activity, Style
@@ -669,7 +669,7 @@ class Screen:
         elif task in self._read:
             text = f"{task} is read · {MARK}apply {task} or {MARK}discard {task}"
         else:
-            text = f"{task} is ready · {MARK}changes {task}"
+            text = f"{task} is ready · {f'{way} · ' if way else ''}{MARK}changes {task}"
         return text + (f" · {len(tasks) - 1} more, see Limits" if len(tasks) > 1 else "")
 
     def render(self, rows, cols, now):
@@ -771,6 +771,8 @@ class TuiConsole(Console):
         self._stops = {}
         # Lệnh cho từng task đang dừng chạy tiếp, theo thông báo dừng gần nhất.
         self._ways = {}
+        # Kết quả test lúc task báo xong, bằng lời.
+        self._tests = {}
         # Lời yêu cầu của `new` gần nhất, đúng như chủ dự án gõ.
         self._own = None
         # Các dòng lúc kết thúc phiên, để in lại ở màn hình thường.
@@ -863,9 +865,14 @@ class TuiConsole(Console):
     def _needs(self):
         """Task cần chủ dự án (đang dừng, hoặc xong và có nháp) và các nháp còn lại, theo tên."""
         states = {task_id: self._bus.task_state(task_id) for task_id, _, _ in self._bus.task_calls()}
-        found = {task_id: ("ready" if states.get(task_id) == "awaiting_merge" else "draft", "") for task_id, _ in self._gateway.unapplied()}
+        found = {task_id: ("ready", self._tests.get(task_id, "")) if states.get(task_id) == "awaiting_merge" else ("draft", "") for task_id, _ in self._gateway.unapplied()}
         found |= {task_id: ("paused", self._ways.get(task_id, "")) for task_id, state in states.items() if state.startswith("paused")}
         return [(sanitize(task_id), *found[task_id]) for task_id in sorted(found)]
+
+    def _checked(self, task_id):
+        runs = super()._checked(task_id)
+        self._tests[task_id] = test_words(runs) or ""
+        return runs
 
     def _still_stopped(self):
         """Các task còn dừng vì hết token: đã nới, đã hủy hay đã xong thì không hỏi nữa."""

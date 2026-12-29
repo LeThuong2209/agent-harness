@@ -757,6 +757,11 @@ def test_an_apply_uses_up_the_reading():
 def test_every_other_command_goes_to_the_console_as_typed(line):
     assert enter(screen(), line) == line
 
+def test_a_ready_task_says_how_its_tests_went():
+    made = screen()
+    made.event("tasks", [("task_1", "ready", "tests FAILED")])
+    assert any("task_1 is ready · tests FAILED · /changes task_1" in line for line in text_of(made))
+
 def test_the_only_draft_needs_no_name():
     made = screen()
     made.event("drafts", ["task_7"])
