@@ -2,6 +2,7 @@
 
 Màu chỉ bọc quanh cả dòng sau khi chữ đã được làm sạch, nên chữ của agent không tự tô màu được. Đầu ra qua ống không dùng tệp này.
 """
+
 import re
 import shlex
 import time
@@ -22,7 +23,10 @@ _STARTS = (
     (re.compile(r"report "), _BOLD),
     (re.compile(r"note: |\* "), _DIM),
 )
-_KINDS = {"title": _BOLD, "command": _CYAN, "quote": None}
+_KINDS = {"title": _BOLD, "command": _CYAN, "quote": None, "near": _YELLOW, "over": _RED}
+# Thanh mức dùng: số ô, và phần trăm từ đó thanh chuyển vàng.
+_CELLS = 20
+_NEAR = 80
 # Ký tự đứng ngay sau tiền tố bốn ký tự (`  | ` hoặc `  |!`) của một dòng diff.
 _SIGNS = {"+": _GREEN, "-": _RED, "@": _CYAN}
 _SIGN_AT = 4
@@ -95,9 +99,29 @@ def style_for(stream, env):
         return None
     return Style(not env.get("NO_COLOR") and env.get("TERM") != "dumb")
 
-def table(rows):
+def grid(rows, left):
+    """Bảng có `left` cột đầu căn trái; các cột số sau đó căn phải."""
     widths = [max(map(len, column)) for column in zip(*rows)]
-    return ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
+    return ["   ".join(cell.ljust(width) if index < left else cell.rjust(width) for index, (cell, width) in enumerate(zip(row, widths))).rstrip()
+            for row in rows]
+
+def meters(items):
+    """`(dòng, kiểu màu)` cho từng `(tên, đã dùng, trần hoặc None, có phần ước lượng)`. Phần trăm làm tròn xuống: chưa chạm trần thì chưa tới 100%."""
+    names = max(len(item[0]) for item in items)
+    amounts = [f"{'~' if guessed else ''}{used:,}" + ("" if limit is None else f" of {limit:,}") for _, used, limit, guessed in items]
+    width = max(map(len, amounts))
+    lines = []
+    for (name, used, limit, _), amount in zip(items, amounts):
+        start = f"{name.ljust(names)}  "
+        if limit is None:
+            lines.append((f"{start}{amount.ljust(width)}   no limit", "quote"))
+            continue
+        percent = used * 100 // limit
+        full = min(used * _CELLS // limit, _CELLS)
+        rest = f"{limit - used:,} left" if used <= limit else f"{used - limit:,} over"
+        lines.append((f"{start}{'█' * full}{'░' * (_CELLS - full)}  {percent:>3}%   {amount.ljust(width)}   {rest}",
+                      "over" if percent >= 100 else "near" if percent >= _NEAR else "quote"))
+    return lines
 
 def _target(action):
     """Đường dẫn, URL hoặc lệnh mà agent đưa ra; chữ rỗng nếu sai kiểu."""

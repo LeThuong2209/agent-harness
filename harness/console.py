@@ -31,7 +31,7 @@ from harness.policy import _StrictLoader
 from harness.roles import Role
 from harness.schema import MAX_BODY_CHARS, MessageType
 from harness.review import exact, is_escaped, is_test, quoted, render
-from harness.style import table
+from harness.style import grid, meters
 from harness.text import MAX_SHOW, sanitize
 
 MAX_LINE = 200
@@ -500,6 +500,9 @@ def _path(path):
 
 def kept_lines(folders):
     return [f"note: folder kept, it is not empty: {_path(folder)}" for folder in folders]
+
+def _number(count, noun):
+    return f"{count:,} {noun}{'' if count == 1 else 's'}"
 
 def _tokens(total, guessed):
     return f"{'~' if guessed else ''}{total:,}"
@@ -989,48 +992,73 @@ class Console:
             self._say("no models listed")
 
     def _usage_table(self):
-        rows = [("AGENT", "MODEL", "EFFORT", "CALLS", "TURNS", "CIRCUIT")]
-        for agent_id, adapter in self._model_adapters():
+        """Từ tổng tới chi tiết: cả phiên, từng task (mới trước), từng model, rồi cấu hình của agent."""
+        used, adapters = self._used(), self._model_adapters()
+        tokens = {task_id: (spent, most) for task_id, spent, most in self._bus.task_tokens()}
+        # `task_10` mới hơn `task_9`: tên dài hơn đứng trước.
+        tasks = sorted(self._bus.task_calls(), key=lambda task: (len(task[0]), task[0]), reverse=True)
+        if tasks:
+            guess = "~" if any(item[-1] for item in used) else ""
+            self._say(f"THIS SESSION   {guess}{_number(sum(spent for spent, _ in tokens.values()), 'token')}   "
+                      f"{_number(sum(task[1] for task in tasks), 'call')}   {_number(len(tasks), 'task')}", "title")
+            self._say("")
+            self._say("BY TASK", "title")
+            for task_id, calls, limit in tasks:
+                self._usage_of_task(task_id, (calls, limit), tokens.get(task_id, (0, None)), [item[1:] for item in used if item[0] == task_id])
+                self._say("")
+        if used:
+            self._say("BY MODEL", "title")
+            self._share_table(("MODEL",), [((model,), numbers) for _, model, _, *numbers in used])
+            self._say("")
+        if not adapters:
+            self._say("no model adapters")
+            return
+        self._say("AGENTS", "title")
+        rows, blocked = [("AGENT", "MODEL", "EFFORT", "CALLS THIS SESSION")], []
+        for agent_id, adapter in adapters:
             state = adapter.describe()
-            rows.append((sanitize(agent_id), sanitize(state["model"]), state["effort"] or "-", f"{state['calls']}/{state['max_calls']}",
-                         "-" if state["turns"] is None else str(state["turns"]), state["circuit"]))
-        for line in table(rows) if len(rows) > 1 else ["no model adapters"]:
+            rows.append((sanitize(agent_id), sanitize(state["model"]), state["effort"] or "-", f"{state['calls']} of {state['max_calls']}"))
+            if state["circuit"] != "closed":
+                blocked.append(f"warning: {sanitize(agent_id)} is blocked for now: its last calls failed")
+        for line in grid(rows, len(rows[0])):
+            self._say(f"  {line}", "quote")
+        if any(item[-1] for item in used):
+            blocked.append("~ part of this number is a guess: a call failed or the program gave no count")
+        for line in ["", *blocked] if blocked else []:
             self._say(line)
-        tokens = {task_id: (used, limit) for task_id, used, limit in self._bus.task_tokens()}
-        rows = [("TASK", "CALLS", "TOKENS")]
-        for task_id, used, limit in self._bus.task_calls():
-            spent, most = tokens.get(task_id, (0, None))
-            rows.append((sanitize(task_id), str(used) if limit is None else f"{used}/{limit}",
-                         f"{spent:,}" if most is None else f"{spent:,}/{most:,} ({spent * 100 // most}%)"))
-        for line in table(rows) if len(rows) > 1 else []:
-            self._say(line)
-        self._token_tables()
+
+    def _usage_of_task(self, task_id, calls, tokens, used):
+        """`used`: `(model, agent, số lần gọi, token vào, token ra, có phần ước lượng)` của riêng task này."""
+        self._say(f"{sanitize(task_id)}   {self._bus.task_state(task_id)}", "title")
+        for line, kind in meters((("tokens", *tokens, any(item[-1] for item in used)), ("calls", *calls, False))):
+            self._say(f"  {line}", kind)
+        if used:
+            self._say("")
+            agents = [agent_id for _, agent_id, *_ in used]
+            # Tên model chỉ cần khi một agent đã đổi model giữa chừng; còn lại xem ở bảng AGENTS.
+            if len(set(agents)) < len(agents):
+                self._share_table(("AGENT", "MODEL"), [((agent_id, model), numbers) for model, agent_id, *numbers in used])
+            else:
+                self._share_table(("AGENT",), [((agent_id,), numbers) for _, agent_id, *numbers in used])
+
+    def _share_table(self, names, items):
+        """Cộng các dòng cùng tên, dòng dùng nhiều token nhất đứng trước. `items`: `(tên, (số lần gọi, vào, ra, có phần ước lượng))`."""
+        sums = {}
+        for key, (calls, taken, given, guessed) in items:
+            was = sums.get(key, (0, 0, 0, False))
+            sums[key] = was[0] + calls, was[1] + taken, was[2] + given, was[3] or guessed
+        every = sum(taken + given for _, taken, given, _ in sums.values())
+        rows = [(*names, "CALLS", "IN", "OUT", "TOTAL", "SHARE")]
+        for key, (calls, taken, given, guessed) in sorted(sums.items(), key=lambda item: (-item[1][1] - item[1][2], item[0])):
+            rows.append((*map(sanitize, key), str(calls), f"{taken:,}", f"{given:,}", _tokens(taken + given, guessed),
+                         f"{round((taken + given) * 100 / every) if every else 0}%"))
+        for line in grid(rows, len(names)):
+            self._say(f"  {line}", "quote")
 
     def _used(self):
         """`(task, model, agent, số lần gọi, token vào, token ra, có phần ước lượng)` của mọi agent dùng model, đã sắp xếp."""
         return sorted((task_id, model, agent_id, *used) for agent_id, adapter in self._model_adapters()
                       for task_id, model, *used in adapter.usage())
-
-    def _token_tables(self):
-        used = self._used()
-        if not used:
-            return
-        rows, models = [("TASK", "MODEL", "AGENT", "CALLS", "IN", "OUT", "TOTAL")], {}
-        for task_id, model, agent_id, calls, taken, given, guessed in used:
-            rows.append((sanitize(task_id), sanitize(model), sanitize(agent_id), str(calls), f"{taken:,}", f"{given:,}", _tokens(taken + given, guessed)))
-            was = models.get(model, (0, 0, 0, False))
-            models[model] = was[0] + calls, was[1] + taken, was[2] + given, was[3] or guessed
-        for line in table(rows):
-            self._say(line)
-        every = sum(taken + given for _, taken, given, _ in models.values())
-        rows = [("MODEL", "CALLS", "IN", "OUT", "TOTAL", "SHARE")]
-        for model, (calls, taken, given, guessed) in sorted(models.items()):
-            rows.append((sanitize(model), str(calls), f"{taken:,}", f"{given:,}", _tokens(taken + given, guessed),
-                         f"{round((taken + given) * 100 / every) if every else 0}%"))
-        for line in table(rows):
-            self._say(line)
-        if any(item[-1] for item in used):
-            self._say("~ part of this number is a guess: a call failed or the program gave no count")
 
     def _usage(self):
         if self._style is not None:

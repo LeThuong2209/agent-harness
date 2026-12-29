@@ -104,7 +104,7 @@ Inside a session every command starts with `/`.
 | `/checkpoints`, `/rollback <checkpoint>` | List what was applied, and undo it |
 | `/pending`, `/approve <id>`, `/deny <id>` | Answer an agent that asks for permission |
 | `/pause <agent>`, `/resume <agent>`, `/kill <agent>` | Stop one agent, for now or for good |
-| `/usage` | Calls and tokens, per task and per model |
+| `/usage` | How much of its limits each task used, and the tokens per agent and per model |
 | `/raise-tokens <task> [<n>]`, `/raise-calls <task> <n>` | Let a task that hit its limit go on (10,000 tokens unless you say otherwise) |
 | `/help`, `/quit` | Everything else, and the way out |
 

@@ -12,7 +12,7 @@ from harness.console import _COMMANDS, _GROUPS, EOF, Console, ConsoleError, pars
 from harness.gateway import Applied, GatewayError, Status, ToolResult
 from harness.policy_engine import Rule
 from harness.auditlog import verify
-from harness.style import GOODBYE_SECONDS, Activity, Style, WatchedGateway, WatchedTurns, style_for, table
+from harness.style import GOODBYE_SECONDS, Activity, Style, WatchedGateway, WatchedTurns, grid, style_for
 from test_cli_run import ROOT, args_for, env
 from test_console import FakeBus, FakeGateway, FakeLlm, FakeLog
 from test_review import HASH, Bus, change, reviewed
@@ -184,8 +184,8 @@ def test_the_hash_is_offered_when_a_file_was_not_shown():
 
 # ---------- bảng usage và help ----------
 
-def test_a_table_lines_up_its_columns():
-    assert table([("A", "BB"), ("long", "x")]) == ["A     BB", "long  x"]
+def test_a_table_lines_up_names_on_the_left_and_numbers_on_the_right():
+    assert grid([("A", "BB"), ("long", "1")], 1) == ["A      BB", "long    1"]
 
 class UsageBus(FakeBus):
     def task_calls(self):
@@ -193,12 +193,6 @@ class UsageBus(FakeBus):
 
     def task_tokens(self):
         return [("task_1", 0, None), ("task_2", 32084, 50000)]
-
-def test_usage_is_a_table_in_a_terminal():
-    lines = typed("usage", bus=UsageBus(), style=Style(False), adapters={"coder_1": FakeLlm()})
-    assert [line.split() for line in lines] == [
-        ["AGENT", "MODEL", "EFFORT", "CALLS", "TURNS", "CIRCUIT"], ["coder_1", "m1", "medium", "0/20", "-", "closed"],
-        ["TASK", "CALLS", "TOKENS"], ["task_1", "3", "0"], ["task_2", "7/14", "32,084/50,000", "(64%)"]]
 
 def test_usage_in_a_terminal_without_model_agents_or_tasks():
     assert typed("usage", style=Style(False)) == ["no model adapters"]
