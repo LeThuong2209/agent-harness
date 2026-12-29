@@ -431,11 +431,12 @@ def test_a_failed_call_leaves_no_trace_in_the_history(make):
     adapter.receive(message("two", id_="msg_002"), ctx())
     assert len(adapter.seen[1]["messages"]) == 1
 
-def test_malformed_output_leaves_no_trace_in_the_history(make):
+def test_malformed_output_leaves_the_message_and_an_empty_reply_in_the_history(make):
     adapter = make(["not json", output_text()])
     assert code_of(adapter.receive, message("one"), ctx()) == "bad_output"
     adapter.receive(message("two", id_="msg_002"), ctx())
-    assert len(adapter.seen[1]["messages"]) == 1
+    first, reply, _ = adapter.seen[1]["messages"]
+    assert "one" in first["content"] and reply == {"role": "assistant", "content": '{"outputs": []}'}
 
 def test_an_unexpected_exception_becomes_a_generic_error_without_its_message(make):
     adapter = make([RuntimeError(MARKER)])

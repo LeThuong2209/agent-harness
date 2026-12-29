@@ -97,6 +97,9 @@ class FakeBus:
     def take_call_stops(self):
         return []
 
+    def take_refused_replies(self):
+        return []
+
     def take_token_stops(self):
         return []
 

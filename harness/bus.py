@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from collections import Counter, deque
-from harness.adapter import AgentAdapter, AgentContext
+from harness.adapter import MAX_OUTPUTS, REFUSED_REPLIES, AgentAdapter, AgentContext
 from harness.approvals import RequestState
 from harness.auditlog import AuditLogError
 from harness.gateway import GatewayError, Status, ToolResult
@@ -53,6 +53,8 @@ MAX_TASK_HOPS = 100
 _FINISH = "task.report"
 # Task đã có báo cáo cuối, chờ chủ dự án; hoặc đã được chủ dự án đóng.
 _REPORTED, _DONE = "awaiting_merge", "done"
+_REFUSED_NOTE = (f"Nothing in your last reply was done. Reply again: one JSON object in the required format, with at most {MAX_OUTPUTS} items. "
+                 "Send the rest in a later turn.")
 _RECORDED_NOTE = "Recorded only: not delivered. Messages between agents go through kind: message."
 
 def _is_int(value):
@@ -266,6 +268,9 @@ class Bus:
         self._time_stops = {}
         self._tool_stops = {}
         self._token_stops = {}
+        # (agent, task) đã được báo là câu trả lời bị bỏ và chưa trả lời đúng lần nào từ đó.
+        self._refused = set()
+        self._refused_again = []
         self._turn = None
 
     @property
@@ -668,6 +673,11 @@ class Bus:
         stops, self._call_stops = self._call_stops, []
         return stops
 
+    def take_refused_replies(self):
+        """Các câu trả lời bị bỏ mà agent không được báo nữa: `(agent_id, task_id, mã lỗi)`. Mỗi lần chỉ trả một lần."""
+        refused, self._refused_again = self._refused_again, []
+        return refused
+
     def take_new_approvals(self):
         """Id các yêu cầu chờ duyệt chưa báo, theo thứ tự gửi; mỗi yêu cầu chỉ trả một lần, đã trả lời rồi thì bỏ."""
         new, self._new_approvals = self._new_approvals, []
@@ -918,9 +928,13 @@ class Bus:
                 self._report_cancelled(agent_id, task_id, turn)
             else:
                 self._alert("adapter_error", agent=agent_id, task_id=task_id, error_type=type(exc).__name__)
+                code = getattr(exc, "code", None)
+                if code in REFUSED_REPLIES:
+                    self._reply_refused(agent_id, parent, code)
             return
         finally:
             self._add_tokens(agent_id, task_id)
+        self._refused.discard((agent_id, task_id))
         if not isinstance(outputs, list):
             self._alert("bad_output", agent=agent_id, task_id=task_id,
                         output_type=type(outputs).__name__)
@@ -935,6 +949,18 @@ class Bus:
             self._handle_output(agent_id, parent, raw)
         # Hủy đến sau output cuối: tin đã nhận và action đã chạy không thu hồi được; chỉ báo.
         self._report_cancelled(agent_id, task_id, turn)
+
+    def _reply_refused(self, agent_id, parent, code):
+        """Báo cho agent rằng câu trả lời bị bỏ; hỏng liền lần nữa thì chỉ báo chủ dự án, kẻo hai bên lặp mãi."""
+        key = (agent_id, parent.task_id)
+        if key in self._refused:
+            self._refused_again.append((*key, code))
+            return
+        self._refused.add(key)
+        body = json.dumps({"status": "reply_refused", "error": code, "note": _REFUSED_NOTE}, sort_keys=True, separators=(",", ":"))
+        message = self._send_harness(agent_id, parent, body, TrustLevel.AGENT)
+        if message is not None:
+            self._check_hop(message)
 
     def _handle_output(self, sender_id, parent, raw):
         try:
@@ -1176,28 +1202,34 @@ class Bus:
             self._release()
 
     def _send_result(self, agent_id, parent, result):
+        untrusted = result.trust == TrustLevel.UNTRUSTED_DATA.value
+        trust = TrustLevel.UNTRUSTED_DATA if untrusted else TrustLevel.AGENT
+        message = self._send_harness(agent_id, parent, _result_body(result), trust)
+        if message is None:
+            self._taint_if_needed(result, parent.task_id)
+            return
+        if result.taints is True:
+            self._untrusted_ids.add(message.id)
+            self._taint_task(parent.task_id, message.id)
+        self._check_hop(message)
+
+    def _send_harness(self, agent_id, parent, body, trust):
+        """Xếp một tin của harness cho agent; trả về tin đó, hoặc `None` nếu tin bị bỏ. Người gọi tự kiểm tra hop."""
         task_id = parent.task_id
         if agent_id in self._killed_agents or task_id in self._killed_tasks or self._is_full():
             self._alert("result_dropped", agent=agent_id, task_id=task_id)
-            self._taint_if_needed(result, task_id)
-            return
-        untrusted = result.trust == TrustLevel.UNTRUSTED_DATA.value
+            return None
         message = Message(
-            id=self._next_id(), from_=HARNESS_ID, to=agent_id, type=MessageType.RESULT,
-            trust=TrustLevel.UNTRUSTED_DATA if untrusted else TrustLevel.AGENT,
-            body=_result_body(result), refs=(), task_id=task_id, hop=parent.hop + 1,
+            id=self._next_id(), from_=HARNESS_ID, to=agent_id, type=MessageType.RESULT, trust=trust,
+            body=body, refs=(), task_id=task_id, hop=parent.hop + 1,
         )
         try:
             self._log.append("message", self._harness_message_data(message))
         except _UNLOGGABLE:
             self._alert("unloggable_output", agent=agent_id, task_id=task_id)
-            self._taint_if_needed(result, task_id)
-            return
+            return None
         self._accept(message)
-        if result.taints is True:
-            self._untrusted_ids.add(message.id)
-            self._taint_task(task_id, message.id)
-        self._check_hop(message)
+        return message
 
     def _taint_if_needed(self, result, task_id):
         # Kết quả không tin được vẫn taint task khi bị bỏ: agent không thấy nó nhưng lệnh đã chạy.

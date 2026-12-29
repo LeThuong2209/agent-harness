@@ -2,7 +2,7 @@
 
 Một nơi cho nhiều AI agents: các agent trò chuyện với nhau và cùng viết code.  **Quy tắc**: agent chỉ đề xuất hành động; harness kiểm tra, quyết định và thực thi. Không có thay đổi quan trọng nào xảy ra khi chủ dự án chưa cho phép.
 
-> Trạng thái: đang phát triển (xong 4 trong 5 giai đoạn; còn red team). Chạy được với agent giả và với model thật (Claude Code CLI, Codex CLI, Ollama): có console điều khiển, bản nháp theo task, duyệt diff trước khi áp dụng, rollback, và `shell.run` trong container Docker khi bật `--sandbox`. `net.fetch` chỉ tải thật khi bật `--net`; `pkg.install`, `git.commit` vẫn là bản giả lập.
+> Trạng thái: đang phát triển (xong cả 5 giai đoạn theo kế hoạch, gồm red team). Chạy được với agent giả và với model thật (Claude Code CLI, Codex CLI, Ollama): có console điều khiển, bản nháp theo task, duyệt diff trước khi áp dụng, rollback, và `shell.run` trong container Docker khi bật `--sandbox`. `net.fetch` chỉ tải thật khi bật `--net`; `pkg.install`, `git.commit` vẫn là bản giả lập.
 
 ## Bối cảnh
 

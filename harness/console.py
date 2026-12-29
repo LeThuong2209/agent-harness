@@ -558,6 +558,10 @@ class Console:
                 name = sanitize(action_id)
                 self._say(f"approval needed: {line}")
                 self._say(f"next: approve {name} or deny {name}")
+        for agent_id, task_id, code in self._bus.take_refused_replies():
+            agent, task = sanitize(agent_id), sanitize(task_id)
+            self._say(f"agent {agent} in task {task}: two replies in a row were refused ({code}) and nothing in them ran; "
+                      f"say {agent} {task} <text> tries again")
         for task_id, hop, limit in self._bus.take_hop_stops():
             task = sanitize(task_id)
             self._say(f"task {task} stopped: hop {hop} is over the limit {limit}; resume-task {task} <n> continues it")

@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from harness.adapter import AgentAdapter
+from harness.adapter import MAX_OUTPUTS, REFUSED_REPLIES, AgentAdapter
 from harness.policy_engine import ARG_SCHEMAS, OPTIONAL_ARGS
 from harness.roles import Role
 from harness.schema import TrustLevel
@@ -24,13 +24,14 @@ from harness.schema import TrustLevel
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # `ultra` tự giao việc cho sub-agent: chỉ dùng khi chủ dự án bật `allow_ultra`.
 _ULTRA = "ultra"
-MAX_OUTPUTS = 8
 MAX_OUTPUT = 1_000_000
 DEFAULT_MAX_CALLS = 20
 DEFAULT_TIMEOUT = 300
 DEFAULT_HISTORY_CHARS = 60_000
 DEFAULT_MAX_FAILURES = 3
 DEFAULT_COOLDOWN = 300
+# Thế chỗ câu trả lời bị bỏ trong lịch sử: đúng định dạng, và không chép lại câu trả lời đó.
+_EMPTY_REPLY = '{"outputs": []}'
 _MODEL = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 _ITEM_KEYS = ("kind", "to", "type", "body", "action", "args_json")
 _NULLABLE = {"type": ["string", "null"]}
@@ -390,6 +391,9 @@ class LlmAdapter(AgentAdapter):
         self._record(context, called=True, ok=error is None, code=None if error is None else error.code, duration=duration,
                      prompt=prompt_chars, output=output_chars, tokens=tokens)
         if error is not None:
+            if error.code in REFUSED_REPLIES:
+                # Giữ tin đã giao: Bus sẽ bảo agent trả lời lại, và nó phải còn thấy việc được giao.
+                self._history.add(context.task_id, user, _EMPTY_REPLY)
             raise error
         self._history.add(context.task_id, user, reply)
         return outputs

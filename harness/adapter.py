@@ -2,6 +2,11 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from harness.roles import Role
 
+# Số đề xuất tối đa trong một câu trả lời của model.
+MAX_OUTPUTS = 8
+# Mã lỗi của một câu trả lời bị bỏ cả: agent sửa được, nên Bus báo lại cho nó (3.61). Lỗi khác thì không.
+REFUSED_REPLIES = ("bad_output", "too_many_outputs")
+
 @dataclass(frozen=True)
 class AgentContext:
     agent_id: str

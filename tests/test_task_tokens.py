@@ -261,7 +261,8 @@ def test_an_agent_cannot_raise_the_limit(log, events, alerts):
 def spend(log, reply, **options):
     """Một lần gọi model giả qua Bus; trả về số token đã tính cho task."""
     bus = Bus(log)
-    adapter = FakeLlm([reply], log=log, agent_id="lead_1", role=Role.LEAD, **options)
+    # Câu trả lời bị bỏ thì agent được gọi lại một lần (3.61): lượt đó tốn 0 token.
+    adapter = FakeLlm([reply, Completion(output_text(), 0, 0)], log=log, agent_id="lead_1", role=Role.LEAD, **options)
     bus.register("lead_1", Role.LEAD, adapter)
     bus.post_human("lead_1", "go", "task_1")
     bus.run()
