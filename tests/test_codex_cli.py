@@ -198,6 +198,10 @@ def test_the_system_prompt_comes_from_the_peers_of_the_context(make, fake_codex)
     make().receive(message(), AgentContext(agent_id="lead_1", role=Role.LEAD, task_id="task_1", peers=peers))
     assert fake_codex.calls()[0]["stdin"].startswith(build_system_prompt(Role.LEAD, ACTIONS, peers) + "\n")
 
+def test_codex_is_not_told_about_a_tool_only_claude_has(make, fake_codex):
+    make().receive(message(), ctx())
+    assert "StructuredOutput" not in fake_codex.calls()[0]["stdin"]
+
 # ---------- danh mục model rút gọn (bỏ công cụ của Codex) ----------
 
 def sent_catalog(fake_codex, call=0):

@@ -2,7 +2,7 @@ import os
 import pytest
 from harness.adapter import AgentAdapter
 from harness.adapter import AgentContext
-from harness.claude_cli import TRANSCRIPT_NOTE, ClaudeCliAdapter
+from harness.claude_cli import ANSWER_NOTE, TRANSCRIPT_NOTE, ClaudeCliAdapter
 from harness.codex_cli import CodexCliAdapter
 from harness.llm import AdapterError, build_system_prompt
 from harness.ollama import OllamaAdapter
@@ -339,7 +339,7 @@ def test_build_adapter_tells_a_claude_agent_the_roles_actions(log, fake_claude, 
         AgentContext(agent_id="lead_1", role=Role.LEAD, task_id="task_1", tainted=False),
     )
     argv = fake_claude.calls()[0]["argv"]
-    assert argv[argv.index("--system-prompt") + 1] == build_system_prompt(Role.LEAD, ("fs.read", "msg.send")) + "\n" + TRANSCRIPT_NOTE
+    assert argv[argv.index("--system-prompt") + 1] == build_system_prompt(Role.LEAD, ("fs.read", "msg.send")) + "\n" + TRANSCRIPT_NOTE + "\n" + ANSWER_NOTE
 
 # ---------- agent codex-cli (7b-3) ----------
 
@@ -486,4 +486,4 @@ def test_a_cli_agent_is_told_its_zones(log, fake_claude, monkeypatch):
         AgentContext(agent_id="lead_1", role=Role.LEAD, task_id="task_1", tainted=False),
     )
     argv = fake_claude.calls()[0]["argv"]
-    assert argv[argv.index("--system-prompt") + 1] == build_system_prompt(Role.LEAD, ("fs.read", "msg.send"), (), ("workspace/**",)) + "\n" + TRANSCRIPT_NOTE
+    assert argv[argv.index("--system-prompt") + 1] == build_system_prompt(Role.LEAD, ("fs.read", "msg.send"), (), ("workspace/**",)) + "\n" + TRANSCRIPT_NOTE + "\n" + ANSWER_NOTE

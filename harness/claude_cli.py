@@ -13,6 +13,9 @@ from harness.llm import OUTPUT_SCHEMA, AdapterError, Completion, LlmAdapter, run
 
 TRANSCRIPT_NOTE = ('The conversation is given as turns; each turn starts with a "### user" or "### assistant" line. '
                    'Answer only the last "### user" turn.')
+# Lời dặn chung bảo trả về một đối tượng JSON; viết nó thành chữ thì CLI bắt gọi công cụ này và model trả lời lại từ đầu (tốn gấp đôi).
+ANSWER_NOTE = ("Give that JSON object by calling the StructuredOutput tool, exactly once. Never write it as text: text is thrown away "
+               "and you would have to answer again.")
 _NOT_FOUND = 404
 _INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
@@ -42,7 +45,7 @@ class ClaudeCliAdapter(LlmAdapter):
             self._executable, "-p", "--output-format", "json", "--tools", "", "--no-session-persistence",
             "--setting-sources", "", "--disable-slash-commands", "--strict-mcp-config",
             "--model", model, "--effort", effort,
-            "--system-prompt", system + "\n" + TRANSCRIPT_NOTE, "--json-schema", json.dumps(OUTPUT_SCHEMA),
+            "--system-prompt", "\n".join((system, TRANSCRIPT_NOTE, ANSWER_NOTE)), "--json-schema", json.dumps(OUTPUT_SCHEMA),
         ]
 
     def _complete(self, system, messages, model, effort, timeout):

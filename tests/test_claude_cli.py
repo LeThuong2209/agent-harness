@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fakes import claude_json, claude_ok, output_text, schema_action, schema_message
 from harness.adapter import AgentContext
-from harness.claude_cli import TRANSCRIPT_NOTE, ClaudeCliAdapter, render_transcript
+from harness.claude_cli import ANSWER_NOTE, TRANSCRIPT_NOTE, ClaudeCliAdapter, render_transcript
 from harness.console import apply_overrides
 from harness.llm import OUTPUT_SCHEMA, AdapterError, build_system_prompt, render_message
 from harness.roles import Role
@@ -103,7 +103,7 @@ def test_no_claude_on_the_path_is_refused(log, tmp_path, monkeypatch):
 def test_the_command_line_is_exactly_the_documented_one(make, fake_claude):
     make().receive(message(), ctx())
     argv = fake_claude.calls()[0]["argv"]
-    system = build_system_prompt(Role.CODER, ACTIONS) + "\n" + TRANSCRIPT_NOTE
+    system = build_system_prompt(Role.CODER, ACTIONS) + "\n" + TRANSCRIPT_NOTE + "\n" + ANSWER_NOTE
     assert argv[:-1] == [
         "-p", "--output-format", "json", "--tools", "", "--no-session-persistence", "--setting-sources", "",
         "--disable-slash-commands", "--strict-mcp-config", "--model", "claude-sonnet-5-5", "--effort", "medium",
@@ -134,7 +134,7 @@ def test_the_system_prompt_comes_from_the_peers_of_the_context(make, fake_claude
     peers = (("lead_1", Role.LEAD),)
     make().receive(message(), AgentContext(agent_id="coder_1", role=Role.CODER, task_id="task_1", peers=peers))
     argv = fake_claude.calls()[0]["argv"]
-    assert argv[argv.index("--system-prompt") + 1] == build_system_prompt(Role.CODER, ACTIONS, peers) + "\n" + TRANSCRIPT_NOTE
+    assert argv[argv.index("--system-prompt") + 1] == build_system_prompt(Role.CODER, ACTIONS, peers) + "\n" + TRANSCRIPT_NOTE + "\n" + ANSWER_NOTE
 
 def test_a_changed_model_and_effort_apply_from_the_next_call(make, fake_claude):
     adapter = make()
@@ -449,3 +449,7 @@ def test_a_failed_program_logs_null_turns(make, events):
     adapter = make((claude_json(is_error=True, result="x", num_turns=4), 1))
     assert receive_code(adapter) == "unavailable"
     assert turns_logged(events) is None
+
+def test_the_model_is_told_to_answer_through_the_tool_and_not_as_text():
+    # 3.76: viết thành chữ thì CLI bắt gọi `StructuredOutput` và model phải trả lời lại từ đầu.
+    assert "StructuredOutput" in ANSWER_NOTE and "exactly once" in ANSWER_NOTE and "Never write it as text" in ANSWER_NOTE
