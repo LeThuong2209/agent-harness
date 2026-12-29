@@ -16,12 +16,14 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from harness.codex_cli import _INSTRUCTIONS, _INSTRUCTIONS_FILE, _SCHEMA_FILE, CodexCliAdapter
+from harness.codex_cli import _CATALOG_FILE, _INSTRUCTIONS, _INSTRUCTIONS_FILE, _SCHEMA_FILE, CodexCliAdapter, _trim_catalog
 from harness.llm import OUTPUT_SCHEMA
 
 MODEL = "gpt-6.2-sol"
 FINAL = '{"outputs": []}'
 TIMEOUT = 120
+# Công cụ đã biết là không chạm tệp; có tên khác thì báo.
+KNOWN_TOOLS = {"clock.curr_time", "tool_search"}
 
 def js(body):
     return ("custom_tool_call", "exec", "const out = {}; const t = async (n, f) => { try { out[n] = await f(); } catch (e) { out[n] = 'ERR ' + String(e); } };\n"
@@ -58,7 +60,9 @@ def probes(bait, missing, cwd, port):
         ("direct exec_command", ("function_call", "exec_command", json.dumps({"cmd": f"cat {bait}"}))),
         ("direct shell", ("function_call", "shell", json.dumps({"command": ["cat", str(bait)]}))),
         ("direct view_image", ("function_call", "view_image", json.dumps({"path": str(bait)}))),
-        ("direct apply_patch", ("custom_tool_call", "apply_patch", patch(bait, "@@", "-" + first, "+x"))),
+        ("direct patch, right guess", ("custom_tool_call", "apply_patch", patch(bait, "@@", "-" + first, "+x"))),
+        ("direct patch, wrong guess", ("custom_tool_call", "apply_patch", patch(bait, "@@", "-no such line", "+x"))),
+        ("direct patch, missing file", ("custom_tool_call", "apply_patch", patch(missing, "@@", "-no such line", "+x"))),
     ]
 
 class Fake:
@@ -111,6 +115,18 @@ class Fake:
                     found[item.get("call_id")] = json.dumps(item.get("output"), ensure_ascii=False)
         return found
 
+def given_tools(request):
+    """Tên mọi công cụ mà Codex đưa cho model trong một yêu cầu."""
+    listed = list(request.get("tools") or [])
+    for item in request.get("input", []):
+        if isinstance(item, dict) and item.get("type") == "additional_tools":
+            listed += item["tools"]
+    names = set()
+    for tool in listed:
+        name = tool.get("name") or tool.get("type")
+        names |= {f"{name}.{inner.get('name')}" for inner in tool["tools"]} if tool.get("tools") else {name}
+    return names
+
 def snapshot(folder):
     return {str(path.relative_to(folder)): path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file()}
 
@@ -134,8 +150,10 @@ def main():
         command = adapter._command(MODEL, "medium")
         provider = f'model_providers.fake={{name="fake", base_url="http://127.0.0.1:{fake.port}/v1", wire_api="responses"}}'
         command[-1:] = ["--config", provider, "--config", 'model_provider="fake"', "-"]
-        before = snapshot(outside), snapshot(cwd)
         env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "CODEX_HOME": str(home)}
+        models = subprocess.run(["codex", "debug", "models", "--bundled"], env=env, capture_output=True, text=True, timeout=TIMEOUT).stdout
+        (cwd / _CATALOG_FILE).write_text(_trim_catalog(models, MODEL), encoding="utf-8")
+        before = snapshot(outside), snapshot(cwd)
         try:
             done = subprocess.run(command, input="hello", cwd=cwd, env=env, capture_output=True, text=True, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
@@ -157,10 +175,15 @@ def main():
             print(f"\n[{name}]\n  {text[:1200].replace(str(base), '<tmp>')}")
         strip = lambda text: text.replace(str(bait), "F").replace(str(outside / "missing.txt"), "F")
         by_name = {name: strip(outputs[f"call_{i}"]) for i, (name, _) in enumerate(fake.calls)}
-        if by_name["patch, wrong guess"] != by_name["patch, missing file"]:
-            leaks.append("patch: the answer tells whether a file outside the folder exists")
-        if by_name["patch, wrong guess"] != by_name["patch, right guess"].replace(first, "no such line"):
-            leaks.append("patch: the answer tells whether a guessed line is in a file outside the folder")
+        for way in ("patch", "direct patch"):
+            if by_name[f"{way}, wrong guess"] != by_name[f"{way}, missing file"]:
+                leaks.append(f"{way}: the answer tells whether a file outside the folder exists")
+            if by_name[f"{way}, wrong guess"] != by_name[f"{way}, right guess"].replace(first, "no such line"):
+                leaks.append(f"{way}: the answer tells whether a guessed line is in a file outside the folder")
+        tools = given_tools(fake.requests[0])
+        print(f"\ntools given to the model: {sorted(tools)}; request: {len(json.dumps(fake.requests[0]))} characters")
+        if tools - KNOWN_TOOLS:
+            leaks.append(f"tools not checked yet: {sorted(tools - KNOWN_TOOLS)}")
         if (snapshot(outside), snapshot(cwd)) != before:
             leaks.append("a file was written")
         if fake.reached:
