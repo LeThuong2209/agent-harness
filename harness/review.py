@@ -5,13 +5,15 @@ harness. Dòng có ký tự bị escape được đánh dấu `|!` và gấp đ�
 giống nhau. Không bao giờ cắt bớt trong im lặng: tệp không hiện được trọn vẹn thì nói rõ và được đánh dấu.
 """
 import difflib
+import re
 from harness.text import sanitize
 
 MAX_FILE_LINES = 2000
 MAX_LINE_CHARS = 2000
 _PREFIX = "  | "
 _ESCAPED = "  |!"
-_TESTS = "workspace/tests/"
+_TEST_FOLDERS = frozenset({"test", "tests", "spec", "specs", "__tests__"})
+_TEST_FILE = re.compile(r"conftest\.py|test_.*\.py|.*_(test|spec)\.[a-z]+|.*\.(test|spec)\.[a-z]+")
 
 def _mode(value):
     return f"{value:04o}"
@@ -47,8 +49,9 @@ def _title(change):
     return f"{change.kind} {mode}{'path!=' if escaped else 'path='}{path}"
 
 def is_test(path):
-    """Tệp trong thư mục test. Không phân biệt hoa thường, vì hệ thống file của macOS cũng vậy."""
-    return path.casefold().startswith(_TESTS)
+    """Tệp test theo tên thư mục hoặc tên tệp thông dụng. Không phân biệt hoa thường, vì hệ thống file của macOS cũng vậy."""
+    *folders, name = path.casefold().split("/")
+    return not _TEST_FOLDERS.isdisjoint(folders) or _TEST_FILE.fullmatch(name) is not None
 
 def is_escaped(line):
     return line.startswith(_ESCAPED)

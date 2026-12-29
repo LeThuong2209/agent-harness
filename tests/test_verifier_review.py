@@ -179,10 +179,15 @@ def test_a_test_file_that_cannot_be_shown_is_still_counted_and_first(new):
     lines = typed("changes task_1", review=reviewed(files=[item("workspace/src/a.py"), item("workspace/tests/t.py", b"x\n", new)]))[1]
     assert lines[0] == TESTS_CHANGED.format(1) and titles(lines)[0] == "workspace/tests/t.py"
 
-@pytest.mark.parametrize("path", ["workspace/src/tests/a.py", "workspace/tests_old/a.py", "workspace/src/test_a.py"])
-def test_files_outside_the_test_folder_do_not_warn(path):
+@pytest.mark.parametrize("path", ["workspace/src/a.py", "workspace/tests_old/a.py"])
+def test_files_that_are_not_tests_do_not_warn(path):
     lines = shown([path])
     assert titles(lines) == [path] and not any("test file(s) changed" in line for line in lines)
+
+@pytest.mark.parametrize("path", ["workspace/src/tests/a.py", "workspace/src/test_a.py", "tests/a.py"])
+def test_tests_outside_the_usual_folder_warn_too(path):
+    # 3.77: harness chạy trong dự án bất kỳ, nên test được nhận ra theo tên chứ không theo `workspace/tests/`.
+    assert shown([path])[0] == TESTS_CHANGED.format(1)
 
 @pytest.mark.parametrize("path", ["workspace/Tests/a.py", "WORKSPACE/TESTS/a.py"])
 def test_the_test_folder_is_found_in_any_letter_case(path):

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Lệnh `harness`: chạy được từ mọi thư mục. `-I` để Python không nạp mã nào từ thư mục đang đứng hay từ PYTHONPATH.
+self=$0
+while [ -L "$self" ]; do
+    link=$(readlink "$self")
+    case $link in
+        /*) self=$link ;;
+        *) self=$(dirname "$self")/$link ;;
+    esac
+done
+root=$(cd -P "$(dirname "$self")/.." && pwd) || exit 2
+python=$root/venv/bin/python
+if [ ! -x "$python" ]; then
+    echo "error: $python is missing; create the venv of the harness first" >&2
+    exit 2
+fi
+exec "$python" -I -c 'import sys; sys.path.append(sys.argv.pop(1)); from harness.launch import main; sys.exit(main(sys.argv[1:]))' "$root" "$@"

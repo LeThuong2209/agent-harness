@@ -1,0 +1,300 @@
+import json
+import os
+import stat
+import time
+import pytest
+import yaml
+from harness import init, launch, snapshot
+from harness.normalize import path_matches
+from harness.policy import load_policy
+from harness.project import check_exposure, load_project
+from harness.roles import Role
+from test_cli_run import ROOT, Session
+from test_launch import call, code, command, home
+from test_project import end
+
+# 3.77b: dò một dự án và sinh `harness.yaml` cùng `harness.policy.yaml`. Không gọi model.
+
+BOTH = ("claude", "codex")
+
+@pytest.fixture
+def folder(home):
+    made = home / "code" / "app"
+    made.mkdir(parents=True)
+    return made
+
+def fill(folder, *names, data="x"):
+    for name in names:
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data, encoding="utf-8")
+
+def made(folder, programs=BOTH):
+    """Ghi hai tệp rồi nạp lại bằng đúng hàm mà `work` dùng."""
+    init.create(init.propose(folder, programs))
+    project = load_project(folder)
+    policy = load_policy(project.policy)
+    check_exposure(policy, project)
+    return project, policy
+
+def can(policy, path, role=Role.CODER, zone="fs_read"):
+    return path_matches(path, getattr(policy.roles[role], zone)) and not path_matches(path, policy.forbidden_paths, case_sensitive=False)
+
+def writes(policy, path):
+    return can(policy, path, zone="fs_write")
+
+# ---------- vùng quyền ----------
+
+def test_a_python_project_gets_its_code_and_tests(folder):
+    fill(folder, "app/main.py", "tests/test_main.py", "docs/guide.md", "pyproject.toml", "README.md", "data/people.csv")
+    policy = made(folder)[1]
+    assert all(writes(policy, path) for path in ("app/main.py", "app/new/deep.py", "tests/test_new.py"))
+    assert all(can(policy, path) and not writes(policy, path) for path in ("docs/guide.md", "pyproject.toml", "README.md"))
+    assert not can(policy, "data/people.csv")
+
+def test_a_static_site_may_change_the_files_at_its_root(folder):
+    fill(folder, "index.html", "style.css")
+    policy = made(folder)[1]
+    assert writes(policy, "index.html") and writes(policy, "style.css") and not writes(policy, "other.html")
+
+def test_a_node_project_keeps_its_configuration_read_only(folder):
+    fill(folder, "src/a.ts", "package.json", "vite.config.ts", "node_modules/x/index.js")
+    policy = made(folder)[1]
+    assert writes(policy, "src/a.ts") and not can(policy, "node_modules/x/index.js")
+    assert all(can(policy, path) and not writes(policy, path) for path in ("package.json", "vite.config.ts"))
+
+def test_an_empty_project_gets_a_place_for_code_and_tests(folder):
+    policy = made(folder)[1]
+    assert writes(policy, "src/a.py") and writes(policy, "tests/test_a.py") and not can(policy, "a.py")
+
+def test_the_lead_reads_the_same_files_and_writes_nothing(folder):
+    fill(folder, "src/a.py", "README.md")
+    policy = made(folder)[1]
+    assert policy.roles[Role.LEAD].fs_read == policy.roles[Role.CODER].fs_read and policy.roles[Role.LEAD].fs_write == ()
+
+@pytest.mark.parametrize("path", [".env", "src/.env", "src/.ENV", "src/.env.local", "src/key.pem", "src/server.key", "src/id_rsa", "src/.npmrc", "src/credentials.json", "src/secrets.yaml",
+                                  "src/secrets/a.txt", "src/.git/config", ".github/workflows/a.yml", "harness.yaml", "harness.policy.yaml", "sandbox.yaml", "audit/work.log",
+                                  ".harness/audit/work.log", "src/node_modules/x.js", "src/__pycache__/a.pyc"])
+def test_private_files_are_out_of_reach(folder, path):
+    fill(folder, "src/a.py")
+    policy = made(folder)[1]
+    assert path_matches(path, policy.forbidden_paths, case_sensitive=False)
+
+def test_only_python_projects_may_ask_for_pytest(folder):
+    fill(folder, "src/a.js")
+    assert "shell.run" not in made(folder)[1].roles[Role.CODER].actions
+
+def test_a_python_project_may_run_pytest_on_its_tests_only(folder):
+    fill(folder, "src/a.py", "tests/test_a.py")
+    rule, = made(folder)[1].roles[Role.CODER].shell_allow
+    assert rule.program == "pytest" and rule.rest == ("-q", "-x", "-v", "tests/**")
+
+# ---------- thứ harness không nhận ----------
+
+def big(path, size):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.truncate(size)
+
+def scan(folder, policy):
+    """Đúng bước quét của bản nháp: ném lỗi nếu còn thứ nó không nhận."""
+    out = []
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        snapshot._scan(fd, "", policy.forbidden_paths, None, out, 0, snapshot.MAX_SNAPSHOT_FILE_BYTES, policy.roles[Role.CODER].fs_read)
+    finally:
+        os.close(fd)
+    return [name for name, _ in out]
+
+def test_what_a_draft_cannot_hold_is_left_out_and_named(folder, tmp_path):
+    fill(folder, "src/a.py", "src/one.py")
+    (tmp_path / "outside").write_text("x", encoding="utf-8")
+    (folder / "src" / "link").symlink_to(tmp_path / "outside")
+    os.link(folder / "src" / "one.py", folder / "src" / "two.py")
+    os.mkfifo(folder / "src" / "pipe")
+    big(folder / "src" / "movie.bin", snapshot.MAX_SNAPSHOT_FILE_BYTES + 1)
+    (folder / "src" / "a*b\n.py").write_text("x", encoding="utf-8")
+    plan = init.propose(folder, BOTH)
+    init.create(plan)
+    assert scan(folder, load_policy(folder / "harness.policy.yaml")) == ["src/a.py"]
+    shown = init.describe(plan)
+    assert "src/movie.bin" in shown and "src/link" in shown and "a*b\n" not in shown
+
+def test_the_heaviest_folder_without_code_is_left_out_when_the_project_is_too_big(folder):
+    fill(folder, "src/a.py", "src/small/note.txt")
+    for number in range(6):
+        big(folder / "src" / "assets" / f"{number}.bin", 9 * 1024 * 1024)
+    policy = made(folder)[1]
+    assert not can(policy, "src/assets/0.bin") and can(policy, "src/a.py") and can(policy, "src/small/note.txt")
+
+def test_a_project_with_too_much_code_is_refused(folder):
+    for number in range(6):
+        big(folder / "src" / f"{number}.py", 9 * 1024 * 1024)
+    assert code(init.propose, folder, BOTH) == "project_too_big"
+
+def test_a_folder_with_too_many_problems_is_left_out_as_a_whole(folder, tmp_path):
+    fill(folder, "src/a.py", "lib/b.py")
+    for number in range(init.MAX_HIDDEN + 1):
+        (folder / "lib" / f"l{number}").symlink_to(tmp_path)
+    policy = made(folder)[1]
+    assert can(policy, "src/a.py") and not can(policy, "lib/b.py")
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_a_folder_that_cannot_be_read_is_left_out(folder):
+    fill(folder, "src/a.py", "src/closed/b.py")
+    (folder / "src" / "closed").chmod(0)
+    try:
+        policy = made(folder)[1]
+        assert scan(folder, policy) == ["src/a.py"]
+    finally:
+        (folder / "src" / "closed").chmod(0o700)
+
+def test_a_symlink_at_the_root_is_never_followed(folder, tmp_path):
+    fill(tmp_path / "other", "x.py")
+    (folder / "lib").symlink_to(tmp_path / "other")
+    (folder / "main.py").symlink_to(tmp_path / "other" / "x.py")
+    policy = made(folder)[1]
+    assert not can(policy, "lib/x.py") and not can(policy, "main.py")
+
+# ---------- agent ----------
+
+@pytest.mark.parametrize("programs, kinds", [(BOTH, ["codex-cli", "claude-cli"]), (("claude",), ["claude-cli", "claude-cli"]), (("codex",), ["codex-cli", "codex-cli"]),
+                                             ((), ["codex-cli", "claude-cli"])])
+def test_the_agents_use_the_programs_on_this_machine(folder, programs, kinds):
+    project = made(folder, programs)[0]
+    assert [agent.kind for agent in project.scenario.agents] == kinds and project.to == "lead_1"
+
+def test_a_missing_program_is_reported(folder):
+    assert "not found" in init.describe(init.propose(folder, ())) and "not found" not in init.describe(init.propose(folder, BOTH))
+
+def test_every_task_gets_all_four_limits(folder):
+    assert set(made(folder)[0].limits) == {"max_calls", "max_tokens", "max_hop", "time_limit"}
+
+# ---------- ghi tệp ----------
+
+def test_proposing_writes_nothing(folder):
+    fill(folder, "src/a.py")
+    init.describe(init.propose(folder, BOTH))
+    assert sorted(path.name for path in folder.iterdir()) == ["src"]
+
+def test_the_files_are_private(folder):
+    made(folder)
+    assert [stat.S_IMODE((folder / name).stat().st_mode) for name in ("harness.yaml", "harness.policy.yaml")] == [0o600, 0o600]
+
+@pytest.mark.parametrize("name", ["harness.yaml", "harness.policy.yaml"])
+def test_an_existing_file_is_never_replaced(folder, name):
+    plan = init.propose(folder, BOTH)
+    fill(folder, name, data="mine")
+    assert code(init.create, plan) == "project_exists"
+    assert [path.name for path in folder.iterdir()] == [name] and (folder / name).read_text(encoding="utf-8") == "mine"
+
+def test_an_existing_file_is_noticed_before_the_owner_is_asked(folder, monkeypatch):
+    fill(folder, "harness.policy.yaml", data="mine")
+    monkeypatch.chdir(folder)
+    assert launch.main(["init"], ask=lambda: pytest.fail("asked")) == 2
+
+def test_a_dangling_symlink_is_not_written_through(folder, tmp_path):
+    (folder / "harness.yaml").symlink_to(tmp_path / "target")
+    assert code(init.create, init.propose(folder, BOTH)) == "project_exists" and not (tmp_path / "target").exists()
+
+# ---------- lệnh `harness` và `harness init` ----------
+
+@pytest.fixture
+def opened(monkeypatch):
+    calls = []
+    monkeypatch.setattr(launch, "_work", lambda argv: calls.append(argv) or 0)
+    return calls
+
+def test_the_first_run_asks_then_creates_and_opens(folder, opened, monkeypatch, capsys):
+    fill(folder, "src/a.py")
+    monkeypatch.chdir(folder)
+    assert launch.main(["--no-tui"], ask=lambda: True) == 0
+    assert (folder / "harness.yaml").exists() and "src/**" in capsys.readouterr().out
+    assert opened == [[str(folder.resolve()), "--no-tui", "--log", str(folder.resolve() / ".harness" / "audit" / "work.log")]]
+
+def test_a_no_leaves_the_folder_as_it_was(folder, opened, monkeypatch):
+    monkeypatch.chdir(folder)
+    assert launch.main([], ask=lambda: False) == 1 and list(folder.iterdir()) == [] and opened == []
+
+def test_init_creates_without_opening(folder, opened, monkeypatch):
+    monkeypatch.chdir(folder)
+    assert launch.main(["init"], ask=lambda: True) == 0 and (folder / "harness.yaml").exists() and opened == []
+
+def test_init_with_yes_does_not_ask(folder, opened, monkeypatch):
+    monkeypatch.chdir(folder)
+    assert launch.main(["init", "--yes"], ask=lambda: pytest.fail("asked")) == 0 and (folder / "harness.yaml").exists()
+
+def test_init_refuses_a_project_that_is_already_set_up(folder, monkeypatch, capsys):
+    monkeypatch.chdir(folder)
+    launch.main(["init", "--yes"])
+    before = (folder / "harness.yaml").read_bytes()
+    assert launch.main(["init", "--yes"]) == 2 and "project_exists" in capsys.readouterr().err and (folder / "harness.yaml").read_bytes() == before
+
+def test_the_first_run_sets_up_the_whole_git_repository(folder, opened, monkeypatch):
+    fill(folder, "src/deep/a.py")
+    (folder / ".git").mkdir()
+    monkeypatch.chdir(folder / "src" / "deep")
+    launch.main([], ask=lambda: True)
+    assert (folder / "harness.yaml").exists() and not (folder / "src" / "deep" / "harness.yaml").exists()
+
+def test_nothing_is_set_up_inside_the_harness_itself(monkeypatch, capsys, home):
+    monkeypatch.chdir(ROOT / "tests")
+    assert launch.main(["init", "--yes"]) == 2 and "folder_refused" in capsys.readouterr().err and not (ROOT / "tests" / "harness.yaml").exists()
+
+def test_without_a_terminal_nothing_is_written(command, folder):
+    result = call(command, folder, "--no-tui", stdin="y\n")
+    assert result.returncode == 2 and "harness init --yes" in result.stderr and list(folder.iterdir()) == []
+
+# ---------- trường hợp dễ cấp nhầm quyền ----------
+
+@pytest.mark.parametrize("name", ["src", "tests"])
+def test_a_folder_that_was_left_out_is_not_granted_as_the_default_place(folder, tmp_path, name):
+    fill(folder, f"{name}/a.py", "index.html")
+    for number in range(init.MAX_HIDDEN + 1):
+        (folder / name / f"l{number}").symlink_to(tmp_path)
+    policy = made(folder)[1]
+    assert not can(policy, f"{name}/a.py") and scan(folder, policy) == ["index.html"]
+
+def test_a_symlinked_src_is_not_granted(folder, tmp_path):
+    fill(tmp_path / "other", "x.py")
+    (folder / "src").symlink_to(tmp_path / "other")
+    assert not writes(made(folder)[1], "src/x.py")
+
+def test_a_project_where_nothing_may_be_written_is_refused(folder):
+    (folder / "src").write_text("a file", encoding="utf-8")
+    (folder / "tests").write_text("a file", encoding="utf-8")
+    assert code(init.propose, folder, BOTH) == "project_unsupported"
+
+def test_generated_folders_are_named_as_not_visible(folder):
+    fill(folder, "src/a.js", "node_modules/x/index.js")
+    assert "node_modules/" in init.propose(folder, BOTH).unseen
+
+# ---------- trọn đường: sinh cấu hình, giao việc, apply ----------
+
+def test_a_task_runs_and_is_applied_with_the_proposed_policy(folder):
+    fill(folder, "app/main.py", "tests/test_main.py", ".env")
+    init.create(init.propose(folder, BOTH))
+    path = folder / "harness.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    act = {"kind": "action", "action": "fs.write", "args": {"path": "app/main.py", "content": "changed"}}
+    scripts = {"lead_1": [[{"kind": "message", "to": "coder_1", "type": "task", "body": "do it"}]],
+               "coder_1": [[act, {**act, "args": {"path": "harness.policy.yaml", "content": "open"}}, {"kind": "action", "action": "fs.read", "args": {"path": ".env"}}]]}
+    data["agents"] = [{"id": agent["id"], "role": agent["role"], "kind": "mock", "script": scripts[agent["id"]]} for agent in data["agents"]]
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    before = (folder / "harness.policy.yaml").read_bytes()
+    log = launch.prepare_state(folder)
+    run = Session(["work", folder, "--no-tui", "--log", log])
+    run.send("new change it")
+    run.wait_for(lambda line: "task_1" in line)
+    for _ in range(100):
+        run.send("changes task_1")
+        if "app/main.py" in run.wait_for(lambda line: "main.py" in line or line.startswith("error")):
+            break
+        time.sleep(0.05)
+    shown = run.wait_for(lambda line: "apply task_1 " in line)
+    run.send(shown[shown.index("apply task_1 "):].split("  ")[0].strip())
+    run.wait_for(lambda line: line.startswith("ok apply"))
+    end(run)
+    assert (folder / "app" / "main.py").read_text(encoding="utf-8") == "changed" and (folder / "harness.policy.yaml").read_bytes() == before
+    entries = [json.loads(line) for line in open(log, encoding="utf-8")]
+    assert sum(entry["type"] == "decided" and entry["data"]["verdict"] == "DENY" for entry in entries) == 2

@@ -1,0 +1,271 @@
+"""Dò một dự án và đề xuất `harness.yaml` cùng `harness.policy.yaml`. Chỉ nhìn tên, loại và kích thước tệp; không gọi model.
+
+Mặc định là không thấy: agent chỉ được đọc thư mục mã, test, tài liệu và các tệp cấu hình quen thuộc ở gốc. Tên giống tệp bí mật
+bị cấm hẳn. Thứ mà bản nháp không nhận (symlink, tệp quá lớn...) bị loại đích danh để phiên đầu tiên không hỏng vì nó.
+"""
+import contextlib
+import os
+import stat
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from pathlib import Path
+import yaml
+from harness.console import ScenarioError
+from harness.normalize import path_matches
+from harness.project import FILE
+from harness.review import is_test
+from harness.snapshot import MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_TOTAL_BYTES
+
+POLICY_FILE = "harness.policy.yaml"
+PROGRAMS = ("claude", "codex")
+MAX_HIDDEN = 100
+_MAX_ENTRIES = 200_000
+_MAX_DEPTH = 60
+_MAX_SHOWN = 20
+_LEAD, _CODER = ("codex-cli", "gpt-6.2-sol"), ("claude-cli", "claude-sonnet-5-6")
+_LIMITS = {"max_calls": 14, "max_tokens": 50_000, "max_hop": 20, "time_limit": 900}
+_GENERATED = ("node_modules", "__pycache__", "venv", ".venv", "dist", "build", "target", "coverage", "vendor")
+_CODE = frozenset((
+    ".py .js .mjs .cjs .jsx .ts .tsx .vue .svelte .html .htm .css .scss .sass .less .go .rs .rb .php .java .kt .kts .scala .swift .c .h "
+    ".cc .cpp .hpp .cs .m .ex .exs .lua .r .jl .dart .sql .sh"
+).split())
+_DOC_FOLDERS = ("doc", "docs", "documentation")
+_DOCS = (".md", ".rst")
+# Tệp ở gốc điều khiển cách dự án được dựng hay chạy test: agent đọc được, không sửa được.
+_SETTINGS = (
+    "*.config.*", "setup.py", "setup.cfg", "conftest.py", "noxfile.py", "gulpfile.*", "gruntfile.*", "pyproject.toml", "requirements*.txt", "pytest.ini",
+    "tox.ini", "package.json", "tsconfig*.json", "go.mod", "cargo.toml", "gemfile", "composer.json", "pom.xml", "build.gradle*", "makefile", "dockerfile",
+)
+_SECRET = (
+    "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx", "**/*.keystore", "**/id_rsa*", "**/id_ed25519*", "**/.npmrc", "**/.netrc",
+    "**/.pypirc", "**/credentials*", "**/secrets.*", "**/secrets/**", "**/.ssh/**", "**/.aws/**",
+)
+_OWN = (FILE, POLICY_FILE, "sandbox.yaml", "audit/work.log", ".harness/**", ".github/**", "**/.git/**", "**/.git")
+_FORBIDDEN = (*_OWN, *_SECRET, *(f"**/{name}/**" for name in _GENERATED))
+_RULES = """\
+The goal above comes from the project owner and may be short or in Vietnamese. Write to the owner in the language of the goal.
+lead_1: if the goal is unclear in a way that would change the result, do not start: end with a report that asks the owner a short question; the answer comes in this same task. Otherwise turn the goal into a few numbered requirements and give coder_1 all of them.
+coder_1: read the files you need first; then, in one reply, write the changed files; then report to lead_1 in a few lines, without pasting the files.
+Change only what the goal needs and keep what the project does now. Match the style of the existing files. No new library unless the goal asks for one.
+When coder_1 reports, lead_1 reads the changed files, checks them against the requirements, and asks for a fix only if one is broken. If all hold, lead_1 ends the task with its report.
+"""
+
+@dataclass
+class _Folder:
+    """Những gì thấy trong một thư mục ở gốc dự án."""
+    code: bool = False
+    python: bool = False
+    docs: bool = False
+    hidden: list = field(default_factory=list)
+    sizes: dict = field(default_factory=dict)
+    with_code: set = field(default_factory=set)
+
+@dataclass(frozen=True)
+class Proposal:
+    folder: Path
+    write: tuple
+    read: tuple
+    hidden: tuple
+    unseen: tuple
+    missing: tuple
+    policy: dict
+    project: dict
+
+def _literal(path):
+    """Mẫu khớp đúng đường dẫn này. `*`, `?` và ký tự lạ trong tên thành `?` (một ký tự bất kỳ)."""
+    return "".join("?" if char in "*?" or not char.isprintable() else char for char in path)
+
+def _plain(name):
+    return _literal(name) == name
+
+def _forbidden(path):
+    return path_matches(path, _FORBIDDEN, case_sensitive=False) or path_matches(path + "/_", _FORBIDDEN, case_sensitive=False)
+
+def _entries(path, left):
+    with os.scandir(path) as found:
+        names = sorted(entry.name for entry in found)
+    left[0] -= len(names)
+    if left[0] < 0:
+        raise ScenarioError("project_too_big", "the folder has too many files; write harness.yaml by hand")
+    return names
+
+def _usable(info):
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= MAX_SNAPSHOT_FILE_BYTES
+
+def _look(path, relative, seen, left, depth=1):
+    """Dò `path` vào `seen`. Trả về số byte agent sẽ thấy ở đây."""
+    try:
+        names = _entries(path, left)
+    except OSError:
+        names = None
+    if names is None or depth > _MAX_DEPTH:
+        seen.hidden.append(_literal(relative) + "/**")
+        return 0
+    total, code = 0, False
+    for name in names:
+        inner = f"{relative}/{name}"
+        if _forbidden(inner):
+            continue
+        info = os.lstat(path / name)
+        if stat.S_ISDIR(info.st_mode) and _plain(name):
+            total += _look(path / name, inner, seen, left, depth + 1)
+            code = code or inner in seen.with_code
+        elif stat.S_ISDIR(info.st_mode):
+            seen.hidden.append(_literal(inner) + "/**")
+        elif not _usable(info) or not _plain(name):
+            seen.hidden.append(_literal(inner))
+        else:
+            total += info.st_size
+            suffix = os.path.splitext(name)[1].lower()
+            code = code or suffix in _CODE
+            seen.python = seen.python or suffix == ".py"
+            seen.docs = seen.docs or suffix in _DOCS
+    seen.sizes[relative] = total
+    if code:
+        seen.with_code.add(relative)
+        seen.code = True
+    return total
+
+def _fit(folders, extra):
+    """Loại các thư mục nặng nhất không có mã cho tới khi mọi thứ agent thấy vừa trần của bản nháp."""
+    total = extra + sum(seen.sizes.get(name, 0) for name, seen in folders.items())
+    while total > MAX_SNAPSHOT_TOTAL_BYTES:
+        heavy = [(size, -path.count("/"), path, seen) for seen in folders.values() for path, size in seen.sizes.items() if path not in seen.with_code]
+        size, _, path, seen = max(heavy, key=lambda item: item[:3], default=(0, 0, "", None))
+        if size == 0:
+            raise ScenarioError("project_too_big", "the code alone is over the limit of a draft; write harness.yaml by hand")
+        seen.hidden.append(_literal(path) + "/**")
+        total -= size
+        # Thư mục cha nhẹ đi đúng phần đã loại; mọi thứ bên dưới không còn được tính.
+        for other in list(seen.sizes):
+            if path.startswith(other + "/"):
+                seen.sizes[other] -= size
+            elif other == path or other.startswith(path + "/"):
+                seen.sizes[other] = 0
+
+def _setting(name):
+    return any(fnmatchcase(name.lower(), pattern) for pattern in _SETTINGS)
+
+def propose(folder, programs):
+    """Cấu hình đề xuất. `programs`: tên các CLI (`claude`, `codex`) có trên máy. Không ghi gì."""
+    folder = Path(folder)
+    left = [_MAX_ENTRIES]
+    folders, write, read, unseen, extra, python = {}, [], [], [], 0, False
+    for name in _entries(folder, left):
+        info = os.lstat(folder / name)
+        if name.startswith("."):
+            continue
+        if _forbidden(name):
+            unseen.append(_literal(name) + ("/" if stat.S_ISDIR(info.st_mode) else ""))
+            continue
+        if stat.S_ISDIR(info.st_mode) and _plain(name):
+            seen = _Folder()
+            _look(folder / name, name, seen, left)
+            if len(seen.hidden) <= MAX_HIDDEN and (seen.code or seen.docs or name.lower() in (*_DOC_FOLDERS, "src", "tests")):
+                folders[name] = seen
+            else:
+                unseen.append(name + "/")
+        elif not _usable(info) or not _plain(name):
+            unseen.append(_literal(name))
+        else:
+            suffix = os.path.splitext(name)[1].lower()
+            if suffix in _CODE and not _setting(name):
+                write.append(name)
+                python = python or suffix == ".py"
+            elif suffix in _DOCS or _setting(name):
+                read.append(name)
+            else:
+                unseen.append(name)
+                continue
+            extra += info.st_size
+    _fit(folders, extra)
+    python = python or any(seen.python for seen in folders.values())
+    places = [name for name, seen in folders.items() if seen.code or name.lower() in ("src", "tests")]
+    # Chỗ mặc định cho dự án còn trống. Đã có thứ cùng tên mà không nằm trong `places` nghĩa là nó vừa bị loại: không cấp lại.
+    free = [name for name in ("src", "tests") if not os.path.lexists(folder / name)]
+    if not write and all(is_test(f"{name}/_") for name in places):
+        places += [name for name in free if name == "src"]
+    if not any(is_test(f"{name}/_") for name in places):
+        places += [name for name in free if name == "tests"]
+    if not write and not places:
+        raise ScenarioError("project_unsupported", "found nothing that agents may change; write harness.yaml by hand")
+    places = sorted(set(places))
+    write = [f"{name}/**" for name in places] + write
+    read = [f"{name}/**" for name in folders if name not in places] + read
+    hidden = tuple(sorted(pattern for seen in folders.values() for pattern in seen.hidden))
+    tests = [f"{name}/**" for name in places if is_test(f"{name}/_")] if python else []
+    return Proposal(folder, tuple(write), tuple(read), hidden, tuple(unseen), tuple(name for name in PROGRAMS if name not in programs),
+                    _policy(write, read, hidden, tests), _project(programs))
+
+def _policy(write, read, hidden, tests):
+    coder = {"actions": ["msg.send", "fs.read", "fs.write", "fs.delete"], "fs_read": [*write, *read], "fs_write": [*write],
+             "needs_approval": ["fs.delete"], "max_tool_calls": 200}
+    if tests:
+        coder["actions"].append("shell.run")
+        coder["shell_allow"] = [{"program": "pytest", "rest": ["-q", "-x", "-v", *tests]}]
+    lead = {"actions": ["msg.send", "task.report", "fs.read"], "fs_read": [*write, *read], "max_tool_calls": 100}
+    return {"version": 1, "forbidden_paths": [*_FORBIDDEN, *hidden], "roles": {"coder": coder, "lead": lead}}
+
+def _project(programs):
+    lead, coder = _LEAD, _CODER
+    if "codex" in programs and "claude" not in programs:
+        coder = _LEAD
+    if "claude" in programs and "codex" not in programs:
+        lead = _CODER
+    agents = [{"id": name, "role": role, "kind": kind, "options": {"model": model, "effort": "medium", "max_calls": 60, "timeout_s": 180}}
+              for name, role, (kind, model) in (("lead_1", "lead", lead), ("coder_1", "coder", coder))]
+    return {"version": 1, "policy": POLICY_FILE, "agents": agents, "new_task": {"to": "lead_1", **_LIMITS, "rules": _RULES}}
+
+def _listed(title, names):
+    if not names:
+        return []
+    more = [f"  ... and {len(names) - _MAX_SHOWN} more"] if len(names) > _MAX_SHOWN else []
+    return [title, *(f"  {name}" for name in names[:_MAX_SHOWN]), *more]
+
+def describe(plan):
+    agents = [f"{agent['id']} ({agent['role']}): {agent['kind']} {agent['options']['model']}" for agent in plan.project["agents"]]
+    lines = [
+        f"No {FILE} here yet. Proposed configuration for {_literal(str(plan.folder))}:", "",
+        *_listed("Agents may read and change (in a draft; you apply it):", plan.write),
+        *_listed("Agents may only read:", plan.read),
+        *_listed("Left out, a draft cannot hold them:", plan.hidden),
+        *_listed("Not visible to agents:", plan.unseen),
+        "Never visible: .env files, keys, credentials, .git, .github and this configuration.",
+        *_listed("Agents:", agents),
+        f"Limits of each task: {_LIMITS['max_calls']} calls, {_LIMITS['max_tokens']} tokens, {_LIMITS['time_limit']} seconds",
+        *(f"warning: the program {name} was not found on this machine" for name in plan.missing),
+    ]
+    return "\n".join(lines)
+
+def check_free(folder):
+    for name in (FILE, POLICY_FILE):
+        if os.path.lexists(Path(folder) / name):
+            raise ScenarioError("project_exists", f"{name} is already there and is never replaced")
+
+def write_new(path, text):
+    """Ghi một tệp chưa tồn tại, chỉ chủ sở hữu đọc được. Không theo symlink, không đè."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+def _dump(comment, data):
+    return comment + yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=1000)
+
+def create(plan):
+    """Ghi cả hai tệp hoặc không ghi gì."""
+    texts = (
+        (POLICY_FILE, _dump("# Quyền của từng agent trong dự án này. Chỉ chủ dự án sửa. forbidden_paths luôn thắng fs_read và fs_write.\n", plan.policy)),
+        (FILE, _dump("# Agent, model và các trần cho mỗi việc giao bằng /new. Chỉ chủ dự án sửa. max_calls trong options tính cho cả phiên.\n", plan.project)),
+    )
+    written = []
+    try:
+        for name, text in texts:
+            write_new(plan.folder / name, text)
+            written.append(name)
+    except OSError as exc:
+        for name in written:
+            with contextlib.suppress(OSError):
+                os.unlink(plan.folder / name)
+        if isinstance(exc, FileExistsError):
+            raise ScenarioError("project_exists", "a configuration appeared meanwhile and is never replaced") from None
+        raise ScenarioError("project_unwritable", "cannot write the configuration into this folder") from None
