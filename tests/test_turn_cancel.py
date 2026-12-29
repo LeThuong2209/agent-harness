@@ -60,6 +60,22 @@ class Rig:
     def started(self):
         return len(self.fake.chats() if self.kind == "ollama" else self.fake.calls())
 
+def cancel_once_started(rig, event):
+    """Đặt `event` khi chương trình giả đã ghi nhận lần gọi. Hủy sớm hơn thì lượt sau sẽ lấy nhầm phản hồi chậm."""
+    def wait():
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                if rig.started():
+                    break
+            except ValueError:
+                pass  # dòng ghi nhận mới được ghi một phần
+            time.sleep(0.02)
+        event.set()
+    thread = threading.Thread(target=wait, daemon=True)
+    thread.start()
+    return thread
+
 @pytest.fixture(params=["ollama", "claude", "codex"])
 def rig(request, log):
     fake = request.getfixturevalue({"ollama": "fake_ollama", "claude": "fake_claude", "codex": "fake_codex"}[request.param])
@@ -147,16 +163,7 @@ def test_the_adapter_can_be_used_again_after_a_turn_was_cancelled(rig):
     rig.slow()
     event = threading.Event()
     adapter = rig.adapter(timeout=30)
-
-    def cancel_once_started():
-        # Hủy trước khi chương trình giả ghi nhận lần gọi thì lượt sau sẽ lấy nhầm phản hồi chậm.
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and not rig.started():
-            time.sleep(0.02)
-        event.set()
-
-    canceller = threading.Thread(target=cancel_once_started)
-    canceller.start()
+    canceller = cancel_once_started(rig, event)
     code_of(adapter, ctx(event))
     canceller.join()
     rig.fast()
@@ -184,12 +191,9 @@ def test_a_running_turn_cancel_does_not_count_towards_the_circuit_breaker(rig):
     adapter = rig.adapter(max_failures=1, timeout=30)
     rig.slow()
     event = threading.Event()
-    timer = threading.Timer(0.5, event.set)
-    timer.start()
-    try:
-        assert code_of(adapter, ctx(event)) == "cancelled"
-    finally:
-        timer.cancel()
+    canceller = cancel_once_started(rig, event)
+    assert code_of(adapter, ctx(event)) == "cancelled"
+    canceller.join()
     rig.fast()
     assert adapter.describe()["circuit"] == "closed"
     assert adapter.receive(message(), ctx()) == []
