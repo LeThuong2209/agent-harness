@@ -1,16 +1,18 @@
 import io
 import os
 import pty
+import queue
 import re
 import subprocess
 import sys
 from types import SimpleNamespace
 import pytest
 from harness.__main__ import _build, _parse_run
-from harness.console import _COMMANDS, _GROUPS, Console, ConsoleError, parse_command
+from harness.console import _COMMANDS, _GROUPS, EOF, Console, ConsoleError, parse_command
 from harness.gateway import Applied, GatewayError, Status, ToolResult
 from harness.policy_engine import Rule
-from harness.style import Activity, Style, WatchedGateway, WatchedTurns, style_for, table
+from harness.auditlog import verify
+from harness.style import GOODBYE_SECONDS, Activity, Style, WatchedGateway, WatchedTurns, style_for, table
 from test_cli_run import ROOT, args_for, env
 from test_console import FakeBus, FakeGateway, FakeLlm, FakeLog
 from test_review import HASH, Bus, change, reviewed
@@ -214,6 +216,27 @@ def test_help_shows_the_groups_and_the_short_names():
     assert all(f"{title}:" in lines for title, _ in _GROUPS)
     assert next(line for line in lines if line.startswith("approve ")).endswith("(viết tắt: a)")
 
+def test_help_has_one_column_for_commands_and_one_for_meanings():
+    lines = [line for line in typed("help") if not line.endswith(":")]
+    column = lines[0].index("liệt kê")
+    for line in lines:
+        assert line[column - 2:column] == "  " and line[column] != " " and "  " not in line[:column].rstrip()
+    assert len(lines) == len(_COMMANDS)
+
+@pytest.mark.parametrize("width", [80, 60, 20, 1])
+def test_help_wraps_the_meaning_inside_its_own_column(monkeypatch, width):
+    monkeypatch.setattr("harness.console.shutil.get_terminal_size", lambda *args: os.terminal_size((width, 24)))
+    wide, narrow = typed("help"), typed("help", style=Style(False))
+    column = wide[1].index("liệt kê")
+    assert all(line[:column].strip() == "" or line[column - 2:column] == "  " or line.endswith(":") for line in narrow)
+    assert " ".join(" ".join(narrow).split()) == " ".join(" ".join(wide).split())
+    assert width < 80 or max(map(len, narrow)) <= width
+
+def test_help_paints_only_the_command_column(monkeypatch):
+    monkeypatch.setattr("harness.console.shutil.get_terminal_size", lambda *args: os.terminal_size((200, 24)))
+    line = next(line for line in typed("help", style=Style(True)) if "deny <action_id>" in line)
+    assert re.fullmatch(r"\x1b\[36mdeny <action_id> *\x1b\[0m  từ chối \(viết tắt: d\)", line)
+
 # ---------- dòng hoạt động ----------
 
 def action(name="fs.write", **args):
@@ -363,3 +386,78 @@ def test_a_real_terminal_gets_the_activity_and_the_color(env, variables, color):
     assert (f"{RED}error unknown_command{RESET}" in text) is color
     assert (f"\x1b[2m* coder_1 wrote workspace/src/new.py{RESET}" in text) is color
     assert bool(re.search("\x1b", text)) is color
+
+# ---------- lời chào lúc quit ----------
+
+class Naps(list):
+    def __call__(self, seconds):
+        self.append(seconds)
+
+def goodbye(style=None, width=100):
+    out, naps = io.StringIO(), Naps()
+    (style or Style(True)).goodbye(out, width=width, sleep=naps)
+    return out.getvalue(), naps
+
+def plain(text):
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+
+def test_the_goodbye_appears_letter_by_letter_in_half_a_second():
+    text, naps = goodbye()
+    assert GOODBYE_SECONDS == 0.5 and sum(naps) == pytest.approx(0.5) and len(naps) == 6
+    frames = text.split("\x1b[5A")
+    sizes = [plain(frame).count("█") for frame in frames]
+    assert len(frames) == 7 and sizes == sorted(set(sizes)) and all(frame.count("\n") == 5 for frame in frames)
+
+def test_the_goodbye_is_large_and_colored_and_leaves_the_color_off():
+    text, _ = goodbye()
+    last = text.split("\x1b[5A")[-1]
+    assert len(set(re.findall(r"\x1b\[1;3\dm", last))) >= 3
+    assert all(line.endswith(RESET) for line in last.splitlines()) and text.endswith("\n")
+
+def test_without_color_the_goodbye_is_drawn_once_with_no_escapes():
+    text, naps = goodbye(Style(False))
+    assert "\x1b" not in text and text.count("\n") == 5 and naps == []
+    assert text.splitlines() == [line.rstrip() for line in plain(goodbye()[0].split("\x1b[5A")[-1]).splitlines()]
+
+def test_a_narrow_terminal_gets_one_short_line():
+    size = max(map(len, goodbye(Style(False))[0].splitlines()))
+    assert goodbye(width=size)[0].count("\n") > 1
+    text, naps = goodbye(width=size - 1)
+    assert plain(text) == "GOOD BYE\n" and naps == []
+
+@pytest.mark.parametrize("error", [OSError, UnicodeEncodeError("ascii", "x", 0, 1, "x"), KeyboardInterrupt])
+def test_a_broken_goodbye_is_ignored(error):
+    def sleep(seconds):
+        raise error
+    Style(True).goodbye(io.StringIO(), width=100, sleep=sleep)
+
+class Lines(list):
+    """Hàng đợi lệnh giả cho `serve`."""
+    def get_nowait(self):
+        if not self:
+            raise queue.Empty
+        return self.pop(0)
+
+def served(line, log=None, style=None, monkeypatch=None):
+    calls, out = [], io.StringIO()
+    if style is not None:
+        monkeypatch.setattr(style, "goodbye", lambda stream, **kwargs: calls.append(stream.getvalue()), raising=False)
+    gateway = FakeGateway()
+    gateway.unapplied = lambda: []
+    code = Console(FakeBus(), gateway, log or FakeLog(), out, style=style).serve(Lines([line]))
+    return code, calls
+
+def test_quit_says_goodbye_after_the_anchor(monkeypatch):
+    code, calls = served("quit", style=Style(True), monkeypatch=monkeypatch)
+    assert code == 0 and len(calls) == 1 and "anchor " in calls[0]
+
+def test_end_of_input_and_a_failed_log_get_no_goodbye(monkeypatch):
+    assert served(EOF, style=Style(True), monkeypatch=monkeypatch) == (0, [])
+    assert served("quit", log=FakeLog(True), style=Style(True), monkeypatch=monkeypatch) == (1, [])
+
+def test_quit_through_a_pipe_has_no_goodbye():
+    assert served("quit") == (0, [])
+
+def test_a_real_terminal_ends_with_the_goodbye_and_an_intact_log(env):
+    text = in_terminal(env, "quit\n")
+    assert text.index("anchor ") < text.index("█") and verify(env["log"]) > 0

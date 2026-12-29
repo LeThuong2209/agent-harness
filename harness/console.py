@@ -10,7 +10,9 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import stat
+import textwrap
 import threading
 from dataclasses import dataclass, field
 import yaml
@@ -80,6 +82,8 @@ _COMMANDS = {
     "help": ((), "help: danh sách lệnh"),
     "quit": ((), "quit: dừng ngay"),
 }
+# Cột ý nghĩa của `help` không hẹp hơn mức này, kể cả khi terminal quá nhỏ.
+_MIN_MEANING = 24
 _SHORT = {"a": "approve", "d": "deny", "c": "changes", "u": "usage", "p": "pending"}
 _GROUPS = (
     ("Duyệt", ("pending", "approve", "approve-rest", "deny", "deny-pause")),
@@ -562,7 +566,10 @@ class Console:
                 if item is EOF:
                     closing = True
                 elif not self.handle(item):
-                    return self._finish("quit", 0)
+                    code = self._finish("quit", 0)
+                    if code == 0 and self._style is not None:
+                        self._style.goodbye(self._out, width=shutil.get_terminal_size().columns)
+                    return code
         except KeyboardInterrupt:
             self._say("interrupted")
             return self._finish("interrupt", 130)
@@ -730,11 +737,25 @@ class Console:
             self._help()
 
     def _help(self):
+        """Hai cột: cách gõ và ý nghĩa. Trong terminal, ý nghĩa dài thì xuống dòng trong cột của nó."""
         short = {name: letter for letter, name in _SHORT.items()}
+        parts = {name: text.split(": ", 1) for name, (_, text) in _COMMANDS.items()}
+        left = max(len(usage) for usage, _ in parts.values())
         for title, names in _GROUPS:
             self._say(f"{title}:", "title")
             for name in names:
-                self._say(_COMMANDS[name][1] + (f" (viết tắt: {short[name]})" if name in short else ""))
+                usage, meaning = parts[name]
+                if name in short:
+                    meaning += f" (viết tắt: {short[name]})"
+                lines = [meaning]
+                usage = usage.ljust(left)
+                if self._style is not None:
+                    room = max(shutil.get_terminal_size().columns - left - 2, _MIN_MEANING)
+                    lines = textwrap.wrap(meaning, room, break_on_hyphens=False)
+                    usage = self._style.paint(usage, "command")
+                self._say(f"{usage}  {lines[0]}", "quote")
+                for line in lines[1:]:
+                    self._say(" " * (left + 2) + line, "quote")
 
     def _warn_unverified(self, verified):
         # None: policy không có Verifier, không có gì để chờ.

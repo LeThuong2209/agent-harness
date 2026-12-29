@@ -22,12 +22,24 @@ _STARTS = (
     (re.compile(r"report "), _BOLD),
     (re.compile(r"note: |\* "), _DIM),
 )
-_KINDS = {"title": _BOLD, "quote": None}
+_KINDS = {"title": _BOLD, "command": _CYAN, "quote": None}
 # Ký tự đứng ngay sau tiền tố bốn ký tự (`  | ` hoặc `  |!`) của một dòng diff.
 _SIGNS = {"+": _GREEN, "-": _RED, "@": _CYAN}
 _SIGN_AT = 4
 _VERBS = {"fs.write": "wrote", "fs.read": "read", "fs.delete": "deleted", "net.fetch": "fetched", "shell.run": "ran"}
 _TARGETS = {"net.fetch": "url", "shell.run": "command"}
+GOODBYE_SECONDS = 0.5
+_FONT = {
+    "G": (" ████ ", "██    ", "██ ███", "██  ██", " ████ "),
+    "O": (" ████ ", "██  ██", "██  ██", "██  ██", " ████ "),
+    "D": ("█████ ", "██  ██", "██  ██", "██  ██", "█████ "),
+    "B": ("█████ ", "██  ██", "█████ ", "██  ██", "█████ "),
+    "Y": ("██  ██", "██  ██", " ████ ", "  ██  ", "  ██  "),
+    "E": ("██████", "██    ", "█████ ", "██    ", "██████"),
+    " ": ("   ",) * 5,
+}
+_GOODBYE = "GOOD BYE"
+_RAINBOW = (31, 33, 32, 36, 34, 35)
 
 class Style:
     def __init__(self, color):
@@ -45,6 +57,36 @@ class Style:
         if kind is not None:
             return _KINDS[kind]
         return next((code for pattern, code in _STARTS if pattern.match(text)), None)
+
+    def goodbye(self, out, *, width, sleep=time.sleep):
+        """Chữ GOOD BYE lớn, hiện từng chữ cái trong `GOODBYE_SECONDS`. Chỉ để vui: hỏng hay bị Ctrl-C thì thôi, không đổi mã thoát."""
+        try:
+            whole = _banner(len(_GOODBYE), False)
+            if width < max(map(len, whole)):
+                out.write(self.paint(_GOODBYE, "title") + "\n")
+            elif not self._color:
+                out.write("\n".join(whole) + "\n")
+            else:
+                stops = [count for count in range(1, len(_GOODBYE) + 1) if _GOODBYE[count - 1] != " "]
+                for index, count in enumerate(stops):
+                    if index:
+                        sleep(GOODBYE_SECONDS / (len(stops) - 1))
+                        # Lên lại đầu hình rồi vẽ đè, thêm một chữ cái.
+                        out.write(f"\x1b[{len(whole)}A")
+                    out.write("\n".join(_banner(count, True)) + "\n")
+                    out.flush()
+            out.flush()
+        except (Exception, KeyboardInterrupt):
+            pass
+
+def _banner(count, color):
+    lines = []
+    for row in range(len(_FONT[" "])):
+        cells = [_FONT[letter][row] for letter in _GOODBYE[:count]]
+        if color:
+            cells = [f"\x1b[1;{_RAINBOW[index % len(_RAINBOW)]}m{cell}" for index, cell in enumerate(cells)]
+        lines.append(" ".join(cells) + _RESET if color else " ".join(cells).rstrip())
+    return lines
 
 def style_for(stream, env):
     """`None` khi `stream` không phải terminal: đầu ra giữ nguyên dạng cũ cho script đọc."""
