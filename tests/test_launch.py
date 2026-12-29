@@ -1,9 +1,11 @@
 import os
+import runpy
 import shutil
 import stat
 import subprocess
 import sys
 import tomllib
+from types import ModuleType
 import pytest
 from harness import launch
 from harness.console import ScenarioError
@@ -196,7 +198,23 @@ def test_the_package_ships_the_command_and_the_tested_library():
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     pinned = [line for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines() if line.lower().startswith("pyyaml")]
     assert [name.lower() for name in data["project"]["dependencies"]] == [name.lower() for name in pinned]
-    assert data["tool"]["hatch"]["build"]["targets"]["wheel"] == {"packages": ["harness"], "shared-scripts": {"bin/harness": "harness"}}
+    assert data["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"] == {"bin/harness": "harness/docker/harness"}
+
+@pytest.mark.parametrize("system, entry, scripts", [("win32", {"harness": "harness.windows:main"}, {}), ("darwin", {}, {"bin/harness": "harness"}), ("linux", {}, {"bin/harness": "harness"})])
+def test_each_system_gets_its_own_command_from_the_same_package(monkeypatch, system, entry, scripts):
+    # `hatchling` chỉ có lúc đóng gói: thay bằng lớp rỗng để thử riêng phần chọn lệnh.
+    for name in ("hatchling", "hatchling.builders", "hatchling.builders.hooks", "hatchling.builders.hooks.plugin", "hatchling.metadata", "hatchling.metadata.plugin"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    for name, plugin in (("hatchling.builders.hooks.plugin.interface", "BuildHookInterface"), ("hatchling.metadata.plugin.interface", "MetadataHookInterface")):
+        module = ModuleType(name)
+        setattr(module, plugin, object)
+        monkeypatch.setitem(sys.modules, name, module)
+    hooks = runpy.run_path(str(ROOT / "hatch_build.py"))
+    monkeypatch.setattr(sys, "platform", system)
+    metadata, build = {}, {"shared_scripts": {}}
+    hooks["CommandHook"]().update(metadata)
+    hooks["ScriptHook"]().initialize("standard", build)
+    assert metadata["scripts"] == entry and build["shared_scripts"] == scripts
 
 def test_the_help_shows_commands_an_installed_user_can_type(command, site):
     shown = call(command, site, "--help").stdout

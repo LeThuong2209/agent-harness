@@ -21,6 +21,9 @@ if [ "$1" = login ]; then
     sign_in
     exit 0
 fi
+case $1 in
+    -h|--help|verify|rollback|sandbox-*) exec harness "$@" ;; # no model is called
+esac
 if ! has_claude && ! has_codex; then
     sign_in
 fi

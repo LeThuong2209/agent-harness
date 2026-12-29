@@ -1,4 +1,2 @@
-# A Windows checkout must not turn the scripts that run in Linux into CRLF.
-bin/harness text eol=lf
-*.sh text eol=lf
-*.cmd text eol=crlf
+# A Windows checkout must keep LF: these files also run inside Linux.
+* text=auto eol=lf
