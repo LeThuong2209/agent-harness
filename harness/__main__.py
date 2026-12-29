@@ -11,11 +11,12 @@ import weakref
 from harness.approvals import ApprovalError, ApprovalQueue
 from harness.auditlog import AuditLog, AuditLogError, chain_summary, parse_anchor
 from harness.bus import HUMAN_ID, Bus, BusError, TurnCancels
-from harness.console import Console, ScenarioError, apply_overrides, build_adapter, error_lines, kept_lines, load_scenario, start_reader
+from harness.console import Console, ScenarioError, apply_overrides, build_adapter, error_lines, kept_lines, load_scenario, set_limits, start_reader
 from harness.fetch import fetch
 from harness.gateway import GatewayError, ToolGateway
 from harness.llm import AdapterError
 from harness.policy import PolicyError, load_policy
+from harness.project import FILE, check_exposure, load_project, read_task_text
 from harness.sandbox import SandboxError
 from harness.sandbox_config import load_sandbox
 from harness.schema import SchemaError
@@ -28,6 +29,8 @@ USAGE = (
     "       python -m harness run <policy> --scenario <file> [--log <file>] [--workspace <dir>]\n"
     "                             [--model <agent>=<model>]... [--effort <agent>=<level>]... [--log-content] [--sandbox] [--net] [--draft | --no-draft] [--tui]\n"
     "                             [--resume <task>[@<draft>]]\n"
+    "       python -m harness work <folder> [--task-file <file>] [--no-tui] [--log <file>] [--resume <task>[@<draft>]]\n"
+    "                             [--model ...] [--effort ...] [--log-content] [--sandbox] [--net] [--no-draft]   (reads <folder>/harness.yaml)\n"
     "       python -m harness sandbox-status <policy> [--workspace <dir>]\n"
     "       python -m harness sandbox-recover <policy> [--workspace <dir>] [--log <file>] [--include-unknown]\n"
     "       python -m harness rollback <policy> <checkpoint> [--workspace <dir>] [--log <file>]"
@@ -35,6 +38,7 @@ USAGE = (
 DEFAULT_LOG = "audit/run.log"
 _RECOVER_LOG = "audit/sandbox-recover.log"
 _ROLLBACK_LOG = "audit/rollback.log"
+_WORK_LOG = "audit/work.log"
 _RESUME = "--resume"
 _OPTIONS = ("--scenario", "--log", "--workspace", _RESUME)
 _RESUMED = re.compile(r"([A-Za-z0-9_.-]{1,64})(?:@([0-9a-f]{16}))?")
@@ -44,6 +48,11 @@ _NET = "--net"
 _DRAFT = "--draft"  # mặc định; vẫn nhận để lệnh cũ chạy được
 _NO_DRAFT = "--no-draft"
 _TUI = "--tui"
+_NO_TUI = "--no-tui"
+_TASK_FILE = "--task-file"
+# Khóa nội bộ của `options`, không phải cờ.
+_PROJECT = "project"
+_GOAL = "goal"
 _OVERRIDES = {"--model": "models", "--effort": "efforts"}
 
 def _override(text, seen):
@@ -87,6 +96,29 @@ def _parse_run(argv):
     if _RESUME in options and (_NO_DRAFT in options or not _RESUMED.fullmatch(options[_RESUME]) or options[_RESUME].startswith("-")):
         return None
     return policy, options, overrides
+
+def _parse_work(argv):
+    """Trả về (thư mục, options, overrides) như `_parse_run`, hoặc None nếu dòng lệnh sai."""
+    rest, extra = [], {}
+    args = iter(argv)
+    for arg in args:
+        if arg in ("--scenario", "--workspace", _TUI) or (arg in (_NO_TUI, _TASK_FILE) and arg in extra):
+            return None
+        if arg == _NO_TUI:
+            extra[arg] = True
+        elif arg == _TASK_FILE:
+            extra[arg] = next(args, None)
+            if not extra[arg]:
+                return None
+        else:
+            rest.append(arg)
+    parsed = _parse_run([*rest, "--scenario", FILE])
+    if parsed is None or (_TASK_FILE in extra and _RESUME in parsed[1]):
+        return None
+    parsed[1].update(extra)
+    if _NO_TUI not in extra:
+        parsed[1][_TUI] = True
+    return parsed
 
 def _parse_verify(argv):
     """Trả về (log, anchor hoặc None, milestones) hoặc None nếu đối số sai. Cờ đứng trước hay sau đường dẫn đều được."""
@@ -371,7 +403,12 @@ def _build(policy_path, options, overrides, watch=None):
     `watch` (`Activity`): báo từng việc của agent ra màn hình; không có thì dùng đúng các lớp gốc.
     """
     policy = load_policy(policy_path)
-    scenario = load_scenario(options["--scenario"])
+    project = options.get(_PROJECT)
+    if project is None:
+        scenario = load_scenario(options["--scenario"])
+    else:
+        check_exposure(policy, project)
+        scenario = project.scenario
     workspace = options.get("--workspace", ".")
     # Sandbox dựng trước khi mở log: cấu hình sai thì dừng, không để lại gì và không bao giờ chạy lệnh trên máy.
     sandbox = load_sandbox(policy_path, workspace, policy.forbidden_paths) if _SANDBOX in options else None
@@ -409,20 +446,15 @@ def _build(policy_path, options, overrides, watch=None):
     if _RESUME in options:
         task_id, draft_id = _RESUMED.fullmatch(options[_RESUME]).groups()
         _resume(gateway, bus, task_id, draft_id, mark)
-        tasks = [task for task in tasks if task.task_id == task_id][:1]
+        tasks = [task for task in tasks if task.task_id == task_id][:1] if project is None else [project.task(task_id, "")]
+    elif project is not None and _GOAL not in options:
+        print(f"note: type {mark}new <what you want> to start a task", file=sys.stderr)
     _announce(gateway, mark)
     for task in tasks:
         # Mở lại thì chỉ lấy các trần: gửi lại đề bài sẽ làm agent bắt đầu từ đầu.
         if _RESUME not in options:
             bus.post_human(task.to, task.body, task.task_id)
-        if task.time_limit is not None:
-            bus.set_task_time_limit(task.task_id, task.time_limit)
-        if task.max_calls is not None:
-            bus.set_task_call_limit(task.task_id, task.max_calls)
-        if task.max_tokens is not None:
-            bus.set_task_token_limit(task.task_id, task.max_tokens)
-        if task.max_hop is not None:
-            bus.set_task_hop_limit(task.task_id, task.max_hop)
+        set_limits(bus, task)
     return bus, gateway, log, adapters, turns
 
 def _start(parsed, watch):
@@ -437,9 +469,21 @@ def _start(parsed, watch):
         print("error: cannot open the log file", file=sys.stderr)
     return None
 
+def _open_project(console, options):
+    """Nối `harness.yaml` vào console, và giao luôn việc trong `--task-file` nếu có. Trả về False nếu không giao được."""
+    console.project = options.get(_PROJECT)
+    if _GOAL in options:
+        try:
+            console.new_task(options[_GOAL])
+        except ValueError as exc:
+            print("\n".join(["error: the request was not sent", *error_lines(exc)]), file=sys.stderr)
+            return False
+    return True
+
 def _run_tui(parsed):
     if not tui.usable():
-        print("error: --tui needs a terminal", file=sys.stderr)
+        hint = f"; {_NO_TUI} runs without one" if _PROJECT in parsed[1] else ""
+        print(f"error: --tui needs a terminal{hint}", file=sys.stderr)
         return 2
     events, notes = queue.Queue(), io.StringIO()
     def post(*event):
@@ -454,13 +498,35 @@ def _run_tui(parsed):
         post("chat", sanitize(line, 2000))
     bus, gateway, log, adapters, turns = built
     console = tui.TuiConsole(bus, gateway, log, adapters, turns, post=post)
+    if not _open_project(console, parsed[1]):
+        return 2
     return tui.run(console, events, sys.stdout, color=not os.environ.get("NO_COLOR"))
 
 def _run(argv):
-    parsed = _parse_run(argv)
+    return _usage() if (parsed := _parse_run(argv)) is None else _session(parsed)
+
+def _usage():
+    print(USAGE, file=sys.stderr)
+    return 2
+
+def _work(argv):
+    parsed = _parse_work(argv)
     if parsed is None:
-        print(USAGE, file=sys.stderr)
+        return _usage()
+    folder, options, overrides = parsed
+    try:
+        project = load_project(folder)
+        if _TASK_FILE in options:
+            options[_GOAL] = read_task_text(options[_TASK_FILE])
+    except ScenarioError as exc:
+        print(exc, file=sys.stderr)
         return 2
+    options[_PROJECT] = project
+    options["--workspace"] = folder
+    options.setdefault("--log", os.path.join(folder, _WORK_LOG))
+    return _session((project.policy, options, overrides))
+
+def _session(parsed):
     if _TUI in parsed[1]:
         return _run_tui(parsed)
     style = style_for(sys.stdout, os.environ)
@@ -471,6 +537,8 @@ def _run(argv):
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(errors="replace")
     console = Console(bus, gateway, log, sys.stdout, adapters, turns=turns, style=style)
+    if not _open_project(console, parsed[1]):
+        return 2
     return console.serve(start_reader(sys.stdin, console.urgent))
 
 def main(argv):
@@ -482,6 +550,8 @@ def main(argv):
         return _verify(argv[1:])
     if argv and argv[0] == "run":
         return _run(argv[1:])
+    if argv and argv[0] == "work":
+        return _work(argv[1:])
     print(USAGE, file=sys.stderr)
     return 2
 

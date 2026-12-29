@@ -18,7 +18,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from harness.bus import HARNESS_ID, HUMAN_ID
-from harness.console import MAX_LINE, Console, ConsoleError, parse_command, render_args
+from harness.console import Console, ConsoleError, line_limit, parse_command, render_args
 from harness.gateway import Status
 from harness.review import quoted
 from harness.style import Activity, Style
@@ -32,7 +32,8 @@ _MIN_LIMITS = 4
 # Lệnh gõ trong giao diện này phải bắt đầu bằng dấu này. Nó được bỏ đi trước khi gửi, nên lõi nhận đúng lệnh như ở CLI thường.
 MARK = "/"
 # Dư một ký tự: dòng quá dài thì lõi từ chối (`line_too_long`), thay vì bị cắt đuôi rồi vẫn được gửi.
-_MAX_TYPED = MAX_LINE + len(MARK) + 1
+def _typed_limit(text):
+    return line_limit(text.removeprefix(MARK)) + len(MARK) + 1
 _MORE = "    "
 _MORE_QUOTED = "  |>"
 _QUOTED = ("  | ", "  |!")
@@ -226,7 +227,7 @@ class Editor:
             self.cursor = len(self.text)
         elif key in ("up", "down"):
             self._walk(-1 if key == "up" else 1)
-        elif len(key) == 1 and key.isprintable() and len(self.text) < _MAX_TYPED:
+        elif len(key) == 1 and key.isprintable() and len(self.text) < _typed_limit(self.text):
             self._replace(self.cursor, self.cursor, key)
         return None
 

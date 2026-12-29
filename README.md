@@ -39,7 +39,7 @@ mọi bước ──▶ Audit log (JSON từng dòng, chuỗi băm SHA-256)
 | 4 | Đa agent: Lead kết thúc task, trần số lần gọi, Verifier trong `changes`/`apply`, `net.fetch` thật (`--net`) | Phần code xong; còn một vòng đủ bốn agent thật |
 | 5 | Red team và test tự động cho đủ 10 kịch bản threat model | Xong |
 
-Hiện có 7112 test (7111 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
+Hiện có 7202 test (7201 xanh, 1 `xfail` chủ ý: xóa các dòng cuối audit log chưa phát hiện được, xem "Giới hạn đã biết").
 
 ## Cài đặt và chạy test
 
@@ -49,7 +49,7 @@ Cần Python 3.13 (đã dùng trên macOS).
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pytest -q          # mong đợi: 7111 passed, 1 xfailed (khoảng 4 đến 5 phút)
+python -m pytest -q          # mong đợi: 7201 passed, 1 xfailed (khoảng 4 đến 5 phút)
 ```
 
 Nếu máy có conda, kiểm tra `which python` trỏ vào `venv/` của dự án. Không đổi tên hay di chuyển thư mục sau khi tạo `venv` (đường dẫn bị ghi cứng; đổi thì xóa `venv/` và tạo lại).
@@ -191,6 +191,26 @@ python -m harness run policy/team.yaml --scenario harness-demo/scenario.yaml --w
 
 Đợi dòng `report task_1 ...` rồi gõ `changes task_1`, `apply task_1`, `quit`. Gõ `help` để xem mọi lệnh. Thêm `--tui` vào lệnh `run` để có giao diện chia ô (hội thoại, chờ duyệt, hạn mức, kết quả); ở đó mọi lệnh bắt đầu bằng `/`, ví dụ `/approve act_001`, `/quit`. Lệnh `answer` hiện lại câu trả lời cuối của agent. Lỡ thoát khi chưa `apply` thì chạy lại đúng lệnh cũ kèm `--resume <task>`: bản nháp được nhận lại, agent không bị gọi lại từ đầu. Khi console in `approval needed: act_...`, trả lời bằng `approve <id>` hoặc `deny <id>`; agent đó chờ tới lúc bạn trả lời. Mỗi task đặt được `max_calls` (số lần gọi agent), `max_tokens` (tổng token vào và ra của mọi agent), `time_limit` (giây) và `max_hop` (số lượt chuyển tin, mặc định 10; nhóm bốn agent nên để 20). Dùng model thật thì đổi `kind: mock` thành `ollama`, `claude-cli` hoặc `codex-cli` kèm `options` (`model`; hai CLI cần thêm `effort`); lần gọi model sẽ tính vào hạn mức của bạn. Xong thì xóa `harness-demo/`.
 
+**5. Giao việc bằng lời, không viết kịch bản cho từng task.** Viết `harness.yaml` một lần trong thư mục dự án:
+
+```yaml
+version: 1
+policy: ../policy/dev-review.yaml      # tính từ thư mục chứa tệp này
+agents:                                # như trong kịch bản
+  - {id: lead_1, role: lead, kind: codex-cli, options: {model: gpt-6.2-sol, effort: medium, max_calls: 60}}
+  - {id: coder_1, role: coder, kind: claude-cli, options: {model: claude-sonnet-5-6, effort: medium, max_calls: 60}}
+new_task:                              # mọi việc mới đều nhận các trần và quy trình này
+  to: lead_1
+  max_calls: 14
+  max_tokens: 50000
+  max_hop: 20
+  time_limit: 900
+  rules: |
+    lead_1 gives the work to coder_1, checks the changed files, then ends the task with a report.
+```
+
+Chạy `chmod 600 <thư mục>/harness.yaml`, rồi `python -m harness work <thư mục>` và gõ `/new Thêm nút Clear vào form`. Yêu cầu dài thì viết ra tệp và thêm `--task-file yeu-cau.md`. Harness từ chối chạy nếu policy cho agent đọc hay ghi `harness.yaml`.
+
 Hai cờ bật hành động thật: `--sandbox` cho `shell.run` chạy trong Docker (cần `sandbox.yaml` cạnh file policy), `--net` cho `net.fetch` tải trang web (trong `policy/team.yaml` chỉ Doc Reader có quyền, chỉ với `docs.python.org`).
 
 ## Cấu trúc thư mục
@@ -207,7 +227,7 @@ harness/
   policy_engine.py decide(): ALLOW / DENY / ASK_HUMAN / PAUSED_BUDGET
   approvals.py     hàng đợi duyệt của chủ dự án, grant, cooldown
   gateway.py       Tool Gateway: nơi duy nhất thực thi, undo, ngân sách tool
-  console.py       console của chủ dự án, đọc scenario
+  console.py       console của chủ dự án, đọc scenario      project.py  đọc `harness.yaml`
   llm.py ollama.py claude_cli.py codex_cli.py   adapter model thật
   snapshot.py draft.py review.py checkpoint.py  bản nháp, diff, áp dụng, rollback
   sandbox.py sandbox_config.py                  chạy lệnh trong container Docker

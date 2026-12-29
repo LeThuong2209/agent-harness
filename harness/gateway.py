@@ -48,6 +48,7 @@ _SAFE_ID = re.compile(r"[A-Za-z0-9_]{1,64}")
 _UNTRUSTED = "untrusted_data"
 _GIT = ("**/.git", "**/.git/**")
 _MAX_RUNS = 20
+_TASK_NUMBER = re.compile(r"task_([1-9][0-9]{0,8})")
 
 class GatewayError(ValueError):
     def __init__(self, code, detail):
@@ -690,6 +691,16 @@ class ToolGateway:
             names = [old.task_id for old in list_old(root_fd)]
             unfinished = tuple(item.id for item in checkpoint.list_all(root_fd) if item.state in checkpoint.UNFINISHED)
             return Leftovers(tuple(sorted(name for name in names if name)), names.count(None), unfinished)
+
+    def next_task_id(self, known):
+        """Tên `task_N` kế tiếp, lớn hơn mọi `task_N` trong `known`, trong các bản nháp cũ và các checkpoint. Chỉ đọc."""
+        with self._owner() as root_fd:
+            names = [*known, *(old.task_id for old in list_old(root_fd)), *(item.task_id for item in checkpoint.list_all(root_fd))]
+            number = max((int(found[1]) for name in names if name and (found := _TASK_NUMBER.fullmatch(name))), default=0) + 1
+            # Phiên khác đang chạy giữ khóa nên không có trong danh sách trên.
+            while is_busy(root_fd, f"task_{number}"):
+                number += 1
+            return f"task_{number}"
 
     # ---------- giao diện ----------
 

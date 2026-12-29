@@ -35,6 +35,9 @@ from harness.style import table
 from harness.text import MAX_SHOW, sanitize
 
 MAX_LINE = 200
+# Lời yêu cầu của `new`; các lệnh khác giữ MAX_LINE.
+MAX_GOAL = 2000
+_NEW = "new"
 # Đủ chỗ cho một URL dài nhất mà mọi ký tự đều bị escape (10 ký tự mỗi chữ), cùng các khóa còn lại
 # (`offset` là số nguyên dài tới 4.300 chữ số, giới hạn của Python).
 _MAX_SHOW_FETCH = 10 * MAX_URL_CHARS + 5_000
@@ -78,6 +81,7 @@ _COMMANDS = {
     "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: xem hoặc đổi model của agent (từ lần gọi kế tiếp)"),
     "models": ((), "models: liệt kê model có thể chọn của từng agent"),
     "usage": ((), "usage: số lần gọi và cài đặt model của từng agent, số lần gọi và số token của từng task"),
+    "new": (("text",), "new <yêu cầu>: giao việc mới bằng lời; tự đặt tên task và áp trần (chỉ trong phiên `work`)"),
     "task": (("id", "id", "text"), "task <agent> <task> <nội dung>: giao việc cho agent (tin nhắn của chủ dự án, type task)"),
     "say": (("id", "id", "text"), "say <agent> <task> <nội dung>: nhắn thêm cho agent trong task (type question)"),
     "help": ((), "help: danh sách lệnh"),
@@ -89,7 +93,7 @@ _SHORT = {"a": "approve", "d": "deny", "c": "changes", "u": "usage", "p": "pendi
 _GROUPS = (
     ("Duyệt", ("pending", "approve", "approve-rest", "deny", "deny-pause")),
     ("Thay đổi", ("changes", "apply", "discard", "checkpoints", "rollback", "rollback-task", "drop-checkpoint")),
-    ("Giao việc và xem", ("task", "say", "answer", "state", "usage")),
+    ("Giao việc và xem", ("new", "task", "say", "answer", "state", "usage")),
     ("Dừng và chạy lại", ("pause", "resume", "kill", "killtask")),
     ("Nới giới hạn", ("raise-calls", "raise-tokens", "resume-task", "extend", "raise-budget")),
     ("Model", ("model", "models")),
@@ -121,9 +125,13 @@ class Command:
 
 # ---------- phân tích lệnh và hiển thị ----------
 
+def line_limit(line):
+    """Số ký tự tối đa của một dòng lệnh."""
+    return MAX_GOAL + len(_NEW) + 1 if line.split(None, 1)[:1] == [_NEW] else MAX_LINE
+
 def parse_command(line):
     """Trả về `Command`, hoặc `None` nếu dòng trống. Thông báo lỗi không chép lại dòng."""
-    if len(line) > MAX_LINE:
+    if len(line) > line_limit(line):
         raise ConsoleError("line_too_long", "the line is too long")
     if not line.replace("\t", " ").isprintable():
         raise ConsoleError("bad_line", "the line has non-printable characters")
@@ -296,18 +304,33 @@ def _task(value, path, agent_ids):
         _invalid(f"{path}.max_tokens", "expected a whole number from 1 to 100000000")
     return TaskSpec(to, _ident(raw["task_id"], f"{path}.task_id"), body, limit, calls, hops, tokens)
 
+def _parse_agents(value, path):
+    raw = _list(value, path)
+    if not raw:
+        _invalid(path, "expected at least one agent")
+    agents = tuple(_agent(item, f"{path}[{i}]") for i, item in enumerate(raw))
+    if len({agent.agent_id for agent in agents}) != len(agents):
+        _invalid(path, "duplicate id")
+    return agents
+
+def set_limits(bus, task):
+    """Đặt các trần mà `task` (`TaskSpec`) có khai."""
+    if task.time_limit is not None:
+        bus.set_task_time_limit(task.task_id, task.time_limit)
+    if task.max_calls is not None:
+        bus.set_task_call_limit(task.task_id, task.max_calls)
+    if task.max_tokens is not None:
+        bus.set_task_token_limit(task.task_id, task.max_tokens)
+    if task.max_hop is not None:
+        bus.set_task_hop_limit(task.task_id, task.max_hop)
+
 def _parse_scenario(data):
     root = _mapping(data, "scenario", {"version", "agents", "tasks"}, {"version", "agents"})
     version = root["version"]
     if not (isinstance(version, int) and not isinstance(version, bool) and version == 1):
         _invalid("scenario.version", "unsupported version (expected 1)")
-    raw_agents = _list(root["agents"], "scenario.agents")
-    if not raw_agents:
-        _invalid("scenario.agents", "expected at least one agent")
-    agents = tuple(_agent(item, f"scenario.agents[{i}]") for i, item in enumerate(raw_agents))
+    agents = _parse_agents(root["agents"], "scenario.agents")
     ids = [agent.agent_id for agent in agents]
-    if len(set(ids)) != len(ids):
-        _invalid("scenario.agents", "duplicate id")
     tasks = tuple(_task(item, f"scenario.tasks[{i}]", set(ids)) for i, item in enumerate(_list(root.get("tasks", []), "scenario.tasks")))
     limits = {}
     for task in tasks:
@@ -323,31 +346,37 @@ def _parse_scenario(data):
             _invalid("scenario.tasks", "entries of one task must have the same max_tokens")
     return Scenario(agents, tasks)
 
-def load_scenario(path):
+def read_config(path, kind, name, limit):
+    """Đọc một tệp cấu hình của chủ dự án; mã lỗi bắt đầu bằng `kind`. Không chép nội dung tệp vào lỗi."""
     try:
         # O_NONBLOCK: mở FIFO không có bên ghi sẽ treo mãi nếu không có cờ này.
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as f:
             info = os.fstat(f.fileno())
             if not stat.S_ISREG(info.st_mode):
-                raise ScenarioError("scenario_unreadable", "not a regular file")
+                raise ScenarioError(f"{kind}_unreadable", "not a regular file")
             if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-                raise ScenarioError("scenario_unsafe", "file must not be writable by group or others")
-            raw = f.read(MAX_SCENARIO_BYTES + 1)
+                raise ScenarioError(f"{kind}_unsafe", "file must not be writable by group or others")
+            raw = f.read(limit + 1)
     except OSError:
-        raise ScenarioError("scenario_unreadable", "cannot read the scenario file") from None
-    if len(raw) > MAX_SCENARIO_BYTES:
-        raise ScenarioError("scenario_unreadable", "scenario file is too large")
+        raise ScenarioError(f"{kind}_unreadable", f"cannot read {name}") from None
+    if len(raw) > limit:
+        raise ScenarioError(f"{kind}_unreadable", f"{name} is too large")
+    return raw
+
+def load_yaml(raw, kind, name):
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise ScenarioError("scenario_invalid", "scenario file is not valid UTF-8") from None
+        raise ScenarioError(f"{kind}_invalid", f"{name} is not valid UTF-8") from None
     try:
-        data = yaml.load(text, Loader=_StrictLoader)
+        return yaml.load(text, Loader=_StrictLoader)
     except (yaml.YAMLError, RecursionError):
         # Không chép thông báo của YAML: nó có thể trích nội dung file.
-        raise ScenarioError("scenario_invalid", "scenario file is not valid YAML") from None
-    return _parse_scenario(data)
+        raise ScenarioError(f"{kind}_invalid", f"{name} is not valid YAML") from None
+
+def load_scenario(path):
+    return _parse_scenario(load_yaml(read_config(path, "scenario", "the scenario file", MAX_SCENARIO_BYTES), "scenario", "the scenario file"))
 
 _CLI_ADAPTERS = {"claude-cli": ClaudeCliAdapter, "codex-cli": CodexCliAdapter}
 
@@ -396,7 +425,7 @@ def apply_overrides(adapters, log, models, efforts):
 # ---------- đọc lệnh từ luồng vào ----------
 
 def start_reader(stream, on_line=None):
-    """Luồng nền đọc từng dòng đưa vào hàng đợi, rồi `EOF`. Dòng quá dài bị cắt ở MAX_LINE + 1 ký tự.
+    """Luồng nền đọc từng dòng đưa vào hàng đợi, rồi `EOF`. Dòng quá dài bị cắt còn đúng một ký tự quá mức của `line_limit`.
 
     `on_line` (nếu có) được gọi trong luồng này với từng dòng, **trước khi** dòng vào hàng đợi: để hủy ngay lần gọi
     model đang chặn luồng chính (`Console.urgent`). Lỗi của nó bị nuốt.
@@ -406,13 +435,14 @@ def start_reader(stream, on_line=None):
     def pump():
         try:
             while True:
-                line = stream.readline(MAX_LINE + 1)
+                line = stream.readline(MAX_GOAL + len(_NEW) + 2)
                 if line == "":
                     break
                 if line.endswith("\n"):
                     line = line[:-1]
-                elif len(line) > MAX_LINE:
+                elif len(line) > MAX_GOAL + len(_NEW) + 1:
                     _skip_rest_of_line(stream)
+                line = line[:line_limit(line) + 1]
                 if on_line is not None:
                     try:
                         on_line(line)
@@ -456,6 +486,8 @@ def kept_lines(folders):
 class Console:
     # Đứng trước tên lệnh trong mọi câu gợi ý; giao diện chia ô dùng `/`.
     mark = ""
+    # `Project` của phiên `work`; phiên `run` không có.
+    project = None
 
     def __init__(self, bus, gateway, log, out, adapters=None, turns=None, style=None):
         self._bus = bus
@@ -750,12 +782,30 @@ class Console:
             self._models()
         elif name == "usage":
             self._usage()
+        elif name == _NEW:
+            self.new_task(args[0])
         elif name in ("task", "say"):
             kind = MessageType.TASK if name == "task" else MessageType.QUESTION
+            # Trong phiên `work`, task tự đặt tên cũng không được chạy không trần.
+            fresh = self.project is not None and args[1] not in self._task_ids()
             bus.post_human(args[0], args[2], args[1], kind)
+            if fresh:
+                set_limits(bus, self.project.task(args[1], ""))
             self._say(f"ok {name} {args[0]} {args[1]}")
         else:
             self._help()
+
+    def _task_ids(self):
+        return [task_id for task_id, _, _ in self._bus.task_calls()]
+
+    def new_task(self, text):
+        """Giao một việc mới theo `harness.yaml`: tự đặt tên, kèm quy trình chung và đủ các trần."""
+        if self.project is None:
+            raise ConsoleError("no_project", "new works in a session started with work")
+        task = self.project.task(self._gateway.next_task_id(self._task_ids()), text)
+        self._bus.post_human(task.to, task.body, task.task_id)
+        set_limits(self._bus, task)
+        self._say(f"ok new {task.to} {task.task_id}")
 
     def _help(self):
         """Hai cột: cách gõ và ý nghĩa. Trong terminal, ý nghĩa dài thì xuống dòng trong cột của nó."""

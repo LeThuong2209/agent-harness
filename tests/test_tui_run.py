@@ -15,6 +15,7 @@ import threading
 import time
 from types import SimpleNamespace
 import pytest
+import yaml
 from fakes import claude_ok, schema_message
 from harness import tui
 from harness.auditlog import verify
@@ -465,11 +466,12 @@ class Display:
         return ["".join(line) for line in self.grid]
 
 class Terminal:
-    def __init__(self, env, *flags, size=(30, 110), **variables):
+    def __init__(self, env, *flags, size=(30, 110), argv=None, **variables):
         self.master, slave = pty.openpty()
         self.resize(*size)
         settings = {**os.environ, "TERM": "xterm-256color", "LC_ALL": "en_US.UTF-8", **variables}
-        self.process = subprocess.Popen([sys.executable, "-m", "harness", *map(str, args_for(env)), "--tui", *flags], cwd=ROOT, stdin=slave,
+        argv = [*args_for(env), "--tui", *flags] if argv is None else argv
+        self.process = subprocess.Popen([sys.executable, "-m", "harness", *map(str, argv)], cwd=ROOT, stdin=slave,
                                         stdout=slave, stderr=slave, env=settings, start_new_session=True,
                                         preexec_fn=self._own_terminal)
         os.close(slave)
@@ -656,3 +658,17 @@ def test_a_draft_left_behind_goes_on_in_the_panes(env, terminal):
     window.wait("ok apply task_1 checkpoint=cp_0001")
     window.type("/quit\r")
     assert window.close() == 0 and (env["workspace"] / "workspace/src/new.py").read_text() == "x = 1\n"
+
+def test_work_opens_the_panes_and_takes_a_plain_request(env, terminal):
+    agents = yaml.safe_load(TALK)["agents"]
+    limits = {"max_calls": 14, "max_tokens": 50000, "max_hop": 20, "time_limit": 900}
+    path = env["workspace"] / "harness.yaml"
+    path.write_text(yaml.safe_dump({"version": 1, "policy": str(ROOT / "policy/default.yaml"), "agents": agents,
+                                    "new_task": {"to": "lead_1", "rules": "be brief", **limits}}), encoding="utf-8")
+    path.chmod(0o600)
+    window = terminal(env, argv=["work", env["workspace"]])
+    window.wait("/new <what you want>")
+    window.type("/new Thêm nút Clear " + "vào form " * 40 + "\r")
+    window.wait("ok new lead_1 task_1", "all-done-here", "/14 lần gọi")
+    window.type("/quit\r")
+    assert window.close() == 0
