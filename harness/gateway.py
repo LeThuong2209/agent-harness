@@ -29,6 +29,8 @@ from harness.schema import ACTION_CATALOG, MAX_BODY_CHARS, AgentAction
 
 MAX_READ_BYTES = 1_048_576
 MAX_WRITE_BYTES = 1_048_576
+# Snapshot chỉ đi sâu 64 cấp: đường dẫn sâu hơn trong bản nháp làm hỏng `changes` của cả task.
+MAX_NEW_FOLDER_DEPTH = 20
 MAX_UNDO_RUN_BYTES = 50 * 1024 * 1024
 MAX_UNDO_TOTAL_BYTES = 500 * 1024 * 1024
 MIN_FREE_BYTES = 100 * 1024 * 1024
@@ -92,6 +94,7 @@ class Run:
 class Review:
     """Thay đổi của một bản nháp, đúng như chủ dự án được xem. `files`: (Change, nội dung cũ, nội dung mới).
 
+    `folders`: các thư mục chưa có trong workspace chính mà `apply` sẽ tạo.
     `verified`: lần chạy gần nhất của Verifier trên đúng bản này thoát 0; None nếu policy không có Verifier.
     """
     task_id: str
@@ -100,6 +103,7 @@ class Review:
     files: tuple
     runs: tuple
     verified: bool | None = None
+    folders: tuple = ()
 
 @dataclass(frozen=True)
 class Applied:
@@ -423,6 +427,12 @@ class ToolGateway:
             raise GatewayError("source_changed", "the draft changed while it was read")
         return data
 
+    @staticmethod
+    def _new_folders(root_fd, draft, diff):
+        """Thư mục harness đã tạo cho tệp mới của bản nháp này mà workspace chính chưa có, ngoài trước."""
+        needed = {name for change in diff.changes if change.kind == "created" for name in checkpoint._above(change.path) if name in draft.folders}
+        return tuple(sorted(needed.difference(checkpoint.existing(root_fd, needed))))
+
     def _matching_runs(self, draft, diff):
         """Các lần chạy đã thấy đúng bản này: mọi tệp trong tầm đọc của nó giống hệt và mọi thay đổi nằm trong tầm đọc đó."""
         state = {file.path: (file.sha256, file.mode) for file in snapshot.verify_snapshot(draft.store, draft.base_id).files}
@@ -456,9 +466,10 @@ class ToolGateway:
                                None if change.old_sha256 is None else snapshot.read_snapshot_file(draft.store, draft.base_id, change.path),
                                None if change.new_sha256 is None else self._read_new(work_fd, change)) for change in diff.changes)
                 runs = self._matching_runs(draft, diff)
+                folders = self._new_folders(root_fd, draft, diff)
             os.close(open_work(root_fd, draft))
             self._reviewed[task_id] = (diff.hash, self._passed(runs))
-            return Review(task_id, draft, diff.hash, files, runs, self._verified(runs))
+            return Review(task_id, draft, diff.hash, files, runs, self._verified(runs), folders)
 
     def apply_changes(self, task_id, digest, by):
         """Đưa đúng bản đã xem vào workspace chính qua một checkpoint, rồi đóng bản nháp. Mỗi lần xem chỉ dùng được một lần."""
@@ -480,17 +491,20 @@ class ToolGateway:
                 base = {"task_id": task_id, "draft": draft.id, "diff": digest, "files": len(diff.changes), "passed": passed, "by": by}
                 if not diff.changes:
                     raise GatewayError("no_changes", "there is nothing to apply")
+                folders = self._new_folders(root_fd, draft, diff)
+                if folders:
+                    base["folders"] = len(folders)
                 self._append("apply_started", base)
-                made = self._apply(root_fd, work_fd, draft, diff, base)
+                made = self._apply(root_fd, work_fd, draft, diff, folders, base)
             self._close("applied", {**base, "checkpoint": made}, effect=True)
             return Applied(made, len(diff.changes), passed, self._drop_draft(root_fd, draft), verified)
 
-    def _apply(self, root_fd, work_fd, draft, diff, base):
+    def _apply(self, root_fd, work_fd, draft, diff, folders, base):
         by_path = {change.path: change for change in diff.changes}
         made = None
         try:
             made = checkpoint.create(root_fd, draft.task_id, diff, lambda path: self._read_new(work_fd, by_path[path]),
-                                     (*self._policy.forbidden_paths, *_GIT), min_free_bytes=self._min_free).id
+                                     (*self._policy.forbidden_paths, *_GIT), folders=folders, min_free_bytes=self._min_free).id
             # Log phải nối được checkpoint với bản đã duyệt trước lần ghi đầu tiên vào workspace.
             self._append("checkpoint_created", {**base, "checkpoint": made})
             checkpoint.apply(root_fd, made)
@@ -566,6 +580,11 @@ class ToolGateway:
                 raise
             self._close("rolled_back", {**base, "files": files}, effect=True)
             return files
+
+    def kept_folders(self, checkpoint_id):
+        """Các thư mục do checkpoint đó tạo mà hiện vẫn còn. Gọi sau `rollback` để biết cái nào chưa rỗng nên được giữ."""
+        with self._owner() as root_fd:
+            return checkpoint.existing(root_fd, checkpoint.load(root_fd, checkpoint_id).folders)
 
     @staticmethod
     def _is_partial(root_fd, checkpoint_id):
@@ -979,7 +998,8 @@ class ToolGateway:
                         raise _Refused("busy") from None
                 # Undo luôn ở workspace chính; chỉ nơi đọc và ghi tệp là bản nháp.
                 work = _owned(self._open_draft(context, base, root_fd)) if self._draft_mode else contextlib.nullcontext(root_fd)
-                with work as work_fd, self._parent(work_fd, rel.split("/")) as (parent_fd, leaf):
+                made = self._drafts[context.task_id].folders if self._draft_mode and name == "fs.write" else None
+                with work as work_fd, self._parent(work_fd, rel.split("/"), made) as (parent_fd, leaf):
                     if name == "fs.read":
                         taints = path_matches(rel, self._policy.taint_on_read, case_sensitive=False)
                         data, extra, meta = self._read(parent_fd, leaf, args)
@@ -1064,17 +1084,35 @@ class ToolGateway:
         return relative
 
     @contextlib.contextmanager
-    def _parent(self, root_fd, parts):
-        """Đi từng cấp từ fd của thư mục gốc, không theo symlink; trả về (fd thư mục cha, tên cuối)."""
+    def _parent(self, root_fd, parts, made=None):
+        """Đi từng cấp từ fd của thư mục gốc, không theo symlink; trả về (fd thư mục cha, tên cuối).
+
+        Có `made` thì tạo cấp còn thiếu và ghi đường dẫn của nó vào đó; không có thì thiếu là `not_found`."""
         fd = os.dup(root_fd)
         try:
-            for part in parts[:-1]:
-                child = _open_dir(fd, part)
+            for index, part in enumerate(parts[:-1]):
+                try:
+                    child = _open_dir(fd, part)
+                except _Refused as refused:
+                    if made is None or refused.code != "not_found":
+                        raise
+                    self._make_folder(fd, parts, index, made)
+                    child = _open_dir(fd, part)
                 os.close(fd)
                 fd = child
             yield fd, parts[-1]
         finally:
             os.close(fd)
+
+    @staticmethod
+    def _make_folder(fd, parts, index, made):
+        """Tạo một cấp trong bản nháp. Xét cả đường dẫn trước, để bị từ chối thì không để lại cấp nào."""
+        if len(parts) > MAX_NEW_FOLDER_DEPTH or any(map(snapshot._bad_name, parts)) or _in_zone(_GIT, "/".join(parts)):
+            raise _Refused("unsafe_path")
+        # Vừa có người tạo thì không phải của harness; `_open_dir` xét nó ngay sau đây.
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(parts[index], 0o700, dir_fd=fd)
+            made.add("/".join(parts[:index + 1]))
 
     def _read(self, parent_fd, leaf, args):
         fd, info = _open_regular(parent_fd, leaf)

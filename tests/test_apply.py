@@ -609,7 +609,7 @@ def test_the_checkpoint_gets_the_forbidden_zones_and_the_free_space_limit(make, 
     monkeypatch.setattr(cp, "create", create)
     gw.apply_changes("task_1", gw.changes("task_1").digest, "human")
     (forbidden, kwargs), = seen
-    assert {"policy/**", "secrets/**", ".harness/**", "**/.git/**"} <= set(forbidden) and kwargs == {"min_free_bytes": 12345}
+    assert {"policy/**", "secrets/**", ".harness/**", "**/.git/**"} <= set(forbidden) and kwargs == {"folders": (), "min_free_bytes": 12345}
 
 def test_a_partial_apply_that_cannot_be_logged_says_there_was_an_effect(make, log, monkeypatch):
     flaky = FlakyLog(log)

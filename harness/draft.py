@@ -15,7 +15,7 @@ import re
 import secrets
 import shutil
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from harness import snapshot
 from harness.normalize import path_matches
@@ -53,6 +53,8 @@ class Draft:
     store: Path
     files: int
     identity: tuple
+    # Thư mục harness đã tạo thêm trong `work` khi agent ghi tệp. Chỉ những cái này được `apply` tạo ở workspace chính.
+    folders: set = field(default_factory=set, compare=False)
 
 def _private_dir(parent_fd, name):
     """Mở thư mục con riêng tư, tạo nếu chưa có; symlink bị từ chối."""

@@ -6,7 +6,7 @@ import weakref
 from harness.approvals import ApprovalError, ApprovalQueue
 from harness.auditlog import AuditLog, AuditLogError, chain_summary, parse_anchor
 from harness.bus import HUMAN_ID, Bus, BusError, TurnCancels
-from harness.console import Console, ScenarioError, apply_overrides, build_adapter, error_lines, load_scenario, start_reader
+from harness.console import Console, ScenarioError, apply_overrides, build_adapter, error_lines, kept_lines, load_scenario, start_reader
 from harness.fetch import fetch
 from harness.gateway import GatewayError, ToolGateway
 from harness.llm import AdapterError
@@ -309,11 +309,13 @@ def _rollback(argv):
 
     def run(log):
         try:
-            files = ToolGateway(policy, workspace, ApprovalQueue(log, workspace), log).rollback(checkpoint_id, HUMAN_ID)
+            gateway = ToolGateway(policy, workspace, ApprovalQueue(log, workspace), log)
+            files = gateway.rollback(checkpoint_id, HUMAN_ID)
+            kept = gateway.kept_folders(checkpoint_id)
         except ValueError as exc:
             print("\n".join(error_lines(exc)), file=sys.stderr)
             return 1
-        print(f"ok rollback {checkpoint_id} files={files}")
+        print("\n".join([f"ok rollback {checkpoint_id} files={files}", *kept_lines(kept)]))
         return 0
 
     return _with_log(options.get("--log", _ROLLBACK_LOG), run)

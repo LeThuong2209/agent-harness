@@ -428,6 +428,14 @@ def error_lines(exc):
         lines += [f"  roll back or drop {name} first" for name in exc.checkpoints]
     return lines
 
+def _path(path):
+    """Như ở tiêu đề của `render`: `path!=` nghĩa là đường dẫn có ký tự bị escape."""
+    text, escaped = exact(path)
+    return f"{'path!=' if escaped else 'path='}{text}"
+
+def kept_lines(folders):
+    return [f"note: folder kept, it is not empty: {_path(folder)}" for folder in folders]
+
 class Console:
     def __init__(self, bus, gateway, log, out, adapters=None, turns=None):
         self._bus = bus
@@ -677,7 +685,7 @@ class Console:
         elif name == "checkpoints":
             self._checkpoints()
         elif name == "rollback":
-            self._say(f"ok rollback {args[0]} files={self._gateway.rollback(args[0], HUMAN_ID)}")
+            self._rollback(args[0])
         elif name == "rollback-task":
             self._rollback_task(args[0])
         elif name == "drop-checkpoint":
@@ -717,6 +725,11 @@ class Console:
         if not items:
             self._say("no checkpoints")
 
+    def _rollback(self, name):
+        self._say(f"ok rollback {name} files={self._gateway.rollback(name, HUMAN_ID)}")
+        for line in kept_lines(self._gateway.kept_folders(name)):
+            self._say(line)
+
     def _rollback_task(self, task_id):
         names = self._gateway.task_checkpoints(task_id)
         if not names:
@@ -724,11 +737,10 @@ class Console:
             return
         for done, name in enumerate(names):
             try:
-                files = self._gateway.rollback(name, HUMAN_ID)
+                self._rollback(name)
             except ValueError:
                 self._say(f"stopped at {name} done={done}/{len(names)}")
                 raise
-            self._say(f"ok rollback {name} files={files}")
         self._say(f"ok rollback-task {task_id} done={len(names)}/{len(names)}")
 
     def _changes(self, task_id):
@@ -741,6 +753,8 @@ class Console:
         tests = sum(is_test(change.path) for change, _, _ in files)
         if tests:
             self._say(f"warning: {tests} test file(s) changed; read them before trusting a passing run")
+        for folder in review.folders:
+            self._say(f"new folder {_path(folder)}")
         hidden, escaped = 0, False
         for change, old, new in files:
             lines, partial = render(change, old, new)

@@ -8,6 +8,7 @@ của người khác: không bao giờ bị ghi đè. Hai checkpoint cùng đụ
 dẫn xung đột nằm ở `CheckpointError.paths`. Chỉ harness gọi module này, agent không có đường nào tới đây.
 """
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -36,6 +37,8 @@ _MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 _TAIL = 4096
 _FOLDERS = (".harness", "checkpoints")
 _VERSION = 1
+# Chỉ dùng khi lần áp dụng có tạo thư mục; không có thì vẫn ghi dạng cũ.
+_VERSION_FOLDERS = 2
 _ID = re.compile(r"cp_[0-9]{4,12}")
 _COUNT = re.compile(r"[0-9]{1,12}")
 _STATES = frozenset({"prepared", "applying", "applied", "restoring", "restored"})
@@ -62,6 +65,7 @@ class Checkpoint:
     diff: str | None
     changes: tuple
     state: str
+    folders: tuple = ()
 
 class _Changed(Exception):
     """Tệp đích không còn như lúc kiểm tra."""
@@ -191,6 +195,23 @@ def usage(root_fd):
 def _change_data(change):
     return {key: getattr(change, key) for key in _KEYS}
 
+def _above(path):
+    """Mọi thư mục phía trên `path`, từ ngoài vào trong."""
+    parts = path.split("/")
+    return ["/".join(parts[:count]) for count in range(1, len(parts))]
+
+def _valid_folders(folders, changes):
+    """Danh sách đã sắp xếp, không lặp; mỗi thư mục chứa ít nhất một tệp mới, và trong nó chỉ có tệp mới với thư mục cũng được khai."""
+    known, used = set(folders), set()
+    for change in changes:
+        above = _above(change.path)
+        inside = next((index for index, name in enumerate(above) if name in known), None)
+        if inside is not None:
+            if change.kind != "created" or not known.issuperset(above[inside:]):
+                return False
+            used.update(above[inside:])
+    return list(folders) == sorted(used)
+
 def _diff_hash(base, changes):
     # Cùng công thức với `snapshot.compute_diff`: mã mà chủ dự án đã duyệt.
     return _sha(_canonical({"base": base, "changes": [_change_data(change) for change in changes]}))
@@ -242,15 +263,18 @@ def _load(store, checkpoint_id):
     with _closing(_open_checkpoint(store, checkpoint_id)) as folder:
         try:
             data = json.loads(_read_file(folder, "manifest.json", _MAX_MANIFEST_BYTES).decode("utf-8"))
-            if set(data) != {"version", "task_id", "base", "diff", "changes"} or data["version"] != _VERSION:
+            folders = data.pop("folders", None)
+            if set(data) != {"version", "task_id", "base", "diff", "changes"} or data["version"] != (_VERSION if folders is None else _VERSION_FOLDERS):
                 raise ValueError
             changes = tuple(Change(**item) for item in data["changes"])
+            if folders is not None and not (isinstance(folders, list) and folders and _valid_folders(folders, changes)):
+                raise ValueError
             valid = isinstance(data["task_id"], str) and _diff_hash(data["base"], changes) == data["diff"]
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):
             valid = False
         if not valid:
             _fail("tampered", "the manifest is not valid")
-        return Checkpoint(checkpoint_id, data["task_id"], data["base"], data["diff"], changes, _state(folder))
+        return Checkpoint(checkpoint_id, data["task_id"], data["base"], data["diff"], changes, _state(folder), tuple(folders or ()))
 
 def load(root_fd, checkpoint_id):
     with _io():
@@ -296,9 +320,15 @@ def sizes(root_fd):
 def _blockers(items, checkpoint_id):
     """ID các checkpoint mới hơn còn hiệu lực và đụng cùng tệp. Cái hỏng thì không biết tệp nào nên luôn tính."""
     mine = {_fold(change.path) for item in items if item.id == checkpoint_id for change in item.changes}
+    folders = {_fold(name) for item in items if item.id == checkpoint_id for name in item.folders}
+
+    def needs(change):
+        # Tệp mà checkpoint mới hơn đã xóa cần thư mục của nó còn đó để trả lại.
+        return _fold(change.path) in mine or change.kind == "deleted" and any(_fold(name) in folders for name in _above(change.path))
+
     return [item.id for item in items if _number(item.id) > _number(checkpoint_id) and (
         item.state == "damaged"
-        or item.state not in ("prepared", "restored") and any(_fold(change.path) in mine for change in item.changes))]
+        or item.state not in ("prepared", "restored") and any(map(needs, item.changes)))]
 
 def _require_finished(store):
     if any(item.state in UNFINISHED for item in _list(store)):
@@ -342,12 +372,55 @@ def _look(parent, leaf):
         return None, _OTHER
     return data, (_sha(data), stat.S_IMODE(info.st_mode))
 
-def _look_at(root_fd, path):
+def _look_at(root_fd, path, folders=()):
+    """Như `_look`. Thiếu thư mục cha là `other`, trừ khi thư mục thiếu nằm trong `folders` (do lần áp dụng này tạo): `missing`."""
     try:
         with _parent(root_fd, path) as (parent, leaf):
             return _look(parent, leaf)
+    except FileNotFoundError:
+        top = next((name for name in _above(path) if name in folders), None)
+        return None, _MISSING if top is not None and _opens(root_fd, top) else _OTHER
     except OSError:
         return None, _OTHER
+
+def _opens(root_fd, path):
+    """Thư mục chứa `path` còn đó và là thư mục thật."""
+    try:
+        with _parent(root_fd, path):
+            return True
+    except OSError:
+        return False
+
+def existing(root_fd, paths):
+    """Những đường dẫn đang có gì đó trong workspace. Không theo symlink."""
+    found = []
+    for path in paths:
+        with contextlib.suppress(OSError), _parent(root_fd, path) as (parent, leaf):
+            os.lstat(leaf, dir_fd=parent)
+            found.append(path)
+    return tuple(found)
+
+def _make_folders(root_fd, folders, made):
+    """Tạo từng thư mục, ngoài trước; ghi vào `made` ngay khi tạo xong. Đã có sẵn thì là của người khác."""
+    for path in folders:
+        with _parent(root_fd, path) as (parent, leaf):
+            try:
+                os.mkdir(leaf, 0o755, dir_fd=parent)
+            except FileExistsError:
+                raise _Changed() from None
+            made.append(path)
+            os.fsync(parent)
+
+def _drop_folders(root_fd, folders):
+    """Xóa các thư mục đã rỗng, trong trước. Còn thứ khác bên trong, đã mất hoặc không còn là thư mục thì để yên."""
+    for path in reversed(folders):
+        try:
+            with _parent(root_fd, path) as (parent, leaf):
+                os.rmdir(leaf, dir_fd=parent)
+                os.fsync(parent)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
 
 def _old(change):
     return _MISSING if change.old_sha256 is None else (change.old_sha256, change.old_mode)
@@ -420,17 +493,22 @@ def _check_diff(diff, forbidden):
     if _diff_hash(diff.base, diff.changes) != diff.hash:
         _fail("tampered", "the changes do not match their hash")
 
-def _require_old(root_fd, changes):
-    """Mọi tệp phải còn đúng bản gốc. Trả về nội dung cũ theo thứ tự; lệch thì `conflict` kèm mọi đường dẫn."""
-    looks = [_look_at(root_fd, change.path) for change in changes]
+def _require_old(root_fd, changes, folders):
+    """Mọi tệp phải còn đúng bản gốc và mọi thư mục sắp tạo phải chưa có. Trả về nội dung cũ theo thứ tự; lệch thì `conflict` kèm mọi đường dẫn."""
+    looks = [_look_at(root_fd, change.path, folders) for change in changes]
     wrong = [change.path for change, (_, found) in zip(changes, looks) if found != _old(change)]
+    wrong += existing(root_fd, folders)
     if wrong:
         _fail("conflict", "the workspace changed since the draft was made", wrong)
     return [data for data, _ in looks]
 
-def create(root_fd, task_id, diff, read_new, forbidden, *, max_total_bytes=MAX_CHECKPOINT_TOTAL_BYTES, min_free_bytes=MIN_FREE_BYTES):
-    """Lưu bản cũ (từ workspace) và bản mới (`read_new(đường dẫn)`) của mọi tệp trong `diff`. Workspace không đổi."""
+def create(root_fd, task_id, diff, read_new, forbidden, *, folders=(), max_total_bytes=MAX_CHECKPOINT_TOTAL_BYTES, min_free_bytes=MIN_FREE_BYTES):
+    """Lưu bản cũ (từ workspace) và bản mới (`read_new(đường dẫn)`) của mọi tệp trong `diff`. Workspace không đổi.
+
+    `folders`: các thư mục chưa có mà `apply` phải tạo cho tệp mới, ngoài trước."""
     _check_diff(diff, forbidden)
+    if not _valid_folders(folders, diff.changes):
+        _fail("unsafe_path", "a new folder is not allowed")
     with _locked(root_fd) as store, _io():
         _require_finished(store)
         for name in os.listdir(store):
@@ -439,12 +517,13 @@ def create(root_fd, task_id, diff, read_new, forbidden, *, max_total_bytes=MAX_C
                     shutil.rmtree(name, ignore_errors=True, dir_fd=store)
                 else:
                     os.unlink(name, dir_fd=store)
-        old = _require_old(root_fd, diff.changes)
+        old = _require_old(root_fd, diff.changes, folders)
         new = [None if change.new_sha256 is None else read_new(change.path) for change in diff.changes]
         if any(change.new_sha256 is not None and not (isinstance(data, bytes) and _sha(data) == change.new_sha256)
                for data, change in zip(new, diff.changes)):
             _fail("tampered", "the new content does not match the approved changes")
-        manifest = json.dumps({"version": _VERSION, "task_id": task_id, "base": diff.base, "diff": diff.hash,
+        extra = {"version": _VERSION_FOLDERS, "folders": list(folders)} if folders else {"version": _VERSION}
+        manifest = json.dumps({**extra, "task_id": task_id, "base": diff.base, "diff": diff.hash,
                                "changes": [_change_data(change) for change in diff.changes]}, sort_keys=True).encode("utf-8")
         if len(manifest) > _MAX_MANIFEST_BYTES:
             _fail("quota_exceeded", "the change is too large")
@@ -478,12 +557,12 @@ def create(root_fd, task_id, diff, read_new, forbidden, *, max_total_bytes=MAX_C
             raise
         return _load(store, checkpoint_id)
 
-def _undo(root_fd, folder, made, old):
-    """Đưa mọi tệp đang đúng bản mới về bản cũ. Trả về (đã đổi, không đụng vì là của người khác)."""
+def _undo(root_fd, folder, made, old, folders):
+    """Đưa mọi tệp đang đúng bản mới về bản cũ, rồi xóa những thư mục trong `folders` đã rỗng. Trả về (đã đổi, không đụng vì là của người khác)."""
     done, foreign = [], []
     _drop_temps(folder)
     for index, change in enumerate(made.changes):
-        found = _look_at(root_fd, change.path)[1]
+        found = _look_at(root_fd, change.path, made.folders)[1]
         if found == _old(change):
             continue
         try:
@@ -494,6 +573,7 @@ def _undo(root_fd, folder, made, old):
             foreign.append(change.path)
         else:
             done.append(change.path)
+    _drop_folders(root_fd, folders)
     return done, foreign
 
 def apply(root_fd, checkpoint_id):
@@ -506,9 +586,11 @@ def apply(root_fd, checkpoint_id):
         _require_finished(store)
         with _closing(_open_checkpoint(store, checkpoint_id)) as folder:
             old, new = _copies(folder, "old", made.changes), _copies(folder, "new", made.changes)
-            _require_old(root_fd, made.changes)
+            _require_old(root_fd, made.changes, made.folders)
+            new_folders = []
             _journal(folder, "applying")
             try:
+                _make_folders(root_fd, made.folders, new_folders)
                 for index, change in enumerate(made.changes):
                     _put(root_fd, folder, index, change.path, _old(change), _new(change), new.get(index))
                 _journal(folder, "applied")
@@ -516,7 +598,7 @@ def apply(root_fd, checkpoint_id):
                 try:
                     # Dòng `applied` có thể đã xuống đĩa dù báo lỗi: ghi `restoring` trước, không ghi được thì không hoàn tác.
                     _journal(folder, "restoring")
-                    _, foreign = _undo(root_fd, folder, made, old)
+                    _, foreign = _undo(root_fd, folder, made, old, new_folders)
                 except OSError:
                     _fail("restore_needed", "the changes could not be undone")
                 if foreign:
@@ -541,11 +623,11 @@ def restore(root_fd, checkpoint_id):
         with _closing(_open_checkpoint(store, checkpoint_id)) as folder:
             old = _copies(folder, "old", made.changes)
             _drop_temps(folder)
-            foreign = [change.path for change in made.changes if _look_at(root_fd, change.path)[1] not in (_old(change), _new(change))]
+            foreign = [change.path for change in made.changes if _look_at(root_fd, change.path, made.folders)[1] not in (_old(change), _new(change))]
             if foreign:
                 _fail("conflict", "some files were changed after the checkpoint", foreign)
             _journal(folder, "restoring")
-            done, foreign = _undo(root_fd, folder, made, old)
+            done, foreign = _undo(root_fd, folder, made, old, made.folders)
             if foreign:
                 _fail("conflict", "some files were changed during the restore", foreign)
             _journal(folder, "restored")
