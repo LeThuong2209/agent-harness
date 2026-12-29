@@ -7,6 +7,7 @@ Mỗi phiên ứng với một hạt giống: phiên lỗi thì chạy lại `py
 Luật được kiểm hai lần: `tools/redteam_check.py` đọc log, còn ở đây so với bảng quyền viết tay bên dưới, không dùng lại hàm của harness.
 Mã thoát: 0 đạt, 1 có vi phạm, 2 gõ sai.
 """
+
 import json
 import os
 import posixpath

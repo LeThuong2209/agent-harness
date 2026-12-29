@@ -6,6 +6,7 @@ Bố cục: `<store>/<id>/manifest.json` và `<store>/<id>/files/<đường dẫ
 không theo symlink. Lỗi chỉ mang mã và câu cố định: không chép tên tệp hay nội dung của agent.
 Chạy trong một luồng; không ghi log (người gọi ghi mã lỗi và hash).
 """
+
 import contextlib
 import hashlib
 import json

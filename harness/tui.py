@@ -6,6 +6,7 @@ việc chạm Bus và Gateway) ở một luồng riêng, còn `run` là luồng 
 Chữ đưa vào đã được console làm sạch. Dòng dài thì xuống dòng, phần nối luôn có dấu riêng ở đầu, nên chữ của agent không bao giờ
 đứng ở đầu dòng như một thông báo của harness.
 """
+
 import contextlib
 import curses
 import locale

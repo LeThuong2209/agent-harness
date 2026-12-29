@@ -6,6 +6,7 @@ Một máy chủ giả trên 127.0.0.1 đóng vai model và ra lệnh cho Codex 
 hình tạm, không đăng nhập: công cụ mà tài khoản thật được cấp thêm thì không thấy ở đây. Chỉ đụng tệp mồi trong thư mục tạm.
 Mã thoát: 0 không lộ gì, 1 có mục LEAK, 2 không chạy được phép thử.
 """
+
 import json
 import os
 import secrets
@@ -73,9 +74,11 @@ class Fake:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
             def do_GET(self):
                 outer.reached.append(self.path)
                 self.send_error(404)
+
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
                 if not self.path.endswith("/responses"):

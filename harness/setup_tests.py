@@ -4,6 +4,7 @@
 dựng sẵn (wheel), nên không dòng nào trong danh sách trỏ được tới nơi khác hay chạy mã lúc cài. Docker chỉ nhận ba tệp do harness viết,
 không nhận mã của dự án. Lúc chạy test thì container không có mạng (`harness.sandbox`).
 """
+
 import contextlib
 import copy
 import hashlib
@@ -168,7 +169,7 @@ def _ask_docker(docker, *args):
         return None
     return done.stdout.strip() if done.returncode == 0 else None
 
-def find_docker():
+def _find_docker():
     """(chương trình, địa chỉ socket). Chỉ nhận Docker trên chính máy này."""
     docker = shutil.which("docker")
     if docker is None:
@@ -240,7 +241,7 @@ def _add_agent(data):
         new[name] = max(new[name], value)
     new["rules"] = init._TEST_RULES if new["rules"].strip() == init._RULES.strip() else new["rules"].rstrip() + "\n" + _EXTRA_RULES.strip() + "\n"
 
-def upgrade(folder, project):
+def _upgrade(folder, project):
     """Thêm agent chạy test vào dự án cấu hình từ trước. Chỉ thêm phần thiếu, giữ những gì chủ dự án đã viết."""
     data, policy = load_yaml(read_config(folder / FILE, "project", FILE, _MAX_BYTES), "project", FILE), load_yaml(read_config(project.policy, "policy", "the policy", _MAX_BYTES), "policy", "the policy")
     no_role, no_agent = "verifier" not in policy["roles"], all(agent["role"] != "verifier" for agent in data["agents"])
@@ -350,8 +351,8 @@ def run(folder, ask):
         if not _out_of_reach(str(target), str(folder), policy.forbidden_paths):
             raise ScenarioError("project_exposed", "the policy must list sandbox.yaml in forbidden_paths")
         packages, mark = _to_install(folder), fingerprint(folder)
-        change = upgrade(folder, project)
-        docker, host = find_docker()
+        change = _upgrade(folder, project)
+        docker, host = _find_docker()
         print(_describe(packages, change.notes), flush=True)
         if not ask("Build the image now? [y/N] "):
             print("nothing was changed")

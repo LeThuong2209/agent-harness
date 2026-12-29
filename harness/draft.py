@@ -8,6 +8,7 @@ không bao giờ được quay sang ghi vào workspace chính. Chỉ Gateway g�
 Tệp `task` trong bản nháp ghi tên task, để phiên sau dọn được. Mỗi phiên giữ khóa trên thư mục `<run_id>` của mình: khóa còn giữ
 nghĩa là phiên còn chạy, và bản nháp của nó không bị phiên khác đụng tới.
 """
+
 import contextlib
 import errno
 import fcntl

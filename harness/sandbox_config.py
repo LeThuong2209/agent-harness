@@ -7,6 +7,7 @@ nó phải ngoài tầm với của agent: ngoài workspace, hoặc (sau khi gi�
 **chính hai file** (policy và `sandbox.yaml`) phải khớp một mẫu vùng cấm. Mọi lỗi là `SandboxError("bad_config")` với câu cố
 định, không chép nội dung file. Thiếu hoặc sai thì không dựng sandbox: không bao giờ chạy lệnh trực tiếp trên máy.
 """
+
 import os
 import stat
 import yaml

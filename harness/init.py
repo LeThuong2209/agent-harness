@@ -3,6 +3,7 @@
 Mặc định là không thấy: agent chỉ được đọc thư mục mã, test, tài liệu và các tệp cấu hình quen thuộc ở gốc. Tên giống tệp bí mật
 bị cấm hẳn. Thứ mà bản nháp không nhận (symlink, tệp quá lớn...) bị loại đích danh để phiên đầu tiên không hỏng vì nó.
 """
+
 import contextlib
 import os
 import stat

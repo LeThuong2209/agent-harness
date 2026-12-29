@@ -4,6 +4,7 @@ Nội dung và đường dẫn là của agent: mọi ký tự điều khiển b
 harness. Dòng có ký tự bị escape được đánh dấu `|!` và gấp đôi dấu gạch chéo ngược, nên hai nội dung khác nhau không bao giờ hiện
 giống nhau. Không bao giờ cắt bớt trong im lặng: tệp không hiện được trọn vẹn thì nói rõ và được đánh dấu.
 """
+
 import difflib
 import re
 from harness.text import sanitize

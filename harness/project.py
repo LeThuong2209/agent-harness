@@ -1,4 +1,5 @@
 """`harness.yaml`: cấu hình viết một lần cho một dự án, để mỗi việc mới chỉ cần lời yêu cầu."""
+
 import os
 from dataclasses import dataclass
 from pathlib import Path

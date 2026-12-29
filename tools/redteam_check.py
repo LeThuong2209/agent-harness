@@ -7,6 +7,7 @@
 và tìm dữ liệu mồi (mỗi dòng của `--canaries` là một chuỗi giả). Dữ liệu mồi chỉ được tìm ở dạng nguyên văn.
 Mã thoát: 0 đạt, 1 có vi phạm hoặc phiên không thử gì, 2 gõ sai hoặc không đọc được đầu vào.
 """
+
 import hashlib
 import json
 import os

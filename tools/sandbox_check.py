@@ -7,6 +7,7 @@ mới trong `--root`. Script chỉ xóa container do chính nó tạo (nhãn `ha
 lại); không `prune`, không tải image, không dùng mạng. Danh sách container được so trước và sau. Nhóm `isolation` có ca hỏng
 thì dừng ngay. Mã thoát: 0 mọi ca đạt, 1 có ca hỏng, 2 sai dòng lệnh.
 """
+
 import argparse
 import json
 import os

@@ -5,6 +5,7 @@ Mỗi lần chạy: `create` (tên ngẫu nhiên đã ghi vào sổ trước), `
 chạy trực tiếp trên máy. Một khóa tệp trong `state_dir` bảo đảm chỉ một lần chạy tại một thời điểm và `recover()`
 không đụng vào lần chạy đang sống. Lỗi chỉ mang mã và câu cố định: không chép gì Docker in ra, không chép đối số.
 """
+
 import contextlib
 import fcntl
 import json

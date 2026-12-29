@@ -6,6 +6,7 @@ Tải một trang của docs.python.org qua Gateway với `policy/team.yaml`, đ
 rồi kiểm tra kết quả và audit log. DNS và TLS là thật. Workspace và log nằm trong một thư mục tạm, tự xóa khi xong.
 Mã thoát: 0 mọi ca đạt, 1 có ca hỏng.
 """
+
 import hashlib
 import json
 import sys

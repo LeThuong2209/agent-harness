@@ -3,6 +3,7 @@
 Chỉ dùng thư viện chuẩn có trên Windows: phần còn lại của harness cần `fcntl` và `dir_fd`, chỉ chạy trong container. Đường dẫn xử lý
 bằng `ntpath` để kiểm thử được trên mọi hệ điều hành.
 """
+
 import hashlib
 import ntpath
 import os
@@ -39,7 +40,7 @@ def too_wide(folder, home, package):
     return (ntpath.dirname(folder) == folder or _key(home).startswith(_key(folder))
             or _key(package).startswith(_key(folder)) or _key(folder).startswith(_key(package)))
 
-def container_path(folder):
+def _container_path(folder):
     """`C:\\code\\app` thành `/c/code/app`. Mỗi dự án giữ đường dẫn riêng, nên "luôn cho phép" chỉ được nhớ cho một dự án."""
     drive, rest = ntpath.splitdrive(folder)
     return f"/{drive[0].lower()}{rest.replace(chr(92), '/')}".rstrip("/")
@@ -52,7 +53,7 @@ def image_tag(package):
     return digest.hexdigest()[:16]
 
 def docker_arguments(image, project, start, args, terminal):
-    mounted = [] if project is None else ["-v", f"{project}:{container_path(project)}", "-w", container_path(start)]
+    mounted = [] if project is None else ["-v", f"{project}:{_container_path(project)}", "-w", _container_path(start)]
     return ["run", "--rm", "-it" if terminal else "-i", "--init", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--security-opt", f"seccomp={_PACKAGE / 'docker' / 'seccomp.json'}", "-v", f"{_VOLUME}:/home/node", *mounted, image, *args]
 

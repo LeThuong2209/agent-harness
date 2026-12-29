@@ -7,6 +7,7 @@ nội dung thật của từng tệp với bản cũ và bản mới, không tin
 của người khác: không bao giờ bị ghi đè. Hai checkpoint cùng đụng một tệp thì phải `restore` cái mới trước. Tệp tạm nằm trong thư mục checkpoint, không bao giờ trong workspace. Không tự xóa checkpoint cũ. Lỗi không chép nội dung hay đường dẫn vào thông báo; đường
 dẫn xung đột nằm ở `CheckpointError.paths`. Chỉ harness gọi module này, agent không có đường nào tới đây.
 """
+
 import contextlib
 import errno
 import fcntl
@@ -113,7 +114,7 @@ def _open_store(root_fd, make):
         raise
 
 @contextlib.contextmanager
-def lock_workspace(root_fd):
+def _lock_workspace(root_fd):
     """Khóa ghi vào workspace chính, đặt trên chính thư mục gốc nên không tạo tệp nào. Chỉ các tiến trình harness tuân theo."""
     try:
         fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -137,7 +138,7 @@ def _locked(root_fd):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 _fail("busy", "another process is using the checkpoints")
-            with lock_workspace(root_fd):
+            with _lock_workspace(root_fd):
                 yield store
 
 def _ids(store):
