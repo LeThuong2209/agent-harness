@@ -10,6 +10,7 @@ from harness.normalize import (
     command_allowed,
     domain_allowed,
     encodable,
+    in_zone,
     parse_fetch_url,
     path_matches,
     resolve_path,
@@ -187,15 +188,11 @@ def _normalize(action, args, workspace_root):
         raise NormalizeError("bad_message", "message must be valid text")
     return None
 
-def _in_forbidden_zone(patterns, relative):
-    # `rel + "/_"` để chính thư mục vùng cấm (ví dụ `policy`) cũng bị cấm, không chỉ nội dung.
-    return path_matches(relative, patterns, case_sensitive=False) or path_matches(relative + "/_", patterns, case_sensitive=False)
-
 def _touches_forbidden_zone(action, normalized, patterns):
     if action in ("fs.read", "fs.write", "fs.delete"):
-        return _in_forbidden_zone(patterns, normalized)
+        return in_zone(patterns, normalized)
     if action == "shell.run":
-        return any(_in_forbidden_zone(patterns, arg) for arg in normalized[1])
+        return any(in_zone(patterns, arg) for arg in normalized[1])
     return False
 
 # ---------- quy tắc role ----------

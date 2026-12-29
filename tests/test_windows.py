@@ -66,6 +66,23 @@ def test_a_command_that_calls_no_model_needs_no_account(container, args):
 def test_login_asks_only_for_what_is_missing_and_opens_nothing(container):
     assert container("login", signed=("claude",), typed="y\n")[1] == ["codex login --device-auth"]
 
+@pytest.mark.parametrize("typed", ["n\nn\n", ""])
+def test_login_without_any_account_is_an_error(container, typed):
+    result, calls = container("login", typed=typed)
+    assert result.returncode == 2 and calls == [] and "not signed in" in result.stderr
+
+def test_login_that_fails_is_an_error(container, tmp_path):
+    container("--help")
+    for name in ("claude", "codex"):
+        path = tmp_path / "cli" / name / "bin" / name
+        path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    result, _ = container("login", typed="y\ny\n")
+    assert result.returncode == 2 and "not signed in" in result.stderr
+
+@pytest.mark.parametrize("signed, typed", [((), "y\nn\n"), ((), "n\ny\n"), (("claude",), "n\n")])
+def test_login_with_one_account_is_a_success(container, signed, typed):
+    assert container("login", signed=signed, typed=typed)[0].returncode == 0
+
 def test_the_container_gets_only_the_system_calls_codex_needs():
     rules = json.loads((DOCKER / "seccomp.json").read_text(encoding="utf-8"))
     added, *rest = rules["syscalls"]

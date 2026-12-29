@@ -3,7 +3,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from harness.console import MAX_TASK_CALLS, MAX_TASK_HOPS, MAX_TASK_SECONDS, MAX_TASK_TOKENS, Scenario, ScenarioError, TaskSpec, _parse_agents, load_yaml, read_config
-from harness.normalize import path_matches
+from harness.normalize import in_zone, path_matches
 from harness.schema import MAX_BODY_CHARS
 
 FILE = "harness.yaml"
@@ -90,7 +90,7 @@ def check_exposure(policy, project):
         # Cả chỗ đặt tệp lẫn nơi nó trỏ tới nếu là symlink: sửa được một trong hai là đổi được cấu hình.
         found |= {os.path.join(os.path.realpath(path.parent), path.name), os.path.realpath(path)}
     for relative in sorted(os.path.relpath(path, root) for path in found):
-        if relative.split(os.sep)[0] == ".." or path_matches(relative, policy.forbidden_paths, case_sensitive=False):
+        if relative.split(os.sep)[0] == ".." or in_zone(policy.forbidden_paths, relative):
             continue
         for role in policy.roles.values():
             if path_matches(relative, (*role.fs_read, *role.fs_write), case_sensitive=False):

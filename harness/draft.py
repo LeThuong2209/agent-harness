@@ -19,7 +19,7 @@ import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from harness import snapshot
-from harness.normalize import path_matches
+from harness.normalize import in_zone, path_matches
 
 DRAFTS = (".harness", "drafts")
 _GIT = ("**/.git", "**/.git/**")
@@ -144,7 +144,7 @@ def _folders(dir_fd, prefix, forbidden, include, found):
         names = sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
     for name in names:
         relative = prefix + name
-        if any(path_matches(path, forbidden, case_sensitive=False) for path in (relative, relative + "/_")):
+        if in_zone(forbidden, relative):
             continue
         if path_matches(relative + "/_", include):
             found.append(relative)

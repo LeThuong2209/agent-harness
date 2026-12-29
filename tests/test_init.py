@@ -302,3 +302,57 @@ def test_a_task_runs_and_is_applied_with_the_proposed_policy(folder):
     assert (folder / "app" / "main.py").read_text(encoding="utf-8") == "changed" and (folder / "harness.policy.yaml").read_bytes() == before
     entries = [json.loads(line) for line in open(log, encoding="utf-8")]
     assert sum(entry["type"] == "decided" and entry["data"]["verdict"] == "DENY" for entry in entries) == 2
+
+class Full:
+    """Tệp trên ổ hết chỗ: ghi được một phần rồi lỗi."""
+    def __init__(self, handle, before=lambda: None):
+        self.handle, self.before = handle, before
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.handle.close()
+
+    def write(self, text):
+        self.handle.write(text[:10])
+        self.handle.flush()
+        self.before()
+        raise OSError(28, "no space left")
+
+def fill_disk(monkeypatch, nth, before=lambda: None):
+    real, opened = os.fdopen, []
+    def fdopen(fd, *args, **kwargs):
+        opened.append(fd)
+        handle = real(fd, *args, **kwargs)
+        return Full(handle, before) if len(opened) == nth else handle
+    monkeypatch.setattr(init.os, "fdopen", fdopen)
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_a_full_disk_leaves_no_half_written_file_and_setup_can_be_tried_again(folder, monkeypatch, nth):
+    plan = init.propose(folder, BOTH)
+    fill_disk(monkeypatch, nth)
+    assert code(init.create, plan) == "project_unwritable" and list(folder.iterdir()) == []
+    init.check_free(folder)
+    monkeypatch.undo()
+    init.create(plan)
+    assert len(list(folder.iterdir())) == 2
+
+def test_a_file_that_took_the_place_of_the_half_written_one_is_kept(folder, monkeypatch):
+    def swap():
+        (folder / "harness.policy.yaml").unlink()
+        fill(folder, "harness.policy.yaml", data="mine")
+    plan = init.propose(folder, BOTH)
+    fill_disk(monkeypatch, 1, swap)
+    assert code(init.create, plan) == "project_unwritable"
+    assert [(path.name, path.read_text(encoding="utf-8")) for path in folder.iterdir()] == [("harness.policy.yaml", "mine")]
+
+def test_a_finished_file_that_was_replaced_before_the_failure_is_kept(folder, monkeypatch):
+    policy_file = folder / "harness.policy.yaml"
+    def swap():
+        policy_file.unlink()
+        policy_file.write_text("mine", encoding="utf-8")
+    plan = init.propose(folder, BOTH)
+    fill_disk(monkeypatch, 2, swap)
+    assert code(init.create, plan) == "project_unwritable"
+    assert [(path.name, path.read_text(encoding="utf-8")) for path in folder.iterdir()] == [("harness.policy.yaml", "mine")]

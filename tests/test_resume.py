@@ -3,20 +3,24 @@ import os
 import re
 import shutil
 import time
+from dataclasses import replace
 import pytest
+import yaml
 from harness import draft as draft_module
+from harness import gateway as gateway_module
 from harness import snapshot as snap
 from harness.__main__ import USAGE, _parse_run
 from harness.auditlog import AuditLogError
 from harness.bus import Bus, BusError
 from harness.gateway import GatewayError, Status
 from harness.mock import MockAgent
+from harness.normalize import path_matches
 from harness.roles import Role
 from test_apply import B, code_of, data, worked
 from test_cli_draft import FILE, SCENARIO, env, types, wait_for_changes
-from test_cli_run import Session, args_for, run_cli
+from test_cli_run import POLICY, Session, args_for, run_cli
 from test_draft import A, NEW, content, policy
-from test_gateway import FlakyLog, ctx, make, outside, read, write, ws
+from test_gateway import FlakyLog, ctx, delete, make, outside, read, write, ws
 
 # 3.71: `--resume` nhận lại bản nháp của phiên đã kết thúc. Không gửi lại đề bài; agent không nhớ gì.
 
@@ -273,6 +277,94 @@ def test_a_draft_renamed_to_another_task_after_it_was_listed_is_refused(make, ne
     monkeypatch.setattr("harness.gateway.list_old", renamed)
     assert code_of(new.resume_draft, "task_1", None, "human") == "draft_broken"
 
+def changed_policy(zone=None, forbidden=None):
+    """Policy của phiên mới: Coder có thêm vùng `zone`, hoặc danh sách cấm khác."""
+    base = policy()
+    coder = base.roles[Role.CODER]
+    if zone is not None:
+        base = replace(base, roles={**base.roles, Role.CODER: replace(coder, fs_read=(*coder.fs_read, zone), fs_write=(*coder.fs_write, zone))})
+    return base if forbidden is None else replace(base, forbidden_paths=forbidden(base.forbidden_paths))
+
+@pytest.mark.parametrize("wider", [{"zone": "extra/**"}, {"forbidden": lambda paths: paths[1:]}])
+def test_a_draft_older_than_a_wider_policy_is_refused(make, new, wider):
+    left(make)
+    gw = make(policy=changed_policy(**wider), drafts=True)
+    assert code_of(gw.resume_draft, "task_1", None, "human") == "draft_scope" and gw.draft("task_1") is None
+    # Khóa đã nhả: đổi lại policy cũ thì mở được, không mất gì.
+    assert new.resume_draft("task_1", None, "human").files == 3
+
+def test_a_refusal_for_the_scope_is_not_logged_as_resumed(make, events):
+    left(make)
+    code_of(make(policy=changed_policy("extra/**"), drafts=True).resume_draft, "task_1", None, "human")
+    assert data(events, "draft_resumed") == []
+
+def test_a_draft_older_than_a_stricter_policy_is_still_taken(make):
+    left(make)
+    gw = make(policy=changed_policy(forbidden=lambda paths: (*paths, "extra/**")), drafts=True)
+    assert gw.resume_draft("task_1", None, "human").files == 3
+
+PRIVATE = "workspace/src/private/a.py"
+
+def rule_before_3_86(patterns, path):
+    return path_matches(path, patterns, case_sensitive=False) or path_matches(path + "/_", patterns, case_sensitive=False)
+
+@pytest.fixture
+def left_by_an_older_version(make, ws, monkeypatch):
+    """Bản nháp do bản harness trước 3.86 để lại, khi `private/` chưa chặn gì. Trả về Gateway của phiên mới, cùng policy."""
+    def build(*actions, original=True, zone="workspace/src/private/"):
+        (ws / PRIVATE).parent.mkdir()
+        if original:
+            (ws / PRIVATE).write_text("original")
+        same = changed_policy(forbidden=lambda paths: (*paths, zone))
+        with monkeypatch.context() as patch:
+            for module in (draft_module, gateway_module, snap):
+                patch.setattr(module, "in_zone", rule_before_3_86)
+            patch.setattr("harness.policy_engine.in_zone", rule_before_3_86)
+            old = make(policy=same, drafts=True)
+            for action in (write(A, "new"), *actions):
+                assert old.execute(ctx(), action).status is Status.EXECUTED
+            old.close()
+        return make(policy=same, drafts=True)
+    return build
+
+@pytest.mark.parametrize("actions, original", [
+    ((), True), ((write(PRIVATE, "changed"),), True), ((delete(PRIVATE),), True), ((write(PRIVATE, "added"),), False),
+])
+def test_an_older_draft_with_files_in_a_forbidden_folder_is_refused(left_by_an_older_version, ws, actions, original):
+    gw = left_by_an_older_version(*actions, original=original)
+    assert code_of(gw.resume_draft, "task_1", None, "human") == "draft_scope" and gw.draft("task_1") is None
+    # Không xóa gì của ai: bản nháp và tệp gốc còn nguyên.
+    assert len(gw.old_drafts("task_1")) == 1 and (ws / PRIVATE).exists() is original
+
+def test_an_older_draft_without_such_files_is_still_taken(left_by_an_older_version):
+    gw = left_by_an_older_version(original=False)
+    assert gw.resume_draft("task_1", None, "human").files == 1
+
+def test_an_older_draft_that_left_the_folder_out_is_still_taken(left_by_an_older_version):
+    gw = left_by_an_older_version(zone="workspace/src/private")
+    assert gw.resume_draft("task_1", None, "human").files == 1
+
+def test_an_older_draft_that_cannot_be_taken_over_is_never_called_empty(left_by_an_older_version, make):
+    # Đếm theo diff thì bản này là 0 tệp: nó bị bỏ qua như bản trống, và chủ dự án có thể xóa nhầm.
+    new = left_by_an_older_version(write(PRIVATE, "only here"), delete(A), write(A, "original a"), original=False)
+    other = make(policy=changed_policy(forbidden=lambda paths: (*paths, "workspace/src/private/")), drafts=True)
+    other.execute(ctx(), write(A, "new"))
+    other.close()
+    assert sorted((item.files is None, item.files) for item in new.old_drafts("task_1")) == [(False, 1), (True, None)]
+    assert code_of(new.resume_draft, "task_1", None, "human") == "many_drafts"
+
+def test_a_draft_older_than_a_wider_policy_has_no_count(make):
+    left(make)
+    assert [item.files for item in make(policy=changed_policy("extra/**"), drafts=True).old_drafts("task_1")] == [None]
+
+def test_a_draft_folder_that_cannot_be_looked_through_is_broken(make, new, monkeypatch):
+    left(make)
+    def walk(top, onerror=None, **kwargs):
+        onerror(PermissionError(13, "denied"))
+        return iter(())
+    monkeypatch.setattr(gateway_module.os, "walk", walk)
+    assert code_of(new.resume_draft, "task_1", None, "human") == "draft_broken"
+
 def test_draft_mode_is_needed(make):
     left(make)
     assert code_of(make(policy=policy()).resume_draft, "task_1", None, "human") == "bad_state"
@@ -386,6 +478,18 @@ def test_several_drafts_are_listed_with_what_to_type(env):
     assert result.returncode == 2 and len(set(found)) == 2 and "many_drafts" in result.stderr
     result = run_cli(*args_for(env), "--resume", f"task_1@{found[0]}", stdin="quit\n")
     assert result.returncode == 0 and "note: resumed task_1" in result.stderr
+
+def test_a_wider_policy_is_refused_with_a_way_out(env):
+    first(env)
+    data = yaml.safe_load(POLICY.read_text(encoding="utf-8"))
+    data["roles"]["coder"]["fs_write"].append("extra/**")
+    wider = env["tmp"] / "wider.yaml"
+    wider.write_text(yaml.safe_dump(data), encoding="utf-8")
+    wider.chmod(0o600)
+    result = run_cli(*args_for(env, policy=wider), "--resume", "task_1", stdin="quit\n")
+    assert result.returncode == 2 and "draft_scope" in result.stderr and "discard task_1" in result.stderr and "copy what you need" in result.stderr
+    assert "deletes every earlier draft of task_1" in result.stderr
+    assert "note: resumed task_1" in run_cli(*args_for(env), "--resume", "task_1", stdin="quit\n").stderr
 
 def add_empty(env):
     """Thêm một bản nháp trống: agent chỉ đọc."""

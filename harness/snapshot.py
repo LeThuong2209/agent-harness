@@ -16,7 +16,7 @@ import shutil
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from harness.normalize import path_matches
+from harness.normalize import in_zone, path_matches
 
 MAX_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024
 MAX_SNAPSHOT_TOTAL_BYTES = 50 * 1024 * 1024
@@ -103,10 +103,6 @@ def _includes(include):
         _fail("bad_config", "include must be a list of strings")
     return tuple(include)
 
-def _in_zone(patterns, relative):
-    # `rel + "/_"` để chính thư mục vùng cấm cũng bị cấm, giống Policy Engine và Gateway.
-    return path_matches(relative, patterns, case_sensitive=False) or path_matches(relative + "/_", patterns, case_sensitive=False)
-
 def _bad_name(name):
     if not name or name in (".", ".."):
         return True
@@ -151,7 +147,7 @@ def _prepare_store(store):
     return path
 
 def _excluded(relative, zones, store_rel):
-    if _in_zone(zones, relative):
+    if in_zone(zones, relative):
         return True
     return store_rel is not None and relative.casefold() == store_rel.casefold()
 

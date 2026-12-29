@@ -391,6 +391,10 @@ def _resume(gateway, bus, task_id, draft_id, mark):
                 when = "unknown time" if item.started is None else time.strftime("%Y-%m-%d %H:%M", time.localtime(item.started))
                 size = "unreadable" if item.files is None else f"{item.files} file(s) changed"
                 print(f"  {_RESUME} {task_id}@{item.id}  {when}  {size}", file=sys.stderr)
+        elif exc.code == "draft_scope":
+            print("note: files of this draft could get lost; if you changed the policy after it was made, put the earlier fs_read, fs_write and forbidden_paths back, "
+                  "apply the draft, then change the policy again; otherwise copy what you need from its folder in .harness/drafts, "
+                  f"or start without {_RESUME} and use {mark}discard {task_id}, which deletes every earlier draft of {task_id}", file=sys.stderr)
         raise
     print(f"note: resumed {task_id}, {resumed.files} file(s) changed; no agent was called, and agents remember nothing of the earlier session", file=sys.stderr)
     if resumed.skipped:

@@ -19,7 +19,9 @@ sign_in() {
 
 if [ "$1" = login ]; then
     sign_in
-    exit 0
+    if has_claude || has_codex; then exit 0; fi
+    echo "error: still not signed in to Claude Code or Codex" >&2
+    exit 2
 fi
 case $1 in
     -h|--help|verify|rollback|sandbox-*) exec harness "$@" ;; # no model is called

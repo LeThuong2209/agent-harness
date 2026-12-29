@@ -17,14 +17,13 @@ import secrets
 import shutil
 import stat
 from dataclasses import dataclass
-from harness.normalize import _fold
+from harness.normalize import _fold, in_zone
 from harness.snapshot import (
     HARNESS_ZONE,
     MAX_SNAPSHOT_FILE_BYTES,
     MIN_FREE_BYTES,
     Change,
     _canonical,
-    _in_zone,
     _read_all,
     _sha,
     _valid_path,
@@ -488,7 +487,7 @@ def _drop_new(store, checkpoint_id):
 def _check_diff(diff, forbidden):
     if not diff.changes:
         _fail("no_changes", "there is nothing to apply")
-    if not all(_valid_path(change.path) and not _in_zone((*forbidden, HARNESS_ZONE), change.path) for change in diff.changes):
+    if not all(_valid_path(change.path) and not in_zone((*forbidden, HARNESS_ZONE), change.path) for change in diff.changes):
         _fail("unsafe_path", "a path is not allowed")
     if _diff_hash(diff.base, diff.changes) != diff.hash:
         _fail("tampered", "the changes do not match their hash")

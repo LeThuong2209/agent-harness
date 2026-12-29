@@ -20,7 +20,7 @@ from harness.approvals import ApprovalError, TicketStatus, args_hash
 from harness.auditlog import AuditLogError
 from harness.draft import DraftError, create_draft, hold_run, is_busy, list_old, open_old, open_work, remove_draft, remove_old
 from harness.fetch import FetchError
-from harness.normalize import NormalizeError, parse_fetch_url, path_matches, resolve_path, split_command, system_resolver
+from harness.normalize import NormalizeError, in_zone, parse_fetch_url, path_matches, resolve_path, split_command, system_resolver
 from harness.policy import Policy
 from harness.policy_engine import REASONS, EngineContext, Rule, Verdict, decide
 from harness.roles import Role
@@ -217,10 +217,6 @@ def _lexical(raw, root):
         prefix = root.as_posix().rstrip("/") + "/"
         return path[len(prefix):] if path.startswith(prefix) else None
     return path
-
-def _in_zone(patterns, relative):
-    # `rel + "/_"` để chính thư mục vùng cấm cũng bị cấm, giống Policy Engine.
-    return path_matches(relative, patterns, case_sensitive=False) or path_matches(relative + "/_", patterns, case_sensitive=False)
 
 def _require_regular(info):
     if not stat.S_ISREG(info.st_mode):
@@ -562,11 +558,31 @@ class ToolGateway:
         except DraftError:
             return None
         try:
+            # Bản không nhận lại được thì không đếm: diff của nó có thể thiếu tệp, và "0 tệp" dễ làm chủ dự án xóa nhầm.
+            self._require_scope(draft)
             return len(self._diff(draft).changes)
         except ValueError:
             return None
         finally:
             os.close(lock)
+
+    def _require_scope(self, draft):
+        """Bản nháp chỉ theo dõi các đường dẫn của policy lúc nó được tạo; tệp ghi ngoài đó sẽ không hiện trong diff và mất khi áp dụng.
+
+        So từng mẫu theo chữ: mẫu mới dù hẹp hơn mẫu cũ cũng bị từ chối."""
+        base = snapshot.verify_snapshot(draft.store, draft.base_id)
+        if not set(self._reachable()) <= set(base.include or ()) or not set(base.forbidden) <= {*self._policy.forbidden_paths, *_GIT}:
+            raise GatewayError("draft_scope", "the policy now allows paths that the draft does not track")
+        # Bản trước 3.86 hiểu vùng cấm hẹp hơn: tệp nó đã chụp hay đã ghi ở đó nay thành "đã xóa" hoặc biến mất khỏi diff.
+        if any(in_zone(base.forbidden, path) for path in {*(file.path for file in base.files), *self._draft_files(draft)}):
+            raise GatewayError("draft_scope", "the draft has files in a folder that is now forbidden")
+
+    @staticmethod
+    def _draft_files(draft):
+        """Mọi tệp trong bản nháp, kể cả tệp mà diff bỏ qua."""
+        def fail(_):
+            raise snapshot.SnapshotError("source_changed", "the draft cannot be read")
+        return [os.path.relpath(os.path.join(folder, name), draft.root) for folder, _, names in os.walk(draft.root, onerror=fail) for name in names]
 
     def resume_draft(self, task_id, draft_id, by):
         """Nhận lại bản nháp mà một phiên đã kết thúc để lại, rồi giữ khóa phiên đó. Trả về `Resumed`.
@@ -594,6 +610,7 @@ class ToolGateway:
             except DraftError as exc:
                 raise GatewayError(exc.code, exc.detail) from None
             try:
+                self._require_scope(draft)
                 changed = len(self._diff(draft).changes)
                 self._append("draft_resumed", {"task_id": task_id, "draft": draft.id, "base": draft.base_id, "files": changed, "by": by})
             except BaseException as exc:
@@ -646,7 +663,7 @@ class ToolGateway:
         self._require_by(by)
         with self._owner() as root_fd:
             made = checkpoint.load(root_fd, checkpoint_id)
-            if any(snapshot._in_zone((*self._policy.forbidden_paths, *_GIT), change.path) for change in made.changes):
+            if any(in_zone((*self._policy.forbidden_paths, *_GIT), change.path) for change in made.changes):
                 raise GatewayError("unsafe_path", "the checkpoint has a path in a forbidden zone")
             base = {"checkpoint": made.id, "task_id": made.task_id, "by": by}
             self._append("rollback_started", base)
@@ -722,7 +739,7 @@ class ToolGateway:
                     return
                 left[0] -= 1
                 path = prefix + entry.name
-                if entry.name.startswith(".") or snapshot._in_zone(self._policy.forbidden_paths, path):
+                if entry.name.startswith(".") or in_zone(self._policy.forbidden_paths, path):
                     continue
                 if entry.is_file(follow_symlinks=False):
                     found.append(path)
@@ -1034,7 +1051,7 @@ class ToolGateway:
                 _check_store(store, fd)
                 verified = snapshot.verify_snapshot(store, snap.id)
                 for entry in verified.files:
-                    if not path_matches(entry.path, include) or _in_zone(forbidden, entry.path):
+                    if not path_matches(entry.path, include) or in_zone(forbidden, entry.path):
                         raise _Refused("unsafe_path")
                 _check_store(store, fd)
                 if not _valid_state(self._sandbox, self._root):
@@ -1122,6 +1139,9 @@ class ToolGateway:
         try:
             with _owned(self._open_root()) as root_fd:
                 rel = self._checked_path(context, name, args["path"])
+                if name == "fs.write" and any(map(snapshot._bad_name, rel.split("/"))):
+                    # Diff từ chối tên này, nên một tệp là đủ làm kẹt cả bản nháp. Đọc và xóa vẫn được, để dọn tệp có sẵn.
+                    raise _Refused("unsafe_path")
                 if name != "fs.read" and not self._draft_mode:
                     # Ghi thẳng vào workspace chính: không xen vào giữa lúc một phiên khác áp dụng hay rollback. Đóng fd thì nhả khóa.
                     try:
@@ -1207,7 +1227,8 @@ class ToolGateway:
         if relative != _lexical(raw, self._root):
             # Khác nhau nghĩa là đường dẫn đi qua symlink: không theo, kể cả symlink nằm trong workspace.
             raise _Refused("unsafe_path")
-        if _in_zone(self._policy.forbidden_paths, relative):
+        # Bản nháp và diff luôn bỏ `.git`, nên ở đây cũng vậy: ghi được mà diff không thấy thì chủ dự án không biết.
+        if in_zone((*self._policy.forbidden_paths, *_GIT), relative):
             raise _Refused("unsafe_path")
         role = self._policy.roles.get(context.role)
         patterns = None if role is None else (role.fs_read if name == "fs.read" else role.fs_write)
@@ -1239,7 +1260,7 @@ class ToolGateway:
     @staticmethod
     def _make_folder(fd, parts, index, made):
         """Tạo một cấp trong bản nháp. Xét cả đường dẫn trước, để bị từ chối thì không để lại cấp nào."""
-        if len(parts) > MAX_NEW_FOLDER_DEPTH or any(map(snapshot._bad_name, parts)) or _in_zone(_GIT, "/".join(parts)):
+        if len(parts) > MAX_NEW_FOLDER_DEPTH:
             raise _Refused("unsafe_path")
         # Vừa có người tạo thì không phải của harness; `_open_dir` xét nó ngay sau đây.
         with contextlib.suppress(FileExistsError):

@@ -122,6 +122,15 @@ def test_a_policy_that_lets_an_agent_touch_the_file_is_refused(folder, tmp_path,
 def test_a_forbidden_file_is_safe_even_in_a_wide_zone(folder, tmp_path):
     exposed(folder, tmp_path, reads=("**",), forbidden=(".harness/**", "harness.yaml"))
 
+@pytest.mark.parametrize("pattern", ["conf", "conf/", "conf/**", "CONF"])
+def test_a_policy_in_a_forbidden_folder_is_safe(folder, tmp_path, pattern):
+    (folder / "conf").mkdir()
+    exposed(folder, tmp_path, reads=("**",), forbidden=(".harness/**", "harness.yaml", pattern), policy_path=folder / "conf/policy.yaml")
+
+def test_a_policy_next_to_a_forbidden_folder_is_not(folder, tmp_path):
+    (folder / "conf2").mkdir()
+    assert code(lambda: exposed(folder, tmp_path, reads=("**",), forbidden=(".harness/**", "harness.yaml", "conf"), policy_path=folder / "conf2/policy.yaml")) == "project_exposed"
+
 def test_a_narrow_policy_is_accepted(folder, tmp_path):
     exposed(folder, tmp_path)
 

@@ -11,7 +11,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 import yaml
 from harness.console import ScenarioError
-from harness.normalize import path_matches
+from harness.normalize import in_zone
 from harness.project import FILE
 from harness.review import is_test
 from harness.snapshot import MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_TOTAL_BYTES
@@ -79,7 +79,7 @@ def _plain(name):
     return _literal(name) == name
 
 def _forbidden(path):
-    return path_matches(path, _FORBIDDEN, case_sensitive=False) or path_matches(path + "/_", _FORBIDDEN, case_sensitive=False)
+    return in_zone(_FORBIDDEN, path)
 
 def _entries(path, left):
     with os.scandir(path) as found:
@@ -243,10 +243,24 @@ def check_free(folder):
             raise ScenarioError("project_exists", f"{name} is already there and is never replaced")
 
 def write_new(path, text):
-    """Ghi một tệp chưa tồn tại, chỉ chủ sở hữu đọc được. Không theo symlink, không đè."""
+    """Ghi một tệp chưa tồn tại, chỉ chủ sở hữu đọc được. Không theo symlink, không đè. Ghi dở thì xóa đúng tệp vừa tạo.
+
+    Trả về thông tin của tệp đã tạo, để người gọi xóa được đúng nó về sau."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    made = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    except BaseException:
+        _remove(path, made)
+        raise
+    return made
+
+def _remove(path, made):
+    """Xóa `path` nếu nó vẫn là tệp `made`; ai đó đã thay bằng tệp khác thì để yên."""
+    with contextlib.suppress(OSError):
+        if os.path.samestat(os.lstat(path), made):
+            os.unlink(path)
 
 def _dump(comment, data):
     return comment + yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=1000)
@@ -260,12 +274,10 @@ def create(plan):
     written = []
     try:
         for name, text in texts:
-            write_new(plan.folder / name, text)
-            written.append(name)
+            written.append((plan.folder / name, write_new(plan.folder / name, text)))
     except OSError as exc:
-        for name in written:
-            with contextlib.suppress(OSError):
-                os.unlink(plan.folder / name)
+        for path, made in written:
+            _remove(path, made)
         if isinstance(exc, FileExistsError):
             raise ScenarioError("project_exists", "a configuration appeared meanwhile and is never replaced") from None
         raise ScenarioError("project_unwritable", "cannot write the configuration into this folder") from None

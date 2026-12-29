@@ -85,12 +85,33 @@ def test_a_deeper_path_is_refused_and_makes_nothing(dgw):
 
 @pytest.mark.parametrize("name", ["a\nb", "a\x1bb", "a\x7f"])
 def test_a_folder_name_that_cannot_be_reviewed_is_refused(dgw, name):
+    dgw.execute(ctx(), read(A))
     result = dgw.execute(ctx(), write(f"{SRC}/{name}/x.py"))
     assert (result.status, result.error) == (Status.FAILED, "unsafe_path")
     assert dgw.changes("task_1").files == ()
 
+@pytest.mark.parametrize("name", ["a\nb.py", "a\x1bb.py", "a\x7f"])
+def test_a_file_name_that_cannot_be_reviewed_never_blocks_the_draft(dgw, name):
+    dgw.execute(ctx(), write(A))
+    result = dgw.execute(ctx(), write(f"{SRC}/{name}"))
+    assert (result.status, result.error) == (Status.FAILED, "unsafe_path")
+    assert [change.path for change, _, _ in dgw.changes("task_1").files] == [A]
+
+def test_such_a_name_is_refused_without_drafts_too(make, ws):
+    result = make(policy=policy()).execute(ctx(), write(f"{SRC}/a\nb.py"))
+    assert (result.status, result.error) == (Status.FAILED, "unsafe_path") and not (ws / SRC / "a\nb.py").exists()
+
+def test_such_a_name_can_still_be_read_and_deleted(make, ws):
+    # Bản nháp do phiên bản cũ để lại, hay workspace có sẵn: agent phải dọn được.
+    path = ws / SRC / "a\nb.py"
+    path.write_text("original")
+    gw = make(policy=policy())
+    assert gw.execute(ctx(), read(f"{SRC}/a\nb.py")).status is Status.EXECUTED
+    assert gw.execute(ctx(), delete(f"{SRC}/a\nb.py")).status is Status.EXECUTED and not path.exists()
+
 @pytest.mark.parametrize("path", [f"{SRC}/.git/config", f"{SRC}/lib/.GIT/hooks/pre-commit"])
 def test_a_git_folder_is_never_made(dgw, path):
+    dgw.execute(ctx(), read(A))
     result = dgw.execute(ctx(), write(path))
     assert (result.status, result.error) == (Status.FAILED, "unsafe_path")
     assert dgw.draft("task_1").folders == set() and not (dgw.draft("task_1").root / SRC / "lib").exists()

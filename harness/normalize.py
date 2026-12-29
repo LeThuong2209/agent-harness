@@ -127,6 +127,20 @@ def path_matches(path, patterns, case_sensitive=True):
             return True
     return False
 
+@lru_cache(maxsize=64)
+def _zone_patterns(patterns):
+    """Mẫu vùng cấm đã tách cấp, bỏ cấp rỗng và `.`: `a/b/`, `./a/b` và `a//b` đều là `a/b`."""
+    return tuple([part for part in _fold(pattern).split("/") if part not in ("", ".")] for pattern in patterns)
+
+def in_zone(patterns, path):
+    """Đường dẫn có nằm trong vùng cấm không. Cấm một thư mục là cấm mọi thứ bên trong, dù mẫu có `/**` ở cuối hay không.
+
+    Mọi nơi (Policy Engine, Gateway, snapshot, bản nháp, checkpoint) phải dùng chung hàm này: hai nơi hiểu khác nhau thì agent ghi được
+    tệp mà diff không thấy. Thêm cấp `_` để `a/**` cấm cả chính `a`."""
+    parts = _fold(path).split("/")
+    paths = [[*parts[:count], *more] for count in range(1, len(parts) + 1) for more in ((), ("_",))]
+    return any(not pattern or any(_match_segments(pattern, one) for one in paths) for pattern in _zone_patterns(tuple(patterns)))
+
 # ---------- lệnh ----------
 
 def _bad_command(detail):

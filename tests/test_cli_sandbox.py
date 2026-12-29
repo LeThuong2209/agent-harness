@@ -239,10 +239,11 @@ def set_forbidden(env, *patterns):
     lines = "".join(f'\n  - "{pattern}"' for pattern in patterns)
     env["policy"].write_text(text[:start] + "forbidden_paths:" + lines + text[end:], encoding="utf-8")
 
-# Chính hai file (policy và sandbox.yaml) phải khớp một mẫu vùng cấm, không chỉ tên thư mục cha.
+# Cả hai file (policy và sandbox.yaml) phải nằm trong vùng cấm, theo đúng quy tắc của Gateway: cấm thư mục là cấm mọi thứ bên trong (3.87).
 
 @pytest.mark.parametrize("patterns", [
     ["policy/**"], ["policy/*.yaml"], ["POLICY/**"], ["policy/default.yaml", "policy/sandbox.yaml"], ["**/sandbox.yaml", "**/default.yaml"],
+    ["policy"], ["policy/"], ["policy/*/**"],
 ])
 def test_both_files_covered_by_a_custom_forbidden_pattern_are_accepted(env, patterns):
     move_policy(env, env["workspace"] / "policy")
@@ -252,7 +253,7 @@ def test_both_files_covered_by_a_custom_forbidden_pattern_are_accepted(env, patt
     assert result.returncode == 0, result.stderr
 
 @pytest.mark.parametrize("patterns", [
-    ["policy"], ["policy/"], ["policy/other.yaml"], ["policy/sandbox.yaml"], ["policy/default.yaml"], ["policy/*/**"],
+    ["polic"], ["policy/other.yaml"], ["policy/sandbox.yaml"], ["policy/default.yaml"], ["policy/a*/**"],
     ["audit/**"], ["policy/sandbox.yml"], ["policy/s*.json"],
 ])
 def test_a_custom_forbidden_pattern_that_misses_one_of_the_two_files_is_refused(env, patterns):

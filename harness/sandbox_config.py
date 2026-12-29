@@ -9,7 +9,7 @@ nó phải ngoài tầm với của agent: ngoài workspace, hoặc (sau khi gi�
 import os
 import stat
 import yaml
-from harness.normalize import path_matches
+from harness.normalize import in_zone
 from harness.policy import _StrictLoader
 from harness.sandbox import DockerSandbox, SandboxError, check_docker_host
 
@@ -68,11 +68,11 @@ def _relative_to(path, root):
         current = parent
 
 def _out_of_reach(path, workspace, forbidden):
-    """Ngoài workspace thì agent không với tới qua Gateway; trong workspace thì chính `path` phải khớp vùng cấm."""
+    """Ngoài workspace thì agent không với tới qua Gateway; trong workspace thì `path` phải nằm trong vùng cấm."""
     relative = _relative_to(path, workspace)
     if relative is None:
         return True
-    return path_matches(relative, forbidden, case_sensitive=False)
+    return in_zone(forbidden, relative)
 
 def _check_socket(host, root, forbidden):
     """Socket của `docker_host` phải ngoài tầm agent; nếu đã có thì phải là socket của người chạy (chưa có thì để `check_backend` báo)."""
