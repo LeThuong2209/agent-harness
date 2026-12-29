@@ -768,6 +768,16 @@ def test_usage_counts_calls():
     console.handle("usage")
     assert "calls=1/20" in out.getvalue()
 
+def test_usage_shows_the_turns_only_when_the_program_reports_them():
+    out, console, _, adapters = llm_console(coder_1=FakeLlm(), lead_1=FakeLlm(agent_id="lead_1", role=Role.LEAD))
+    adapters["coder_1"].describe = lambda: {"kind": "fake", "model": "m1", "effort": None, "calls": 3, "max_calls": 8,
+                                            "circuit": "closed", "turns": 4}
+    console.handle("usage")
+    assert out.getvalue().splitlines() == [
+        "coder_1 kind=fake model=m1 effort=- calls=3/8 turns=4 circuit=closed",
+        "lead_1 kind=fake model=m1 effort=medium calls=0/20 circuit=closed",
+    ]
+
 def test_usage_says_so_without_model_agents():
     out, console, _, _ = llm_console(mock_1=MockAgent([]))
     console.handle("usage")

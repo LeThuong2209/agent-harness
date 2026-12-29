@@ -238,10 +238,11 @@ class History:
 
 @dataclass(frozen=True)
 class Completion:
-    """Kết quả của `_complete` kèm số token CLI báo (giá trị thô: `receive` kiểm tra kiểu; thiếu thì `None`)."""
+    """Kết quả của `_complete` kèm số token và số lượt model CLI báo (giá trị thô: `receive` kiểm tra; thiếu thì `None`)."""
     text: object
     input_tokens: object = None
     output_tokens: object = None
+    turns: object = None
 
 def _count(value):
     """Số token hợp lệ là số nguyên không âm (không `bool`, không số thực); ngược lại `None` (không coi là 0)."""
@@ -293,6 +294,7 @@ class LlmAdapter(AgentAdapter):
         self._turn_lock = threading.Lock()
         self._calls = 0
         self._spent = 0
+        self._turns = None
         self._failures = 0
         self._opened_at = None
 
@@ -316,7 +318,8 @@ class LlmAdapter(AgentAdapter):
 
     def describe(self):
         return {"kind": self._kind, "model": self._model, "effort": self._effort, "calls": self._calls,
-                "max_calls": self._max_calls, "circuit": "open" if self._circuit_open() else "closed"}
+                "max_calls": self._max_calls, "circuit": "open" if self._circuit_open() else "closed",
+                "turns": self._turns}
 
     def available_models(self):
         return []
@@ -361,7 +364,7 @@ class LlmAdapter(AgentAdapter):
         self._calls += 1
         started = self._clock()
         reply, outputs, error = None, None, None
-        tokens = (None, None)
+        tokens, turns = (None, None), None
         finished = threading.Event()
         self._call_cancel = _Either(self._cancel, turn) if turn is not None else None
         if turn is not None:
@@ -370,6 +373,8 @@ class LlmAdapter(AgentAdapter):
             reply = self._complete(system, prompt, self._model, self._effort, self._timeout)
             if isinstance(reply, Completion):
                 tokens = (_count(reply.input_tokens), _count(reply.output_tokens))
+                # 0 lượt mà vẫn có câu trả lời là số vô lý: coi như không biết.
+                turns = _count(reply.turns) or None
                 reply = reply.text
             outputs = parse_model_output(reply)
             if turn is not None and turn.is_set():
@@ -382,6 +387,8 @@ class LlmAdapter(AgentAdapter):
             error = AdapterError("internal", "unexpected error while calling the model")
         finally:
             self._finish_call(finished)
+        if turns is not None:
+            self._turns = (self._turns or 0) + turns
         duration = int(round((self._clock() - started) * 1000))
         if error is None or error.code != "cancelled":
             self._outcome(error is None)
@@ -389,7 +396,7 @@ class LlmAdapter(AgentAdapter):
         # Không có số token (lần gọi lỗi, bị hủy, Ollama) thì ước lượng: mỗi ký tự là một token. Có thể thiếu, vì CLI tự thêm lời nhắc riêng.
         self._spent = (prompt_chars if tokens[0] is None else tokens[0]) + (output_chars if tokens[1] is None else tokens[1])
         self._record(context, called=True, ok=error is None, code=None if error is None else error.code, duration=duration,
-                     prompt=prompt_chars, output=output_chars, tokens=tokens)
+                     prompt=prompt_chars, output=output_chars, tokens=tokens, turns=turns)
         if error is not None:
             if error.code in REFUSED_REPLIES:
                 # Giữ tin đã giao: Bus sẽ bảo agent trả lời lại, và nó phải còn thấy việc được giao.
@@ -451,12 +458,12 @@ class LlmAdapter(AgentAdapter):
         if self._failures >= self._max_failures:
             self._opened_at = self._clock()
 
-    def _record(self, context, *, called, ok, code, duration, prompt, output, tokens):
+    def _record(self, context, *, called, ok, code, duration, prompt, output, tokens, turns=None):
         self._log.append("adapter_call", {
             "agent": self._agent_id, "kind": self._kind, "model": self._model, "effort": self._effort,
             "task_id": context.task_id, "called": called, "ok": ok, "error_code": code,
             "duration_ms": duration, "prompt_chars": prompt, "output_chars": output,
-            "input_tokens": tokens[0], "output_tokens": tokens[1],
+            "input_tokens": tokens[0], "output_tokens": tokens[1], "turns": turns,
         })
 
 # ---------- tiến trình con ----------

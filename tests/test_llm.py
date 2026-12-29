@@ -28,7 +28,7 @@ from harness.schema import Message, MessageType, TrustLevel
 MARKER = "SECRET-MARKER-123"
 ACTIONS = ("fs.read", "fs.write", "msg.send")
 CALL_KEYS = {"agent", "kind", "model", "effort", "task_id", "called", "ok", "error_code",
-             "duration_ms", "prompt_chars", "output_chars", "input_tokens", "output_tokens"}
+             "duration_ms", "prompt_chars", "output_chars", "input_tokens", "output_tokens", "turns"}
 
 class Clock:
     def __init__(self):
@@ -474,7 +474,7 @@ def test_ultra_can_be_enabled_explicitly(make):
 
 def test_describe_reports_the_state(make):
     adapter = make(max_calls=5)
-    assert adapter.describe() == {"kind": "fake", "model": "m1", "effort": None, "calls": 0, "max_calls": 5, "circuit": "closed"}
+    assert adapter.describe() == {"kind": "fake", "model": "m1", "effort": None, "calls": 0, "max_calls": 5, "circuit": "closed", "turns": None}
     adapter.receive(message(), ctx())
     assert adapter.describe()["calls"] == 1
 
@@ -1011,3 +1011,61 @@ def test_a_log_with_old_adapter_call_lines_still_verifies(log, log_path):
     log.append("adapter_call", old)
     FakeLlm([llm_module.Completion(output_text(), 1, 2)], log=log).receive(message(), ctx())
     assert verify(log_path) == 2
+
+# ---------- số lượt model trong một lần gọi (3.65) ----------
+
+def with_turns(turns, text=None):
+    return llm_module.Completion(output_text() if text is None else text, 120, 7, turns)
+
+def turns_of(events):
+    return [entry["turns"] for entry in calls(events)]
+
+def test_a_completion_defaults_to_no_turn_count():
+    assert llm_module.Completion("x", 1, 2).turns is None
+
+@pytest.mark.parametrize("turns", [1, 2, 10**6])
+def test_a_call_logs_how_many_turns_the_program_ran(make, events, turns):
+    make([with_turns(turns)]).receive(message(), ctx())
+    assert turns_of(events) == [turns]
+    assert tokens_of(events) == (120, 7)
+
+def test_a_plain_string_reply_logs_null_turns(make, events):
+    make([output_text()]).receive(message(), ctx())
+    assert turns_of(events) == [None]
+
+@pytest.mark.parametrize("bad", [0, *BAD_COUNTS])
+def test_a_bad_turn_count_becomes_null_and_the_call_still_works(make, events, bad):
+    adapter = make([with_turns(bad)])
+    adapter.receive(message(), ctx())
+    (entry,) = calls(events)
+    assert (entry["ok"], entry["turns"]) == (True, None)
+    assert tokens_of(events) == (120, 7)
+    assert adapter.describe()["turns"] is None
+
+def test_a_string_turn_count_never_reaches_the_log(make, log_path):
+    make([with_turns(MARKER)]).receive(message(), ctx())
+    assert MARKER not in log_path.read_text(encoding="utf-8")
+
+def test_failed_and_refused_calls_log_null_turns(make, events):
+    adapter = make([AdapterError("unavailable", "down")], max_calls=1)
+    assert code_of(adapter.receive, message(), ctx()) == "unavailable"
+    assert code_of(adapter.receive, message(), ctx()) == "budget_exhausted"
+    assert turns_of(events) == [None, None]
+
+def test_turns_are_logged_even_when_the_model_text_is_unusable(make, events):
+    adapter = make([with_turns(3, text="this is not JSON")])
+    assert code_of(adapter.receive, message(), ctx()) == "bad_output"
+    assert turns_of(events) == [3]
+    assert adapter.describe()["turns"] == 3
+
+def test_describe_adds_up_the_turns_and_skips_calls_without_a_count(make):
+    adapter = make([with_turns(2), output_text(), with_turns(3)])
+    for number in range(3):
+        adapter.receive(message(id_=f"msg_{number}"), ctx())
+    assert (adapter.describe()["turns"], adapter.describe()["calls"]) == (5, 3)
+
+def test_turns_do_not_count_against_the_call_limit(make):
+    adapter = make([with_turns(9), with_turns(9)], max_calls=2)
+    adapter.receive(message(), ctx())
+    adapter.receive(message(id_="msg_002"), ctx())
+    assert adapter.describe()["calls"] == 2

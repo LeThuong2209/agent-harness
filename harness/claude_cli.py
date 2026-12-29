@@ -74,11 +74,12 @@ class ClaudeCliAdapter(LlmAdapter):
         if data.get("is_error") is not False:
             raise AdapterError("bad_output", "the answer is not in the expected format")
         input_tokens, output_tokens = ClaudeCliAdapter._tokens(data.get("usage"))
+        turns = data.get("num_turns")
         structured = data.get("structured_output")
         if structured is not None:
-            return Completion(json.dumps(structured), input_tokens, output_tokens)
+            return Completion(json.dumps(structured), input_tokens, output_tokens, turns)
         # Kiểu của hai giá trị này do `parse_model_output` (ở `receive`) kiểm tra: không lặp lại ở đây.
-        return Completion(data.get("result"), input_tokens, output_tokens)
+        return Completion(data.get("result"), input_tokens, output_tokens, turns)
 
     @staticmethod
     def _tokens(usage):

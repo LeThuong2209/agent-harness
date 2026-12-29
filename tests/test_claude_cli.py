@@ -16,7 +16,7 @@ from harness.schema import Message, MessageType, TrustLevel
 MARKER = "SECRET-MARKER-123"
 ACTIONS = ("fs.read", "fs.write", "msg.send")
 CALL_KEYS = {"agent", "kind", "model", "effort", "task_id", "called", "ok", "error_code",
-             "duration_ms", "prompt_chars", "output_chars", "input_tokens", "output_tokens"}
+             "duration_ms", "prompt_chars", "output_chars", "input_tokens", "output_tokens", "turns"}
 # Không do harness truyền: macOS tự thêm biến đầu cho tiến trình con, còn Python (chương trình giả) tự đặt `LC_CTYPE`
 # khi môi trường không có locale.
 _SYSTEM_ENV = {"__CF_USER_TEXT_ENCODING", "LC_CTYPE"}
@@ -422,3 +422,30 @@ def test_tokens_are_logged_when_the_answer_is_not_usable(make, events):
     adapter = make(claude_json(result="this is not JSON", usage=USAGE))
     assert receive_code(adapter) == "bad_output"
     assert tokens_logged(events) == (3113, 4)
+
+# ---------- số lượt model trong một lần gọi (3.65) ----------
+
+def turns_logged(events):
+    (entry,) = [e["data"] for e in events("adapter_call")]
+    return entry["turns"]
+
+@pytest.mark.parametrize("turns", [1, 2])
+def test_the_turn_count_of_the_program_is_logged(make, events, turns):
+    make(claude_json(structured={"outputs": []}, num_turns=turns, usage=USAGE)).receive(message(), ctx())
+    assert turns_logged(events) == turns
+    assert tokens_logged(events) == (3113, 4)
+
+def test_the_turn_count_is_logged_when_the_answer_is_plain_text(make, events):
+    make(claude_json(result=output_text(), num_turns=2)).receive(message(), ctx())
+    assert turns_logged(events) == 2
+
+def test_a_reply_without_a_turn_count_logs_null_and_still_works(make, events):
+    data = json.loads(claude_ok())
+    del data["num_turns"]
+    make(json.dumps(data)).receive(message(), ctx())
+    assert turns_logged(events) is None
+
+def test_a_failed_program_logs_null_turns(make, events):
+    adapter = make((claude_json(is_error=True, result="x", num_turns=4), 1))
+    assert receive_code(adapter) == "unavailable"
+    assert turns_logged(events) is None

@@ -17,7 +17,7 @@ from harness.schema import Message, MessageType, TrustLevel
 MARKER = "SECRET-MARKER-123"
 ACTIONS = ("fs.read", "fs.write", "msg.send")
 CALL_KEYS = {"agent", "kind", "model", "effort", "task_id", "called", "ok", "error_code",
-             "duration_ms", "prompt_chars", "output_chars", "input_tokens", "output_tokens"}
+             "duration_ms", "prompt_chars", "output_chars", "input_tokens", "output_tokens", "turns"}
 # Không do harness truyền: macOS tự thêm biến đầu cho tiến trình con, còn Python (chương trình giả) tự đặt `LC_CTYPE`.
 _SYSTEM_ENV = {"__CF_USER_TEXT_ENCODING", "LC_CTYPE"}
 ARGV_HEAD = [

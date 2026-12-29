@@ -805,8 +805,10 @@ class Console:
         adapters = self._model_adapters()
         for agent_id, adapter in adapters:
             state = adapter.describe()
+            # Chỉ Claude CLI báo số lượt model; tổng này bỏ qua các lần gọi không có số.
+            turns = "" if state["turns"] is None else f"turns={state['turns']} "
             self._say(f"{sanitize(agent_id)} kind={state['kind']} model={sanitize(state['model'])} effort={state['effort'] or '-'} "
-                      f"calls={state['calls']}/{state['max_calls']} circuit={state['circuit']}")
+                      f"calls={state['calls']}/{state['max_calls']} {turns}circuit={state['circuit']}")
         if not adapters:
             self._say("no model adapters")
         for task_id, used, limit in self._bus.task_calls():
