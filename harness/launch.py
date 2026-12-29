@@ -4,7 +4,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from harness import init
+from harness import init, trust
 from harness.__main__ import USAGE, _parse_work, _work
 from harness.__main__ import main as run_command
 from harness.console import ScenarioError
@@ -79,6 +79,33 @@ def _ask():
     except EOFError:
         return False
 
+def _choose():
+    """`once`, `always`, hoặc None khi chủ dự án không đồng ý."""
+    try:
+        return {"1": "once", "2": "always"}.get(input("[1] Allow once  [2] Always allow this folder  [n] No: ").strip())
+    except EOFError:
+        return None
+
+def _allow_shared(folder, choose):
+    """(được mở không, câu trả lời). Chỉ hỏi khi ổ đĩa không giữ quyền tệp; ổ thường thì để bước nạp cấu hình từ chối."""
+    if not trust.open_to_others(folder / FILE) or trust.keeps_permissions(folder):
+        return True, None
+    if trust.is_trusted(folder):
+        return True, "always"
+    print("This drive does not keep file permissions, so other accounts and programs on this computer may be able to change\n"
+          f"{FILE} and {init.POLICY_FILE}, which decide what agents may do.")
+    if choose is None:
+        if not sys.stdin.isatty():
+            raise ScenarioError("folder_shared", "opening a project on this drive needs a terminal to ask you first")
+        choose = _choose
+    answer = choose()
+    if answer is None:
+        print("nothing was opened")
+        return False, None
+    if answer == "always":
+        trust.remember(folder)
+    return True, answer
+
 def _set_up(folder, yes, ask):
     """Hiện đề xuất rồi ghi nếu chủ dự án đồng ý. Trả về mã thoát, 0 là đã ghi."""
     _check_new(folder)
@@ -98,7 +125,7 @@ def _set_up(folder, yes, ask):
     print(f"created {FILE} and {init.POLICY_FILE}; only you should edit them")
     return 0
 
-def _open(argv, ask):
+def _open(argv, ask, choose):
     if _parse_work([".", *argv]) is None:
         print(HELP, file=sys.stderr)
         return 2
@@ -109,10 +136,13 @@ def _open(argv, ask):
         if (code := _set_up(folder, False, ask)) != 0:
             return code
     check_folder(folder)
+    ready, allowed = _allow_shared(folder, choose)
+    if not ready:
+        return 1
     log = [] if "--log" in argv else ["--log", prepare_state(folder)]
-    return _work([str(folder), *argv, *log])
+    return _work([str(folder), *argv, *log], allowed=allowed)
 
-def main(argv, ask=None):
+def main(argv, ask=None, choose=None):
     if argv in (["-h"], ["--help"]):
         print(HELP)
         return 0
@@ -122,7 +152,7 @@ def main(argv, ask=None):
         if argv in (["init"], ["init", _YES]):
             return _set_up(Path(os.path.realpath(os.getcwd())), _YES in argv, ask)
         if not argv or argv[0].startswith("-"):
-            return _open(argv, ask)
+            return _open(argv, ask, choose)
     except ScenarioError as exc:
         print(exc, file=sys.stderr)
         return 2

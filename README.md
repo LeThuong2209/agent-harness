@@ -23,10 +23,12 @@ That is the whole installation: `uv` brings its own Python 3.13, keeps everythin
 
 **Before you start, you need:**
 
-- macOS or Linux. On Windows, use WSL2 (see [Windows](#windows) below).
+- macOS or Linux. For Windows, skip to [Windows](#windows).
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), for example `brew install uv`.
 - Access to this repository. It is private: ask the owner for an invitation, then run `gh auth login` and `gh auth setup-git` once.
 - [Claude Code](https://code.claude.com/docs) and/or the [Codex CLI](https://github.com/openai/codex), installed and signed in **with your own account**. With both, Codex leads and Claude writes; with only one, it plays both parts. Last tested with Claude Code 2.1.358 and Codex 0.180.0.
+
+On Linux, Codex isolates itself with user namespaces, which some distributions block. If Codex cannot start, check that `bwrap --ro-bind / / true` works (package `bubblewrap`), or use Claude Code alone.
 
 If your shell cannot find `harness`, run `uv tool update-shell` and open a new terminal.
 
@@ -37,14 +39,33 @@ If your shell cannot find `harness`, run `uv tool update-shell` and open a new t
 
 ### Windows
 
-The harness runs inside [WSL2](https://learn.microsoft.com/windows/wsl/install), the Linux that ships with Windows. It does not run in PowerShell or the Command Prompt.
+On Windows the harness runs inside Docker, so there is nothing to set up by hand.
 
-1. In PowerShell as administrator: `wsl --install`, then restart and open Ubuntu.
-2. **Inside Ubuntu**, install `uv`, `gh`, and Claude Code and/or Codex, and sign in to them there. A copy installed on the Windows side does not count: `which claude codex` must not show a path under `/mnt/c`.
-3. Install the harness with the same `uv tool install` command as above.
-4. Keep your projects in the Linux home folder, such as `~/code/my-app`, not under `/mnt/c`. Files there usually look writable by everyone, and the harness then stops with `project_unsafe`.
+1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) and start it. It may ask you to restart the computer.
+2. On this repository's page choose **Code > Download ZIP**, and extract it.
+3. Open the `windows` folder and double-click `install.cmd`. Windows may warn about an unknown publisher; choose **More info > Run anyway**.
+4. Open a new PowerShell window, go to your project and type `harness`:
 
-The test suite passes on Linux, but WSL2 itself has not been tried yet. If something breaks there, please report it.
+   ```powershell
+   cd C:\code\my-app
+   harness
+   ```
+
+The first time, it asks you to sign in to Claude Code and/or Codex: it shows a link or a code to use in your browser. `harness login` adds another account later.
+
+Windows drives do not show file permissions to Docker, so the harness cannot tell who may change its configuration, and asks you:
+
+```
+[1] Allow once  [2] Always allow this folder  [n] No:
+```
+
+*Allow once* asks again the next time you open the project. *Always allow* remembers that one folder.
+
+To update, download the ZIP again and run `install.cmd` again. To remove everything, including your sign-ins: `docker image rm agent-harness`, `docker volume rm agent-harness-home`, and delete `%LOCALAPPDATA%\agent-harness`.
+
+> **Not yet tried on a real Windows computer.** Everything inside the container has been tested; the Windows scripts have only been checked in part. Please report what breaks. Agents cannot run tests (`--sandbox`) in this version.
+
+If you already use WSL2, you can install the harness there as on Linux instead.
 
 ## Quick start
 
@@ -175,7 +196,7 @@ python -m pytest -q
 
 The tests never call a model, Docker or the network. `bin/harness` runs the checkout itself.
 
-The code is in `harness/`, ready-made policies for two and four roles in `policy/`, and the test image in `sandbox/`. For scripted sessions, other roles (document reader, verifier) and local models through Ollama, see `harness run` in `harness --help`.
+The code is in `harness/`, ready-made policies for two and four roles in `policy/`, the test image in `sandbox/`, and the Docker version for Windows in `windows/`. For scripted sessions, other roles (document reader, verifier) and local models through Ollama, see `harness run` in `harness --help`.
 
 ---
 

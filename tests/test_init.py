@@ -206,7 +206,7 @@ def test_a_dangling_symlink_is_not_written_through(folder, tmp_path):
 @pytest.fixture
 def opened(monkeypatch):
     calls = []
-    monkeypatch.setattr(launch, "_work", lambda argv: calls.append(argv) or 0)
+    monkeypatch.setattr(launch, "_work", lambda argv, allowed=None: calls.append(argv) or 0)
     return calls
 
 def test_the_first_run_asks_then_creates_and_opens(folder, opened, monkeypatch, capsys):

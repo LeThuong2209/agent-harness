@@ -346,8 +346,10 @@ def _parse_scenario(data):
             _invalid("scenario.tasks", "entries of one task must have the same max_tokens")
     return Scenario(agents, tasks)
 
-def read_config(path, kind, name, limit):
-    """Đọc một tệp cấu hình của chủ dự án; mã lỗi bắt đầu bằng `kind`. Không chép nội dung tệp vào lỗi."""
+def read_config(path, kind, name, limit, shared=False):
+    """Đọc một tệp cấu hình của chủ dự án; mã lỗi bắt đầu bằng `kind`. Không chép nội dung tệp vào lỗi.
+
+    `shared`: chủ dự án đã đồng ý dùng ổ đĩa không giữ quyền tệp (`harness.trust`)."""
     try:
         # O_NONBLOCK: mở FIFO không có bên ghi sẽ treo mãi nếu không có cờ này.
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -355,7 +357,7 @@ def read_config(path, kind, name, limit):
             info = os.fstat(f.fileno())
             if not stat.S_ISREG(info.st_mode):
                 raise ScenarioError(f"{kind}_unreadable", "not a regular file")
-            if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            if not shared and info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
                 raise ScenarioError(f"{kind}_unsafe", "file must not be writable by group or others")
             raw = f.read(limit + 1)
     except OSError:

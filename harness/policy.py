@@ -199,7 +199,7 @@ def _construct_mapping(loader, node, deep=False):
 
 _StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
 
-def load_policy(path):
+def load_policy(path, shared=False):
     try:
         # O_NONBLOCK: mở FIFO không có bên ghi sẽ treo mãi nếu không có cờ này.
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -207,7 +207,7 @@ def load_policy(path):
             info = os.fstat(f.fileno())
             if not stat.S_ISREG(info.st_mode):
                 raise PolicyError("policy_unreadable", "not a regular file")
-            if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            if not shared and info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
                 raise PolicyError("policy_unsafe", "file must not be writable by group or others")
             raw = f.read(MAX_POLICY_BYTES + 1)
     except OSError:

@@ -21,6 +21,7 @@ class Project:
     to: str
     rules: str
     limits: dict
+    allowed: str | None = None  # câu trả lời của chủ dự án cho ổ đĩa không giữ quyền tệp: `once`, `always`
 
     def task(self, task_id, text, files=None):
         """Việc mới: lời yêu cầu, danh sách tệp `(tên, số tệp không liệt kê)` nếu có, quy trình chung; luôn đủ bốn trần."""
@@ -54,9 +55,9 @@ def _keys(value, path, wanted):
         _invalid(path, f"expected exactly these keys: {', '.join(sorted(wanted))}")
     return value
 
-def load_project(folder):
+def load_project(folder, allowed=None):
     folder = Path(folder)
-    data = _keys(load_yaml(read_config(folder / FILE, "project", FILE, _MAX_BYTES), "project", FILE), FILE, {"version", "policy", "agents", "new_task"})
+    data = _keys(load_yaml(read_config(folder / FILE, "project", FILE, _MAX_BYTES, allowed is not None), "project", FILE), FILE, {"version", "policy", "agents", "new_task"})
     if type(data["version"]) is not int or data["version"] != 1:
         _invalid("version", "unsupported version (expected 1)")
     if not (isinstance(data["policy"], str) and data["policy"].strip()):
@@ -74,7 +75,12 @@ def load_project(folder):
     for name, most in _LIMITS.items():
         if type(new[name]) is not int or not 1 <= new[name] <= most:
             _invalid(f"new_task.{name}", f"expected a whole number from 1 to {most}")
-    return Project(folder, folder / data["policy"], Scenario(agents, ()), new["to"], rules.strip(), {name: new[name] for name in _LIMITS})
+    return Project(folder, folder / data["policy"], Scenario(agents, ()), new["to"], rules.strip(), {name: new[name] for name in _LIMITS}, allowed)
+
+def shares_policy(project):
+    """Tệp policy có được miễn kiểm quyền không: chỉ khi chủ dự án đã đồng ý và tệp nằm trong chính thư mục dự án."""
+    root = os.path.realpath(project.folder)
+    return project.allowed is not None and os.path.realpath(project.policy).startswith(root + os.sep)
 
 def check_exposure(policy, project):
     """Từ chối khi policy cho một role đọc hoặc ghi `harness.yaml`, hay chính tệp policy nếu nó nằm trong thư mục dự án."""
@@ -90,9 +96,9 @@ def check_exposure(policy, project):
             if path_matches(relative, (*role.fs_read, *role.fs_write), case_sensitive=False):
                 raise ScenarioError("project_exposed", "the policy lets an agent read or write the configuration")
 
-def read_task_text(path):
+def read_task_text(path, shared=False):
     """Lời yêu cầu trong một tệp văn bản thường."""
-    raw = read_config(path, "task_text", "the request file", _MAX_BYTES)
+    raw = read_config(path, "task_text", "the request file", _MAX_BYTES, shared)
     try:
         text = raw.decode("utf-8").strip()
     except UnicodeDecodeError:

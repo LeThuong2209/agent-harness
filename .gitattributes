@@ -1,0 +1,4 @@
+# A Windows checkout must not turn the scripts that run in Linux into CRLF.
+bin/harness text eol=lf
+*.sh text eol=lf
+*.cmd text eol=crlf

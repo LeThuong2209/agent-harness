@@ -1,0 +1,3 @@
+@echo off
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0harness.ps1" %*
+exit /b %ERRORLEVEL%

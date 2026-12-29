@@ -16,7 +16,7 @@ from harness.fetch import fetch
 from harness.gateway import GatewayError, ToolGateway
 from harness.llm import AdapterError
 from harness.policy import PolicyError, load_policy
-from harness.project import FILE, check_exposure, load_project, read_task_text
+from harness.project import FILE, check_exposure, load_project, read_task_text, shares_policy
 from harness.sandbox import SandboxError
 from harness.sandbox_config import load_sandbox
 from harness.schema import SchemaError
@@ -402,8 +402,8 @@ def _build(policy_path, options, overrides, watch=None):
 
     `watch` (`Activity`): báo từng việc của agent ra màn hình; không có thì dùng đúng các lớp gốc.
     """
-    policy = load_policy(policy_path)
     project = options.get(_PROJECT)
+    policy = load_policy(policy_path, shared=project is not None and shares_policy(project))
     if project is None:
         scenario = load_scenario(options["--scenario"])
     else:
@@ -428,6 +428,8 @@ def _build(policy_path, options, overrides, watch=None):
     if fetcher is not None:
         print("note: network on, net.fetch downloads https pages for the roles that have it", file=sys.stderr)
     log = _open_log(options.get("--log", DEFAULT_LOG))
+    if project is not None and project.allowed is not None:
+        log.append("control", {"command": "allow_shared_folder", "answer": project.allowed, "by": HUMAN_ID})
     settings = {"sandbox": sandbox, "drafts": drafts, "fetcher": fetcher}
     queue = ApprovalQueue(log, workspace)
     if watch is None:
@@ -509,15 +511,16 @@ def _usage():
     print(USAGE, file=sys.stderr)
     return 2
 
-def _work(argv):
+def _work(argv, allowed=None):
+    """`allowed`: câu trả lời của chủ dự án cho ổ đĩa không giữ quyền tệp (`harness.launch`)."""
     parsed = _parse_work(argv)
     if parsed is None:
         return _usage()
     folder, options, overrides = parsed
     try:
-        project = load_project(folder)
+        project = load_project(folder, allowed)
         if _TASK_FILE in options:
-            options[_GOAL] = read_task_text(options[_TASK_FILE])
+            options[_GOAL] = read_task_text(options[_TASK_FILE], allowed is not None)
     except ScenarioError as exc:
         print(exc, file=sys.stderr)
         return 2
