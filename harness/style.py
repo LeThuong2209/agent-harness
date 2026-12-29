@@ -47,11 +47,12 @@ class Style:
 
     def paint(self, text, kind=None):
         """`kind`: `diff`, `title`, `quote` (chữ của agent, không tô), hoặc `None` là nhìn đầu dòng."""
-        code = self._code(text, kind) if self._color else None
+        code = self.code(text, kind) if self._color else None
         return text if code is None else f"{code}{text}{_RESET}"
 
     @staticmethod
-    def _code(text, kind):
+    def code(text, kind):
+        """Mã màu của một dòng, hoặc `None`. Giao diện chia ô cũng dùng."""
         if kind == "diff":
             return _SIGNS.get(text[_SIGN_AT:_SIGN_AT + 1])
         if kind is not None:
