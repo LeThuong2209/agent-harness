@@ -105,7 +105,7 @@ Inside a session every command starts with `/`.
 | `/pending`, `/approve <id>`, `/deny <id>` | Answer an agent that asks for permission |
 | `/pause <agent>`, `/resume <agent>`, `/kill <agent>` | Stop one agent, for now or for good |
 | `/usage` | Calls and tokens, per task and per model |
-| `/raise-tokens <task> <n>`, `/raise-calls <task> <n>` | Let a task that hit its limit go on |
+| `/raise-tokens <task> [<n>]`, `/raise-calls <task> <n>` | Let a task that hit its limit go on (10,000 tokens unless you say otherwise) |
 | `/help`, `/quit` | Everything else, and the way out |
 
 From your shell:
@@ -124,7 +124,7 @@ From your shell:
 Setup creates two files in your project. They are yours: agents can neither read nor write them, and the harness never overwrites them.
 
 - **`harness.policy.yaml`** says what each role may read, write and run. Anything not listed is denied, and `forbidden_paths` always wins.
-- **`harness.yaml`** names the agents, their models, and the limits every task gets: by default 14 model calls, 50,000 tokens and 15 minutes. A small change to a small web page has used about 40,000 tokens, so raise `max_tokens` for bigger work.
+- **`harness.yaml`** names the agents, their models, and the limits every task gets: by default 14 model calls, 50,000 tokens and 15 minutes. A small change to a small web page has used about 40,000 tokens, so raise `max_tokens` for bigger work. When a task runs out of tokens, a window asks whether to add 10,000, another amount, or leave it paused.
 
 Logs, drafts and backups live in `.harness/`, which git ignores on its own.
 

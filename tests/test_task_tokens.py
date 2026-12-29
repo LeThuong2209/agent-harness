@@ -336,7 +336,7 @@ def test_the_raise_tokens_command(stopped, log):
     _, text = console_for(stopped, log, "raise-tokens task_1 50")
     assert "ok raise-tokens task_1 total=280\n" in text and stopped.task_tokens() == [("task_1", 360, 280)]
 
-@pytest.mark.parametrize("line", ["raise-tokens", "raise-tokens task_1", "raise-tokens task_1 0", "raise-tokens task_1 x", "raise-tokens task_1 1 2"])
+@pytest.mark.parametrize("line", ["raise-tokens", "raise-tokens task_1 0", "raise-tokens task_1 x", "raise-tokens task_1 1 2"])
 def test_a_malformed_raise_tokens_changes_nothing(stopped, log, line):
     _, text = console_for(stopped, log, line)
     assert "error bad_arguments" in text and stopped.task_tokens() == [("task_1", 230, 200)]

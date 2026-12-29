@@ -18,8 +18,8 @@ import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
-from harness.bus import HARNESS_ID, HUMAN_ID
-from harness.console import Console, ConsoleError, _tokens, line_limit, parse_command, render_args
+from harness.bus import HARNESS_ID, HUMAN_ID, MAX_TASK_TOKENS
+from harness.console import DEFAULT_TOKENS, Console, ConsoleError, _tokens, line_limit, parse_command, render_args
 from harness.gateway import Status
 from harness.review import quoted
 from harness.style import Activity, Style
@@ -283,6 +283,113 @@ class Busy:
             return f"{self._agent} đang suy luận{dots:<3} {int(spent + 1e-6)}s"
         return f"{waiting} yêu cầu đang chờ bạn duyệt" if waiting else ""
 
+# ---------- hỏi nâng trần token ----------
+
+_ASK_WIDTH = 58
+# Cửa sổ vừa hiện thì bỏ qua phím chừng này giây, và tính lại từ đầu nếu người dùng vẫn đang gõ: họ gõ lệnh chứ không trả lời.
+_ASK_GUARD = 0.5
+_MAX_DIGITS = 12
+# Trong khoảng bỏ qua, các phím này không phải là đang gõ lệnh; chuỗi rỗng là phím không có tên, như khi đổi cỡ cửa sổ.
+_ASK_KEYS = ("enter", "esc", "up", "down", "")
+
+class Ask:
+    """Câu hỏi khi một task hết token. Do harness viết, không có chữ nào của agent. `stop`: (task, đã dùng, trần, số lần gọi)."""
+    def __init__(self, stop):
+        self.stop = stop
+        self.task, self._used, self._limit, self._calls = stop
+        # Lựa chọn đang sáng; None là người dùng vừa gõ phím lạ, phải chọn lại thì Enter mới có tác dụng.
+        self._choice = 0
+        # Số đang nhập; None là đang ở danh sách lựa chọn.
+        self._digits = None
+        self._error = False
+
+    def wait(self, now):
+        self._ready = now + _ASK_GUARD
+
+    def key(self, key, now):
+        """Trả về số token được thêm, 0 nếu để sau, `None` nếu chưa trả lời."""
+        if now < self._ready:
+            if key not in _ASK_KEYS:
+                self._choice = None
+            self.wait(now)
+            return None
+        return self._choose(key, now) if self._digits is None else self._type(key)
+
+    def _choose(self, key, now):
+        if key in ("up", "down"):
+            self._choice = (0 if key == "down" else 2) if self._choice is None else (self._choice + (1 if key == "down" else -1)) % 3
+        elif key in ("1", "2", "3"):
+            self._choice = int(key) - 1
+        elif key == "esc":
+            return 0
+        elif key == "enter":
+            if self._choice == 1:
+                self._digits = ""
+            elif self._choice is not None:
+                return self._default() if self._choice == 0 else 0
+        elif key:
+            self._choice = None
+            self.wait(now)
+        return None
+
+    def _default(self):
+        return min(DEFAULT_TOKENS, self._room())
+
+    def _room(self):
+        return MAX_TASK_TOKENS - self._used
+
+    def _type(self, key):
+        self._error = False
+        if key == "esc":
+            self._digits = None
+        elif key == "backspace":
+            self._digits = self._digits[:-1]
+        elif key == "enter":
+            count = int(self._digits or 0)
+            if 1 <= count <= self._room():
+                return count
+            self._error = True
+        elif key.isascii() and key.isdigit() and len(self._digits) < _MAX_DIGITS:
+            self._digits += key
+        return None
+
+    def view(self):
+        """(tiêu đề, các dòng `(chữ, mã màu)`, con trỏ `(hàng, ô)` hoặc None)."""
+        after = f" sau {self._calls} lần gọi" if self._calls else ""
+        lines = [(f"Đã dùng {self._used:,}/{self._limit:,} token{after}.", None), ("Việc đang tạm dừng, chưa mất gì.", None), ("", None)]
+        cursor = None
+        if self._digits is None:
+            # Đủ số lần gọi để dùng hết phần thêm, nếu mỗi lần tốn như trung bình tới giờ; lần cuối được phép vượt.
+            count = self._default()
+            calls = -(-count * self._calls // self._used) if self._used else 0
+            about = f" (khoảng {calls} lần gọi)" if calls else ""
+            options = (f"Thêm {count:,} token{about}", "Nhập số khác...", "Để sau (task vẫn tạm dừng)")
+            lines += [(f"{'❯' if at == self._choice else ' '} {at + 1}. {text}", _BOLD + _CYAN if at == self._choice else None) for at, text in enumerate(options)]
+            note = "Chữ bạn vừa gõ chưa được gửi. Chọn một mục trước đã." if self._choice is None else ""
+            keys = "↑↓ chọn · Enter xác nhận · Esc để sau"
+        else:
+            typed = f"> {int(self._digits):,}" if self._digits else "> "
+            cursor = len(lines) + 1, cells(typed)
+            lines += [("Thêm bao nhiêu token?", None), (typed, _BOLD), (f"Cần một số từ 1 tới {self._room():,}." if self._error else "", _YELLOW)]
+            note, keys = "", "Enter xác nhận · Esc quay lại"
+        return f"Hết token · {self.task}", [*lines, (note, _YELLOW), (keys, _DIM)], cursor
+
+def _span(row, start, stop):
+    """Phần từ ô `start` tới trước ô `stop` của một hàng `(chữ, mã màu)`. Chữ rộng hai ô bị cắt đôi thì thay bằng khoảng trắng."""
+    found, at, whole = [], 0, False
+    for text, color in row:
+        kept = ""
+        for char in text:
+            end = at + _cell(char)
+            if end > at:
+                whole = start <= at and end <= stop
+            # Dấu rời (không chiếm ô nào) đi theo chữ đứng trước nó.
+            kept += char if whole else " " * (min(end, stop) - max(at, start))
+            at = end
+        if kept:
+            found.append((kept, color))
+    return found
+
 # ---------- cả màn hình ----------
 
 @dataclass(frozen=True)
@@ -326,6 +433,12 @@ class Screen:
         self._colors = {}
         # Các việc đọc hoặc ghi liền nhau đang được gộp trong dòng cuối của Hội thoại: (agent, việc, {đích: None}).
         self._work = None
+        # Các task đang dừng vì hết token, câu hỏi đang mở (có thể bị ẩn khi cửa sổ quá nhỏ) và các lần dừng đã trả lời.
+        self._stops = []
+        self._ask = None
+        self._asking = False
+        self._answered = set()
+        self._now = 0.0
 
     def event(self, name, *args):
         if name == "work":
@@ -349,6 +462,10 @@ class Screen:
             self._begin(*args)
         elif name == "done":
             self._done = True
+        elif name == "stops":
+            self._stops = args[0]
+            if self._ask is not None and self._ask.stop not in self._stops:
+                self._ask, self._asking = None, False
 
     def _chat(self, text, kind=None):
         self._panes["chat"].add(text, kind)
@@ -411,6 +528,8 @@ class Screen:
 
     def key(self, key):
         """Trả về một dòng lệnh khi người dùng gõ xong và dòng đó được gửi đi, còn lại `None`."""
+        if self._asking:
+            return self._reply(self._ask.key(key, self._now))
         pane = self._panes[self._focus]
         if key == "tab":
             self._focus = self._ORDER[(self._ORDER.index(self._focus) + 1) % len(self._ORDER)]
@@ -423,6 +542,44 @@ class Screen:
             if line and line.strip():
                 return self._command(line.strip())
         return None
+
+    def _reply(self, count):
+        if count is None:
+            return None
+        task = self._ask.task
+        self._answered.add(self._ask.stop)
+        self._ask, self._asking = None, False
+        if count:
+            # Kết quả của lệnh này sắp thay phần thay đổi đang nằm dưới cửa sổ: thoáng thấy một khung hình không phải là đã xem.
+            self._changes_of = None
+            return f"raise-tokens {task} {count}"
+        self.event("chat", f"next: {task} vẫn tạm dừng; gõ {MARK}raise-tokens {task} để thêm {DEFAULT_TOKENS:,} token, hoặc {MARK}raise-tokens {task} <n>")
+        return None
+
+    def _open(self, now):
+        """Mở câu hỏi kế tiếp, nhưng không chen vào dòng đang gõ."""
+        if self._asking or self._editor.text:
+            return
+        if self._ask is None:
+            stop = next((stop for stop in self._stops if stop not in self._answered), None)
+            if stop is None:
+                return
+            self._ask = Ask(stop)
+        self._ask.wait(now)
+        self._asking = True
+
+    def _over(self, grid, cols):
+        """Vẽ câu hỏi đè lên giữa màn hình; trả về con trỏ."""
+        title, lines, cursor = self._ask.view()
+        inner = _ASK_WIDTH - 4
+        top, left = (len(grid) - len(lines) - 2) // 2, (cols - _ASK_WIDTH) // 2
+        frame = _YELLOW
+        box = [[("┌" + fit(f"─ {title} " + "─" * _ASK_WIDTH, _ASK_WIDTH - 2) + "┐", frame)],
+               *([("│ ", frame), (fit(text, inner), color), (" │", frame)] for text, color in lines),
+               [("└" + "─" * (_ASK_WIDTH - 2) + "┘", frame)]]
+        for y, middle in enumerate(box, start=top):
+            grid[y] = [*_span(grid[y], 0, left), *middle, *_span(grid[y], left + _ASK_WIDTH, cols)]
+        return None if cursor is None else (top + 1 + cursor[0], left + 2 + cursor[1])
 
     def _command(self, line):
         if line.startswith(MARK) and line[len(MARK):].strip():
@@ -445,13 +602,19 @@ class Screen:
 
     def render(self, rows, cols, now):
         """(các dòng, con trỏ). Mỗi dòng là danh sách `(chữ, mã màu hoặc None)`, rộng đúng `cols` ô."""
+        self._now = now
         areas = layout(rows, cols, self._panes["result"].height_at(cols - 2) if cols >= MIN_COLS else None)
         if areas is None:
+            self._asking = False
             return self._small(rows, cols), None
+        self._open(now)
         views = {
             "chat": self._panes["chat"].view(areas.left, areas.top - 1), "pending": self._panes["pending"].view(areas.right, areas.pending),
             "limits": self._panes["limits"].view(areas.right, areas.limits), "result": self._panes["result"].view(cols - 2, areas.bottom),
         }
+        if self._asking:
+            # Cửa sổ hỏi đang che: những gì ở dưới chưa tính là đã xem.
+            self._panes["result"].seen_end = False
         if self._changes_of is not None and self._done and self._panes["result"].seen_end and self._asked[self._changes_of] <= 0:
             self._read.add(self._changes_of)
         left = self._pad(views["chat"], areas.top - 1) + [(self._busy.text(now, self._waiting), _CYAN)]
@@ -471,7 +634,7 @@ class Screen:
         grid.append([("├" + "─" * (cols - 2) + "┤", None)])
         grid.append([("│> " + fit(typed, cols - 4) + "│", None)])
         grid.append([("└" + fit(_HELP + "─" * cols, cols - 2) + "┘", None)])
-        return grid, (rows - 2, 3 + at)
+        return grid, self._over(grid, cols) if self._asking else (rows - 2, 3 + at)
 
     @staticmethod
     def _painted(text, width, color):
@@ -521,6 +684,8 @@ class TuiConsole(Console):
         self._closing = False
         self._told = 0
         self._sent = {}
+        # Các lần dừng vì hết token đã báo: {task: (đã dùng, trần)}.
+        self._stops = {}
         # Các dòng lúc kết thúc phiên, để in lại ở màn hình thường.
         self.last = []
 
@@ -545,6 +710,9 @@ class TuiConsole(Console):
     def _step(self):
         super()._step()
         self._publish()
+
+    def _out_of_tokens(self, task_id, used, limit):
+        self._stops[task_id] = used, limit
 
     def _show_reports(self):
         # Tin nhắn có trước báo cáo cuối thì phải hiện trước.
@@ -576,11 +744,22 @@ class TuiConsole(Console):
         requests = [lines for action_id in self._bus.pending_approvals() if (lines := self._request(action_id))]
         self._send("pending", [line for lines in requests for line in lines], len(requests))
         self._send("limits", self._limits())
+        self._send("stops", self._still_stopped())
 
     def _send(self, name, lines, *more):
         if self._sent.get(name, []) != lines:
             self._sent[name] = lines
             self._post(name, lines, *more)
+
+    def _still_stopped(self):
+        """Các task còn dừng vì hết token: đã nới, đã hủy hay đã xong thì không hỏi nữa."""
+        if not self._stops:
+            return []
+        tokens = {task_id: (used, limit) for task_id, used, limit in self._bus.task_tokens()}
+        calls = {task_id: used for task_id, used, _ in self._bus.task_calls()}
+        self._stops = {task_id: stop for task_id, stop in self._stops.items()
+                       if tokens.get(task_id) == stop and self._bus.task_state(task_id).startswith("paused")}
+        return [(sanitize(task_id), *stop, calls.get(task_id, 0)) for task_id, stop in self._stops.items()]
 
     def _request(self, action_id):
         request = self._gateway.request(action_id)
@@ -658,7 +837,7 @@ _KEYS = {
     curses.KEY_BACKSPACE: "backspace", curses.KEY_DC: "delete", curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right",
     curses.KEY_UP: "up", curses.KEY_DOWN: "down", curses.KEY_HOME: "home", curses.KEY_END: "end", "\x01": "home", "\x05": "end",
     # Terminal của macOS giữ PgUp/PgDn cho riêng nó, nên có thêm Ctrl-B và Ctrl-F.
-    curses.KEY_PPAGE: "pgup", curses.KEY_NPAGE: "pgdn", "\x02": "pgup", "\x06": "pgdn",
+    curses.KEY_PPAGE: "pgup", curses.KEY_NPAGE: "pgdn", "\x02": "pgup", "\x06": "pgdn", "\x1b": "esc",
 }
 
 def key_name(raw):

@@ -47,6 +47,8 @@ _COUNT = re.compile(r"[0-9]+")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _ROLES = frozenset(role.value for role in Role)
 _KINDS = frozenset({"mock", "ollama", "claude-cli", "codex-cli"})
+# Mỗi lần `raise-tokens` không kèm số, và lựa chọn đầu tiên của cửa sổ hỏi trong giao diện chia ô (3.84).
+DEFAULT_TOKENS = 10_000
 _MODEL_TOKEN = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 _OLLAMA_OPTIONS = frozenset({"model", "timeout_s", "max_calls", "port"})
 _CLI_OPTIONS = frozenset({"model", "effort", "timeout_s", "max_calls"})
@@ -65,7 +67,7 @@ _COMMANDS = {
     "killtask": (("id",), "killtask <task>: hủy hẳn task (agent vẫn chạy các task khác)"),
     "extend": (("id", "count"), "extend <task> <giây>: gia hạn thời gian cho task đã hết giờ"),
     "raise-calls": (("id", "count"), "raise-calls <task> <n>: cho task đã hết số lần gọi agent chạy tiếp thêm n lần"),
-    "raise-tokens": (("id", "count"), "raise-tokens <task> <n>: cho task đã hết token chạy tiếp thêm n token"),
+    "raise-tokens": (("id", "count?"), "raise-tokens <task> [<n>]: cho task đã hết token chạy tiếp thêm n token (không ghi n là 10000)"),
     "resume-task": (("id", "count"), "resume-task <task> <n>: nới giới hạn hop thêm n"),
     "raise-budget": (("role", "id", "count"), "raise-budget <role> <task> <n>: nới ngân sách tool thêm n"),
     "changes": (("id",), "changes <task>: xem mọi thay đổi trong bản nháp của task và hash để áp dụng"),
@@ -644,13 +646,20 @@ class Console:
             self._say(f"task {task} stopped: {used}/{limit} calls used; {self.mark}raise-calls {task} <n> continues it")
         for task_id, used, limit in self._bus.take_token_stops():
             task = sanitize(task_id)
+            if used >= MAX_TASK_TOKENS:
+                self._say(f"task {task} stopped: {used}/{limit} tokens used; this is the most a task may use, and it cannot be raised")
+                continue
             self._say(f"task {task} stopped: {used}/{limit} tokens used; {self.mark}raise-tokens {task} <n> continues it")
+            self._out_of_tokens(task_id, used, limit)
         for task_id, limit in self._bus.take_time_stops():
             task = sanitize(task_id)
             self._say(f"task {task} stopped: time limit of {limit}s reached; {self.mark}extend {task} <seconds> continues it")
         for task_id, role, used, limit in self._bus.take_tool_stops():
             task = sanitize(task_id)
             self._say(f"task {task} stopped: {role} used {used}/{limit} tool calls; {self.mark}raise-budget {role} {task} <n> continues it")
+
+    def _out_of_tokens(self, task_id, used, limit):
+        """Giao diện chia ô dùng chỗ này để hỏi chủ dự án; CLI thường chỉ có dòng thông báo."""
 
     def _show_reports(self):
         for task_id, agent_id, body, dropped in self._bus.take_reports():
@@ -735,7 +744,7 @@ class Console:
             total = bus.raise_task_calls(args[0], args[1], HUMAN_ID)
             self._say(f"ok raise-calls {args[0]} total={total}")
         elif name == "raise-tokens":
-            total = bus.raise_task_tokens(args[0], args[1], HUMAN_ID)
+            total = bus.raise_task_tokens(args[0], args[1] if len(args) > 1 else DEFAULT_TOKENS, HUMAN_ID)
             self._say(f"ok raise-tokens {args[0]} total={total}")
         elif name == "resume-task":
             bus.resume_task(args[0], args[1])
