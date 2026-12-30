@@ -704,3 +704,17 @@ def test_a_program_found_in_the_current_folder_is_never_used(env, monkeypatch):
     monkeypatch.chdir(other_docker(env["tmp"] / "elsewhere", env["tmp"] / "ran").parent)
     monkeypatch.setenv("PATH", ".")
     assert sandbox_config.find_docker(os.path.realpath(env["workspace"])) is None
+
+def test_a_link_inside_the_project_is_not_the_program_of_the_computer(env, monkeypatch):
+    link = env["workspace"] / "bin" / "docker"
+    link.parent.mkdir()
+    link.symlink_to(env["docker"].path)
+    monkeypatch.setenv("PATH", str(link.parent))
+    assert sandbox_config.find_docker(os.path.realpath(env["workspace"])) is None
+
+def test_a_link_outside_that_leads_into_the_project_is_not_the_program_of_the_computer(env, monkeypatch):
+    link = env["tmp"] / "links" / "docker"
+    link.parent.mkdir()
+    link.symlink_to(other_docker(env["workspace"] / "policy", env["tmp"] / "ran"))
+    monkeypatch.setenv("PATH", str(link.parent))
+    assert sandbox_config.find_docker(os.path.realpath(env["workspace"])) is None

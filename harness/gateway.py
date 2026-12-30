@@ -20,7 +20,7 @@ from harness.approvals import ApprovalError, TicketStatus, args_hash
 from harness.auditlog import AuditLogError
 from harness.draft import DraftError, create_draft, hold_run, is_busy, list_old, open_old, open_work, remove_draft, remove_old
 from harness.fetch import FetchError
-from harness.normalize import NormalizeError, in_zone, parse_fetch_url, path_matches, resolve_path, split_command, system_resolver
+from harness.normalize import NormalizeError, command_allowed, in_zone, parse_fetch_url, path_matches, resolve_path, split_command, system_resolver
 from harness.policy import Policy
 from harness.policy_engine import REASONS, EngineContext, Rule, Verdict, decide
 from harness.roles import Role
@@ -93,6 +93,8 @@ class Run:
     files: MappingProxyType
     error: str | None = None
     role: Role | None = None
+    # Tên các phần được chọn, khi lệnh không chạy hết test (xem `_chosen`).
+    only: tuple = ()
 
 @dataclass(frozen=True)
 class Review:
@@ -304,6 +306,24 @@ def _remove_own_folder(root_fd, path):
             os.unlink(f"{path}/{leaf}", dir_fd=root_fd)
     with contextlib.suppress(OSError):
         os.rmdir(path, dir_fd=root_fd)
+
+def _chosen(rules, command):
+    """Các tên mà lệnh nêu thêm ngoài phần cố định của quy tắc cho phép nó; rỗng nghĩa là để chương trình tự tìm mọi test."""
+    program, *args = command
+    rule = next((rule for rule in rules if command_allowed((rule,), program, args)), None)
+    return tuple(arg for arg in args[len(rule.args) if rule else 0:] if not arg.startswith("-"))
+
+def _version(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+def _require_same(parent_fd, name, info):
+    """Tệp vẫn đúng bản đã mở (`info`), hoặc vẫn chưa có (`None`). Còn một khe rất nhỏ từ đây tới lúc thay tệp."""
+    try:
+        now = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        now = None
+    if (now and _version(now)) != (info and _version(info)):
+        raise _Refused("file_changed")
 
 def _open_regular(parent_fd, name):
     """Mở file thường, không theo symlink, không treo trên FIFO. Trả về (fd, fstat)."""
@@ -1029,7 +1049,8 @@ class ToolGateway:
             # Cả lần không chạy xong cũng được nhớ, để kết quả xanh cũ không che nó.
             role = self._policy.roles[context.role]
             self._runs.setdefault(context.task_id, deque(maxlen=_MAX_RUNS)).append(
-                Run(tuple(action.args["command"]), None if error else result.exit_code, tuple(role.fs_read), MappingProxyType(seen), error, context.role))
+                Run(tuple(action.args["command"]), None if error else result.exit_code, tuple(role.fs_read), MappingProxyType(seen), error, context.role,
+                    _chosen(role.shell_allow, action.args["command"])))
         if error:
             if error in ("unsafe_path", "root_changed", "sandbox_unavailable", "cleanup_pending") and not warned:
                 alerts.add(error)
@@ -1326,6 +1347,7 @@ class ToolGateway:
             existing = os.lstat(leaf, dir_fd=parent_fd)
         except FileNotFoundError:
             existing = None
+        info = None
         if existing is None:
             if edits is not None:
                 raise _Refused("not_found")
@@ -1344,10 +1366,11 @@ class ToolGateway:
         try:
             _write_all(fd, body)
             if existing is not None:
-                os.fchmod(fd, stat.S_IMODE(existing.st_mode))
+                os.fchmod(fd, stat.S_IMODE(info.st_mode))
             os.fsync(fd)
             os.close(fd)
             fd = None
+            _require_same(parent_fd, leaf, info)
             os.replace(temp, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         except BaseException:
             if fd is not None:

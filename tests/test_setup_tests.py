@@ -3,6 +3,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import pytest
 import yaml
@@ -12,7 +13,7 @@ from harness.project import load_project
 from harness.roles import Role
 from harness.sandbox_config import load_sandbox
 from fake_docker import FakeDocker
-from test_cli_run import Session
+from test_cli_run import ROOT, Session
 from test_init import BOTH, fill, folder
 from test_launch import code, home
 from test_project import end
@@ -505,3 +506,61 @@ def test_setup_does_not_run_a_docker_program_inside_the_project(app, docker, mon
     evil.chmod(0o755)
     monkeypatch.setattr(sandbox_config.shutil, "which", lambda name: str(evil))
     assert setup() == 2 and not ran.exists() and "docker_missing" in capsys.readouterr().err
+
+# ---------- tệp đổi trong lúc hỏi hoặc dựng image (3.108) ----------
+
+@pytest.mark.parametrize("name", ["harness.yaml", "harness.policy.yaml"])
+@pytest.mark.parametrize("when", ["question", "build"])
+def test_a_change_of_the_owner_meanwhile_is_kept(folder, docker, monkeypatch, capsys, name, when):
+    older(folder)
+    monkeypatch.chdir(folder)
+    path = folder / name
+    before = {item: (folder / item).read_text(encoding="utf-8") for item in ("harness.yaml", "harness.policy.yaml")}
+    def mine():
+        path.write_text(path.read_text(encoding="utf-8") + "# mine\n", encoding="utf-8")
+    def ask():
+        if when == "question":
+            mine()
+        return True
+    build = setup_tests._build
+    def built(*args):
+        if when == "build":
+            mine()
+        return build(*args)
+    monkeypatch.setattr(setup_tests, "_build", built)
+    assert launch.main(["setup-tests"], ask=ask) == 2
+    after = {item: (folder / item).read_text(encoding="utf-8") for item in before}
+    assert after == {**before, name: before[name] + "# mine\n"} and not (folder / "sandbox.yaml").exists()
+    error = capsys.readouterr().err
+    assert "config_changed" in error and name in error
+
+def test_a_test_configuration_that_appears_meanwhile_is_kept(app, docker, capsys):
+    def ask():
+        (app / "sandbox.yaml").write_text("mine", encoding="utf-8")
+        return True
+    assert launch.main(["setup-tests"], ask=ask) == 2 and (app / "sandbox.yaml").read_text(encoding="utf-8") == "mine"
+    assert "config_changed" in capsys.readouterr().err
+
+@pytest.mark.parametrize("name", ["harness.yaml", "harness.policy.yaml", "sandbox.yaml"])
+@pytest.mark.parametrize("command", ["setup-tests", "update-rules"])
+def test_a_special_or_huge_file_is_refused_without_reading_it_all(app, docker, name, command):
+    path = app / name
+    for make in (lambda: os.mkfifo(path, 0o600), lambda: path.write_bytes(b"#" * 1_000_001)):
+        path.unlink(missing_ok=True)
+        make()
+        path.chmod(0o600)
+        expected = 0 if (name, command) == ("sandbox.yaml", "update-rules") else 2
+        # Tiến trình riêng: bản lỗi sẽ treo ở FIFO.
+        done = subprocess.run([sys.executable, "-B", "-c", "import sys; from harness import launch; sys.exit(launch.main(sys.argv[1:]))", command, "--yes"],
+                              cwd=app, env={**os.environ, "PYTHONPATH": str(ROOT), "PATH": f"{docker.root}{os.pathsep}{os.environ['PATH']}"},
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert done.returncode == expected and "Traceback" not in done.stderr and docker.built() == []
+
+def test_a_change_during_the_question_is_told_before_the_image_is_built(app, docker, capsys):
+    # Lần này chỉ `sandbox.yaml` được ghi, nhưng image dựng theo cấu hình đã đọc.
+    path = app / "harness.policy.yaml"
+    def ask():
+        path.write_text(path.read_text(encoding="utf-8") + "# mine\n", encoding="utf-8")
+        return True
+    assert launch.main(["setup-tests"], ask=ask) == 2 and docker.built() == [] and not (app / "sandbox.yaml").exists()
+    assert "config_changed" in capsys.readouterr().err

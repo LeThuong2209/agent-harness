@@ -747,3 +747,23 @@ def test_the_title_of_a_file_is_bold():
     files_of(made, *THREE)
     row = made.render(24, 80, 100.0)[0][6]
     assert next(color for text, color in row if "modified path=src/a.py" in text) == "\x1b[1m"
+
+# ---------- tên không nhầm với chủ dự án hay role khác (3.108) ----------
+
+@pytest.mark.parametrize("agents, names", [
+    ([("You", "coder"), ("coder_2", "coder")], ["You (coder)", "coder_2"]),
+    ([("you", "verifier"), ("v_2", "verifier")], ["you (verifier)", "v_2"]),
+    ([("Lead", "coder"), ("coder_2", "coder"), ("lead_1", "lead")], ["Lead (coder)", "coder_2", "lead_1"]),
+    ([("VERIFIER", "doc_reader"), ("r_2", "doc_reader")], ["VERIFIER (doc reader)", "r_2"]),
+    ([("coder", "coder"), ("coder_2", "coder")], ["coder", "coder_2"]),
+    ([("You", "coder")], ["Coder"]),
+])
+def test_a_misleading_name_comes_with_its_role(agents, names):
+    made = session()
+    made.event("agents", agents)
+    assert [made._name(agent) for agent, _ in agents] == names
+
+def test_without_a_project_an_agent_called_you_is_marked():
+    made = screen()
+    send(made, "You", "human")
+    assert titles(made) == ["You (agent) → You · task_1"]

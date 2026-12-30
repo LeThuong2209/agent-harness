@@ -409,9 +409,25 @@ def replace_file(path, text):
         init._remove(temp, made)
         raise
 
-def _write(folder, project, texts):
-    """Thay các tệp rồi nạp lại như lúc mở dự án; có gì không ổn thì trả mọi tệp về như cũ."""
-    old = {path: path.read_bytes() if path.exists() else None for path in texts}
+def read_files(paths):
+    """Nội dung từng tệp, None nếu chưa có. Đọc trước khi hỏi, để `require_same` biết chủ dự án có sửa tệp trong lúc chờ không."""
+    kinds = {FILE: "project", CONFIG_NAME: "sandbox"}
+    # Quyền tệp để các bộ nạp xét sau; ở đây chỉ cần không treo ở tệp đặc biệt và không đọc quá trần.
+    return {path: read_config(path, kinds.get(path.name, "policy"), path.name, _MAX_BYTES, shared=True) if path.exists() else None for path in paths}
+
+def require_same(seen):
+    for path, raw in seen.items():
+        try:
+            same = read_files([path])[path] == raw
+        except ScenarioError:
+            same = False
+        if not same:
+            raise ScenarioError("config_changed", f"{path.name} changed in the meantime, so nothing was written; run the command again")
+
+def _write(folder, project, texts, seen):
+    """Thay các tệp rồi nạp lại như lúc mở dự án; có gì không ổn thì trả mọi tệp về như cũ. `seen`: nội dung lúc đọc để hỏi chủ dự án."""
+    old = {path: seen[path] for path in texts}
+    require_same(seen)
     for path, raw in old.items():
         if raw is not None:
             keep(folder, path, raw)
@@ -480,9 +496,11 @@ def run(folder, ask):
     if not trust.keeps_permissions(folder):
         raise ScenarioError("folder_unsupported", "this drive does not keep file permissions, which the test configuration needs")
     try:
+        seen = read_files([folder / FILE])
         project = load_project(folder)
-        policy = load_policy(project.policy)
         target = Path(_target(project))
+        seen.update(read_files([project.policy, target]))
+        policy = load_policy(project.policy)
         if not _out_of_reach(str(target), str(folder), policy.forbidden_paths):
             raise ScenarioError("project_exposed", "the policy must list sandbox.yaml in forbidden_paths")
         language = test_language(folder, policy)
@@ -493,6 +511,7 @@ def run(folder, ask):
         if not ask("Build the image now? [y/N] "):
             print("nothing was changed")
             return 1
+        require_same(seen)
         settings = {"image": _build(docker, recipe, folder), "programs": {recipe.program: "/usr/local/bin/run-tests"}, "docker": docker}
         if host != DEFAULT_HOST:
             settings["docker_host"] = host
@@ -501,7 +520,7 @@ def run(folder, ask):
             texts[project.policy] = init._dump(init.POLICY_NOTE, change.policy)
         if change.project is not None:
             texts[folder / FILE] = init._dump(init.PROJECT_NOTE, change.project)
-        _write(folder, project, texts)
+        _write(folder, project, texts, seen)
     except (PolicyError, SandboxError) as exc:
         raise ScenarioError(exc.code, exc.detail) from None
     print("tests are on: verifier_1 runs them in tasks started from now on; run this command again when the packages change")

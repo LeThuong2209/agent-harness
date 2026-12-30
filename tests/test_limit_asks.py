@@ -216,3 +216,23 @@ def test_lines_of_the_harness_are_named_as_such(body, own, notes):
     made._bus.history = (said(body, from_="human", to="lead_1"),)
     made._step()
     assert [text for text, _ in named(events, "chat") if text.startswith(("note:", "+ "))] == notes
+
+# ---------- dòng trạng thái theo trần còn đang chặn (3.108) ----------
+
+def test_the_hint_is_about_a_limit_that_still_stops_the_task(monkeypatch):
+    made, events = console()
+    reasons = ["calls", "time"]
+    monkeypatch.setattr(made._bus, "task_state", lambda task: "paused:x", raising=False)
+    monkeypatch.setattr(made._bus, "task_calls", lambda: [("task_1", 6, 6)], raising=False)
+    monkeypatch.setattr(made._bus, "pause_reasons", lambda task: tuple(reasons), raising=False)
+    made._stopped("task_1", "calls", "x", "raise-calls task_1 <n>")
+    made._stopped("task_1", "time", "x", "extend task_1 <seconds>")
+    assert made._needs() == [("task_1", "paused", "extend task_1 <seconds>")]
+    reasons.remove("time")
+    assert made._needs() == [("task_1", "paused", "raise-calls task_1 <n>")]
+    made._stopped("task_1", "time", "x", "extend task_1 <seconds>")
+    made._stopped("task_1", "calls", "x", "raise-calls task_1 <n>")
+    reasons.append("time")
+    assert made._needs() == [("task_1", "paused", "raise-calls task_1 <n>")]
+    reasons.clear()
+    assert made._needs() == [("task_1", "paused", "")]

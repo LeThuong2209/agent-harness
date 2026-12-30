@@ -286,3 +286,41 @@ def test_a_result_that_cannot_be_read_does_not_hide_the_report():
     gateway.unapplied, gateway.last_check = lambda: [("task_1", "d")], broken
     Console(FakeBus(), gateway, FakeLog(), out)._report("task_1", "lead_1", "done", 0)
     assert "next: changes task_1" in out.getvalue() and "tests" not in out.getvalue()
+
+# ---------- chỉ chạy một phần test (3.108) ----------
+
+def outcome(make, ws, command, rest=("-q", "workspace/tests", "workspace/tests/**"), args=()):
+    data = policy_data(approval=())
+    data["roles"]["verifier"].update(fs_read=["workspace/**"], shell_allow=[{"program": "pytest", "args": list(args), "rest": list(rest)}])
+    gw = make(policy=parse_policy(data), drafts=True, sandbox=ShellProbe(ws))
+    worked(gw)
+    gw._sandbox.result = GOOD
+    assert gw.execute(ctx(Role.VERIFIER), c2_command(*command)).status is Status.EXECUTED
+    return words_of(gw.last_check("task_1"))
+
+@pytest.mark.parametrize("command", [(), ("-q",)])
+def test_a_run_of_every_test_is_just_passed(make, ws, command):
+    assert outcome(make, ws, command) == "tests passed"
+
+@pytest.mark.parametrize("command, shown", [
+    # `pytest` không đối số còn tìm cả test nằm cạnh mã, nên chạy cả thư mục test vẫn là một phần.
+    (("-q", "workspace/tests"), "workspace/tests"),
+    (("-q", "workspace/tests/t.py"), "workspace/tests/t.py"),
+    (("workspace/tests/t.py::test_a",), "workspace/tests/t.py::test_a"),
+    (("workspace/tests/a.py", "-q", "workspace/tests/b.py", "workspace/tests/c.py"), "workspace/tests/a.py and 2 more"),
+])
+def test_a_run_of_some_tests_says_which(make, ws, command, shown):
+    assert outcome(make, ws, command) == f"tests passed (only {shown})"
+
+def test_the_fixed_words_of_a_command_choose_nothing(make, ws):
+    assert outcome(make, ws, ("test",), (), ("test",)) == "tests passed"
+
+def test_a_part_that_passed_is_a_warning_and_its_name_is_cleaned():
+    ran = Run(("pytest", "x"), 0, (), {}, None, Role.VERIFIER, ("tests/\x1b[2J" + "x" * 500,))
+    _, lines = typed("changes task_1", review=dataclasses.replace(reviewed(runs=[ran]), verified=True))
+    line, = [line for line in lines if line.startswith("warning: tests passed (only tests/")]
+    assert line.endswith(" on this version") and "\x1b" not in line and len(line) < 200
+
+@pytest.mark.parametrize("code, words", [(1, "tests FAILED"), (5, "no tests were found")])
+def test_other_results_need_no_part(code, words):
+    assert words_of([Run(("pytest", "x"), code, (), {}, None, Role.VERIFIER, ("x",))]) == words

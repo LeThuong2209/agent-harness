@@ -10,12 +10,11 @@ import hashlib
 import os
 import re
 from harness import init, setup_tests
-from harness.console import ScenarioError, load_yaml, read_config
+from harness.console import ScenarioError, load_yaml
 from harness.policy import PolicyError, load_policy
 from harness.project import FILE, load_project, shares_policy
 from harness.roles import Role
 
-_MAX_BYTES = 1_000_000
 _NOTE = "note: the instructions for the agents in harness.yaml are from an older version; harness update-rules shows and installs the new ones"
 
 _EDIT_NOTE = "note: agents rewrite a whole file for every small change; harness update-rules offers to let them change only part of a file"
@@ -30,9 +29,6 @@ def _current(project):
     if verifier is None or not {"pytest", "npm"} & {rule.program for rule in verifier.shell_allow}:
         return init._RULES
     return init.test_rules(setup_tests.test_language(project.folder, policy))
-
-def _policy_data(project):
-    return load_yaml(read_config(project.policy, "policy", init.POLICY_FILE, _MAX_BYTES, shares_policy(project)), "policy", init.POLICY_FILE)
 
 def _without_edit(project):
     """Tên các role được đọc và ghi tệp mà chưa có `fs.edit`; rỗng nếu tệp policy không phải của riêng dự án này."""
@@ -55,8 +51,10 @@ def _sentences(text):
 def _changes(old, new):
     return [f"{line[0]} {line[1:]}" for line in list(difflib.unified_diff(_sentences(old), _sentences(new), lineterm="", n=0))[2:] if line[0] in "+-"]
 
-def _write(folder, path, text, allowed):
-    raw = path.read_bytes()
+def _write(folder, path, text, allowed, seen):
+    """`seen`: nội dung lúc đọc để hỏi chủ dự án."""
+    setup_tests.require_same({path: seen})
+    raw = seen
     setup_tests.keep(folder, path, raw)
     setup_tests.replace_file(path, text)
     try:
@@ -68,14 +66,16 @@ def _write(folder, path, text, allowed):
 
 def run(folder, ask, allowed=None):
     """Trả về mã thoát: 1 nếu chủ dự án từ chối ít nhất một việc. `allowed`: câu trả lời của họ cho ổ đĩa không giữ quyền tệp."""
+    seen = setup_tests.read_files([folder / FILE])[folder / FILE]
     project = load_project(folder, allowed)
     try:
         # Làm cả hai, kể cả khi việc đầu bị từ chối.
-        return max([_update_rules(project, ask), _add_edit(project, ask)])
+        return max([_update_rules(project, ask, seen), _add_edit(project, ask)])
     except PolicyError as exc:
         raise ScenarioError(exc.code, exc.detail) from None
 
 def _add_edit(project, ask):
+    seen = setup_tests.read_files([project.policy])[project.policy]
     roles = _without_edit(project)
     if not roles:
         return 0
@@ -85,15 +85,15 @@ def _add_edit(project, ask):
     if not ask("Add this permission now? [y/N] "):
         print("the permission was not added; the agents go on as before")
         return 1
-    data = _policy_data(project)
+    data = load_yaml(seen, "policy", init.POLICY_FILE)
     for name in roles:
         actions = data["roles"][name]["actions"]
         actions.insert(actions.index("fs.write") + 1, "fs.edit")
-    _write(project.folder, project.policy, init._dump(init.POLICY_NOTE, data), project.allowed)
+    _write(project.folder, project.policy, init._dump(init.POLICY_NOTE, data), project.allowed, seen)
     print("the permission was added")
     return 0
 
-def _update_rules(project, ask):
+def _update_rules(project, ask, seen):
     new = _current(project)
     if project.rules == new.strip():
         print("the instructions for the agents are already the newest ones")
@@ -107,8 +107,8 @@ def _update_rules(project, ask):
     if not ask("Replace the instructions now? [y/N] "):
         print("nothing was changed")
         return 1
-    data = load_yaml(read_config(project.folder / FILE, "project", FILE, _MAX_BYTES, project.allowed is not None), "project", FILE)
+    data = load_yaml(seen, "project", FILE)
     data["new_task"]["rules"] = new
-    _write(project.folder, project.folder / FILE, init._dump(init.PROJECT_NOTE, data), project.allowed)
+    _write(project.folder, project.folder / FILE, init._dump(init.PROJECT_NOTE, data), project.allowed, seen)
     print("the instructions were replaced; tasks started from now on use them")
     return 0

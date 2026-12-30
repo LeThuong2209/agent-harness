@@ -214,6 +214,7 @@ def tasks_of(states, drafts=(), stops=()):
     bus = Bus()
     bus.task_calls, bus.task_tokens, bus.task_state = lambda: [(name, 1, 9) for name in states], lambda: [], states.get
     bus.take_call_stops = lambda: [stops.pop()] if stops else []
+    bus.pause_reasons = lambda name: ("calls",) if states[name].startswith("paused") else ()
     made, events = console(bus)
     made._gateway.unapplied = lambda: [(name, "x") for name in drafts]
     made._step()

@@ -209,7 +209,7 @@ def build_system_prompt(role, actions, peers=(), reads=(), writes=(), owner=Fals
             "most of the whole file changes. Put all changes to one file in one fs.edit. Each old text must be copied exactly from the file, "
             "with its spaces and line breaks, and must occur exactly once in it: add a neighbouring line if it does not. If one of them is "
             "wrong, nothing is changed, and detail.edit of the result says which one: no_match means it is not in the file, many_matches "
-            "means it occurs more than once, edits_overlap means it touches another one.",
+            "means it occurs more than once, edits_overlap means it touches another one. The error file_changed means that the file changed just now: read it again.",
         ]
     return "\n".join([
         f'You are the "{role.value}" agent in a multi-agent coding harness. You only propose; the harness checks, decides and executes.',

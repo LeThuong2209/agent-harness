@@ -96,7 +96,7 @@ def _check_socket(host, root, forbidden):
 def find_docker(root):
     """Chương trình `docker` của máy, theo `PATH`; None nếu không có, hoặc nếu `PATH` dẫn vào chính dự án `root`."""
     found = shutil.which("docker")
-    if found is None or not os.path.isabs(found) or _relative_to(os.path.realpath(found), root) is not None:
+    if found is None or not os.path.isabs(found) or any(_relative_to(path, root) is not None for path in (found, os.path.realpath(found))):
         return None
     return found
 

@@ -23,6 +23,7 @@ from harness.bus import HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_SECONDS, 
 from harness.console import DEFAULT_TOKENS, MAX_GOAL, ON_DRAFT, SHORT, Console, ConsoleError, command_names, line_limit, parse_command, render_args, test_words
 from harness.gateway import Status
 from harness.review import quoted
+from harness.roles import Role
 from harness.style import Activity, Style
 from harness.text import MAX_SHOW, sanitize
 
@@ -391,11 +392,18 @@ _COMMAND_OFFERS = _offered_commands()
 # Chỉ có tác dụng trong phiên có dự án.
 _PROJECT_ONLY = tuple(MARK + name for name in (_TALK, "new"))
 
+# Cách gọi chủ dự án trong Chat.
+_OWNER = "You"
+
 def _names(agents):
-    """Tên theo role (`Lead`, `Doc Reader`) của từng agent. Role có hai agent, hoặc tên trùng id của agent khác, thì agent giữ id của nó."""
+    """Tên theo role (`Lead`, `Doc Reader`) của từng agent. Role có hai agent, hoặc tên trùng id của agent khác, thì agent giữ id của nó;
+    id dễ nhầm với chủ dự án hay với một role khác thì có role của nó đi kèm."""
     labels = {agent: role.replace("_", " ").title() for agent, role in agents}
     used, owners = Counter(labels.values()), {agent.lower(): agent for agent in labels}
-    return {agent: label for agent, label in labels.items() if used[label] == 1 and owners.get(label.lower(), agent) == agent}
+    misleading = {_OWNER.lower(), *(role.value for role in Role)}
+    names = {agent: label for agent, label in labels.items() if used[label] == 1 and owners.get(label.lower(), agent) == agent}
+    names.update({agent: f"{agent} ({role.replace('_', ' ')})" for agent, role in agents if agent not in names and agent.lower() in misleading - {role}})
+    return names
 
 # ---------- hỏi nâng trần token ----------
 
@@ -764,7 +772,9 @@ class Screen:
 
     def _name(self, agent):
         """Tên để đọc trong Chat; lệnh, thông báo và log vẫn dùng id."""
-        return "You" if agent == HUMAN_ID else self._names.get(agent, agent)
+        if agent == HUMAN_ID:
+            return _OWNER
+        return self._names.get(agent, f"{agent} (agent)" if agent.lower() == _OWNER.lower() else agent)
 
     def _message(self, from_, to, type_, task, lines):
         where = "" if task == self._named else f" · {task}"
@@ -1119,7 +1129,7 @@ class TuiConsole(Console):
         self._call_stops = {}
         # Ba trần còn lại: {(lý do, task): xem `Console._out_of_other`}.
         self._limit_stops = {}
-        # Lệnh cho từng task đang dừng chạy tiếp, theo thông báo dừng gần nhất.
+        # Lệnh cho từng task đang dừng chạy tiếp: {task: {lý do: lệnh}}, thông báo mới nhất đứng cuối.
         self._ways = {}
         # Kết quả test lúc task báo xong, bằng lời.
         self._tests = {}
@@ -1156,9 +1166,16 @@ class TuiConsole(Console):
         super()._step()
         self._publish()
 
-    def _stopped(self, task_id, why, way):
-        super()._stopped(task_id, why, way)
-        self._ways[task_id] = way
+    def _stopped(self, task_id, reason, why, way):
+        super()._stopped(task_id, reason, why, way)
+        ways = self._ways.setdefault(task_id, {})
+        ways.pop(reason, None)
+        ways[reason] = way
+
+    def _way(self, task_id):
+        """Lệnh nới trần được báo gần nhất trong các trần còn đang chặn task."""
+        still = self._bus.pause_reasons(task_id)
+        return next((way for reason, way in reversed(self._ways.get(task_id, {}).items()) if reason in still), "")
 
     def _out_of_tokens(self, task_id, used, limit):
         self._stops[task_id] = used, limit
@@ -1257,7 +1274,7 @@ class TuiConsole(Console):
         """Task cần chủ dự án (đang dừng, hoặc xong và có nháp) và các nháp còn lại, theo tên."""
         states = {task_id: self._bus.task_state(task_id) for task_id, _, _ in self._bus.task_calls()}
         found = {task_id: ("ready", self._tests.get(task_id, "")) if states.get(task_id) == "awaiting_merge" else ("draft", "") for task_id, _ in self._gateway.unapplied()}
-        found |= {task_id: ("paused", self._ways.get(task_id, "")) for task_id, state in states.items() if state.startswith("paused")}
+        found |= {task_id: ("paused", self._way(task_id)) for task_id, state in states.items() if state.startswith("paused")}
         return [(sanitize(task_id), *found[task_id]) for task_id in sorted(found)]
 
     def _checked(self, task_id):

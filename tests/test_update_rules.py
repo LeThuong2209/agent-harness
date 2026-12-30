@@ -203,3 +203,38 @@ def test_opening_the_project_uses_the_reminder(app, monkeypatch):
     monkeypatch.setattr(launch, "_work", lambda argv, allowed=None, prepare=None: seen.append(prepare) or 0)
     launch.main([])
     assert seen == [update_rules.for_session]
+
+# ---------- tệp đổi trong lúc hỏi (3.108) ----------
+
+def test_a_change_of_the_owner_during_the_question_is_kept(app, capsys):
+    path = app / "harness.yaml"
+    def ask():
+        change(app, rules="MINE", max_calls=7)
+        path.chmod(0o600)
+        return True
+    assert launch.main(["update-rules"], ask=ask) == 2
+    kept = yaml.safe_load(path.read_text(encoding="utf-8"))["new_task"]
+    error = capsys.readouterr().err
+    assert (kept["rules"], kept["max_calls"]) == ("MINE", 7) and "config_changed" in error and "harness.yaml" in error and "again" in error
+
+def test_a_policy_that_changes_during_the_question_is_kept(app, capsys):
+    path = app / "harness.policy.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["roles"]["coder"]["actions"].remove("fs.edit")
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    answers = []
+    def ask():
+        answers.append(1)
+        if len(answers) == 2:
+            path.write_text(path.read_text(encoding="utf-8") + "# mine\n", encoding="utf-8")
+        return True
+    assert launch.main(["update-rules"], ask=ask) == 2 and len(answers) == 2
+    assert path.read_text(encoding="utf-8").endswith("# mine\n") and "config_changed" in capsys.readouterr().err
+
+@pytest.mark.parametrize("text", ["[]", "new_task: 5", "{", "\xff", pytest.param("#" * 1_000_001, id="huge")])
+def test_a_file_that_is_broken_during_the_question_is_a_change_too(app, capsys, text):
+    path = app / "harness.yaml"
+    def ask():
+        path.write_text(text, encoding="latin-1")
+        return True
+    assert launch.main(["update-rules"], ask=ask) == 2 and "config_changed" in capsys.readouterr().err and path.read_text(encoding="latin-1") == text

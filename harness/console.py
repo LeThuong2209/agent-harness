@@ -501,6 +501,9 @@ def error_lines(exc):
         lines += [f"  roll back or drop {name} first" for name in exc.checkpoints]
     return lines
 
+# Tên phần test đã chạy, trong câu kết quả.
+_MAX_PART = 60
+
 def test_words(runs):
     """Kết quả lần chạy test gần nhất trên đúng một bản, bằng lời; None nếu dự án không có agent chạy test."""
     if runs is None:
@@ -511,7 +514,11 @@ def test_words(runs):
     if last.error is not None or last.exit_code is None:
         return "tests could not run"
     # `pytest` thoát 5 khi không tìm thấy test nào; script chạy test JavaScript của harness cũng vậy.
-    return {0: "tests passed", 5: "no tests were found"}.get(last.exit_code, "tests FAILED")
+    words = {0: "tests passed", 5: "no tests were found"}.get(last.exit_code, "tests FAILED")
+    if last.exit_code != 0 or not last.only:
+        return words
+    first, *more = last.only
+    return f"{words} (only {sanitize(first, _MAX_PART)}{f' and {len(more)} more' if more else ''})"
 
 def _path(path):
     """Như ở tiêu đề của `render`: `path!=` nghĩa là đường dẫn có ký tự bị escape."""
@@ -691,26 +698,26 @@ class Console:
                       f"{self.mark}say {agent} {task} <text> tries again")
         for task_id, hop, limit in self._bus.take_hop_stops():
             task = sanitize(task_id)
-            self._stopped(task_id, f"hop {hop} is over the limit {limit}", f"resume-task {task} <n>")
+            self._stopped(task_id, "hop", f"hop {hop} is over the limit {limit}", f"resume-task {task} <n>")
             self._out_of_other(("hop", task_id, hop, limit))
         for task_id, used, limit in self._bus.take_call_stops():
             task = sanitize(task_id)
-            self._stopped(task_id, f"{used}/{limit} calls used", f"raise-calls {task} <n>")
+            self._stopped(task_id, "calls", f"{used}/{limit} calls used", f"raise-calls {task} <n>")
             self._out_of_calls(task_id, used, limit)
         for task_id, used, limit in self._bus.take_token_stops():
             task = sanitize(task_id)
             if used >= MAX_TASK_TOKENS:
                 self._say(f"task {task} stopped: {used}/{limit} tokens used; this is the most a task may use, and it cannot be raised")
                 continue
-            self._stopped(task_id, f"{used}/{limit} tokens used", f"raise-tokens {task} <n>")
+            self._stopped(task_id, "tokens", f"{used}/{limit} tokens used", f"raise-tokens {task} <n>")
             self._out_of_tokens(task_id, used, limit)
         for task_id, limit in self._bus.take_time_stops():
             task = sanitize(task_id)
-            self._stopped(task_id, f"time limit of {limit}s reached", f"extend {task} <seconds>")
+            self._stopped(task_id, "time", f"time limit of {limit}s reached", f"extend {task} <seconds>")
             self._out_of_other(("time", task_id, limit, limit))
         for task_id, role, used, limit in self._bus.take_tool_stops():
             task = sanitize(task_id)
-            self._stopped(task_id, f"{role} used {used}/{limit} tool calls", f"raise-budget {role} {task} <n>")
+            self._stopped(task_id, "tool", f"{role} used {used}/{limit} tool calls", f"raise-budget {role} {task} <n>")
             self._out_of_other(("tool", task_id, used, limit, role))
 
     def _out_of_other(self, stop):
@@ -726,8 +733,8 @@ class Console:
             return "finished, no changes"
         return _STATES.get(state, state)
 
-    def _stopped(self, task_id, why, way):
-        """`way`: lệnh cho task chạy tiếp, không có dấu `/`."""
+    def _stopped(self, task_id, reason, why, way):
+        """`reason`: lý do của Bus. `way`: lệnh cho task chạy tiếp, không có dấu `/`."""
         self._say(f"task {sanitize(task_id)} stopped: {why}; {self.mark}{way} continues it")
 
     def _out_of_tokens(self, task_id, used, limit):

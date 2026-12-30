@@ -3,6 +3,7 @@ import os
 import stat
 import pytest
 import yaml
+from harness import gateway as gateway_module
 from harness import init, launch, update_rules
 from harness.approvals import ApprovalQueue
 from harness.bus import _result_body
@@ -413,3 +414,62 @@ def test_opening_an_old_project_mentions_it_once(old, docker):
 def test_a_policy_that_cannot_be_read_is_an_error_and_not_a_crash(old, capsys):
     (old / init.POLICY_FILE).write_text("roles: [", encoding="utf-8")
     assert update() == 2 and "policy_invalid" in capsys.readouterr().err
+
+# ---------- tệp đổi trong lúc ghi (3.108) ----------
+
+def meanwhile(monkeypatch, app, change):
+    """Chạy `change` ngay sau khi bản cũ được lưu, trước khi tệp mới vào chỗ."""
+    real = type(app)._save_undo
+    def save(self, *args, **kwargs):
+        made = real(self, *args, **kwargs)
+        change()
+        return made
+    monkeypatch.setattr(type(app), "_save_undo", save)
+
+def replaced(path, text):
+    other = path.with_name("other.tmp")
+    other.write_text(text, encoding="utf-8")
+    os.replace(other, path)
+
+@pytest.mark.parametrize("change", [lambda path: path.write_text("OWNER", encoding="utf-8"), lambda path: replaced(path, "OWNER")])
+@pytest.mark.parametrize("name", ["fs.edit", "fs.write"])
+def test_a_file_that_changes_meanwhile_is_not_overwritten(app, a, monkeypatch, name, change):
+    meanwhile(monkeypatch, app, lambda: change(a))
+    action = edit(A, ("two", "2")) if name == "fs.edit" else AgentAction(action="fs.write", args={"path": A, "content": "agent"})
+    before = sorted(os.listdir(a.parent))
+    refused(app.execute(ctx(), action), "file_changed")
+    assert a.read_text(encoding="utf-8") == "OWNER" and sorted(os.listdir(a.parent)) == before
+
+def test_a_change_of_the_same_size_is_seen_too(app, a, monkeypatch):
+    def change():
+        a.write_text(TEXT.upper(), encoding="utf-8")
+        os.utime(a, ns=(1, 1))
+    meanwhile(monkeypatch, app, change)
+    refused(app.execute(ctx(), edit(A, ("two", "2"))), "file_changed")
+
+def test_a_file_that_appears_meanwhile_is_not_overwritten(app, a, monkeypatch):
+    new = a.with_name("new.py")
+    meanwhile(monkeypatch, app, lambda: new.write_text("OWNER", encoding="utf-8"))
+    refused(app.execute(ctx(), AgentAction(action="fs.write", args={"path": "workspace/src/new.py", "content": "agent"})), "file_changed")
+    assert new.read_text(encoding="utf-8") == "OWNER"
+
+def test_a_file_that_disappears_meanwhile_does_not_come_back(app, a, monkeypatch):
+    meanwhile(monkeypatch, app, a.unlink)
+    refused(app.execute(ctx(), edit(A, ("two", "2"))), "file_changed")
+    assert not a.exists()
+
+def test_the_agent_may_try_again_after_the_change(app, a, monkeypatch):
+    with monkeypatch.context() as patch:
+        meanwhile(patch, app, lambda: a.write_text("two owner", encoding="utf-8"))
+        refused(app.execute(ctx(), edit(A, ("two", "2"))), "file_changed")
+    assert app.execute(ctx(), edit(A, ("two", "2"))).status is Status.EXECUTED and a.read_text(encoding="utf-8") == "2 owner"
+
+def test_the_mode_is_the_one_of_the_version_that_was_read(app, a, monkeypatch):
+    a.chmod(0o644)
+    real = gateway_module._open_regular
+    def opened(parent_fd, name):
+        if name == a.name:
+            a.chmod(0o600)
+        return real(parent_fd, name)
+    monkeypatch.setattr(gateway_module, "_open_regular", opened)
+    assert app.execute(ctx(), edit(A, ("two", "2"))).status is Status.EXECUTED and stat.S_IMODE(a.stat().st_mode) == 0o600
