@@ -94,6 +94,9 @@ class FakeBus:
     def take_reports(self):
         return []
 
+    def take_replies(self):
+        return []
+
     def take_call_stops(self):
         return []
 

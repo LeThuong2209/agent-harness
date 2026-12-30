@@ -271,6 +271,11 @@ class Bus:
         # (agent, task) đã được báo là câu trả lời bị bỏ và chưa trả lời đúng lần nào từ đó.
         self._refused = set()
         self._refused_again = []
+        # (agent, task) mà chủ dự án đã nhắn: chỉ ở đó agent mới nhắn lại được cho họ (3.97).
+        self._owner_talks = set()
+        self._replies = []
+        # Task đã có câu trả lời cho lời gần nhất của chủ dự án; hết việc thì chờ họ thay vì mãi `running`.
+        self._answered = set()
         self._turn = None
 
     @property
@@ -346,6 +351,8 @@ class Bus:
         self._log.append("message", self._message_data(message))
         self._tasks.add(task_id)
         self._accept(message)
+        self._owner_talks.add((item.to, task_id))
+        self._answered.discard(task_id)
         if self._ended.pop(task_id, None) is not None:
             self._log.append("control", {"command": "reopen_task", "task_id": task_id})
 
@@ -734,6 +741,11 @@ class Bus:
         reports, self._reports = self._reports, []
         return reports
 
+    def take_replies(self):
+        """Các tin agent nhắn cho chủ dự án mà chưa lấy: `(task_id, agent_id, body)`. Mỗi tin chỉ trả một lần."""
+        replies, self._replies = self._replies, []
+        return replies
+
     # ---------- nội bộ ----------
 
     def _close_ended(self, task_id):
@@ -928,6 +940,7 @@ class Bus:
         context = AgentContext(
             agent_id=agent_id, role=entry.role, task_id=task_id,
             tainted=task_id in self._tainted_tasks, peers=self._peers_of(agent_id), cancel=turn.event,
+            owner=(agent_id, task_id) in self._owner_talks,
         )
         self._calls_used[task_id] += 1  # tính trước khi gọi: lần gọi lỗi cũng tốn hạn mức
         try:
@@ -961,6 +974,13 @@ class Bus:
             self._handle_output(agent_id, parent, raw)
         # Hủy đến sau output cuối: tin đã nhận và action đã chạy không thu hồi được; chỉ báo.
         self._report_cancelled(agent_id, task_id, turn)
+        self._rest_if_answered(task_id)
+
+    def _rest_if_answered(self, task_id):
+        """Đã trả lời chủ dự án và không còn việc gì: task chờ họ như sau báo cáo cuối."""
+        busy = any(message.task_id == task_id for message in (*self._queue, *self._held)) or any(entry.task_id == task_id for entry in self._waiting.values())
+        if task_id in self._answered and not busy:
+            self._ended.setdefault(task_id, _REPORTED)
 
     def _reply_refused(self, agent_id, parent, code):
         """Báo cho agent rằng câu trả lời bị bỏ; hỏng liền lần nữa thì chỉ báo chủ dự án, kẻo hai bên lặp mãi."""
@@ -1012,6 +1032,9 @@ class Bus:
         if item.type is MessageType.CONTROL:
             self._alert("control_from_agent", agent=sender_id, task_id=task_id)
             return
+        if item.to == HUMAN_ID and (sender_id, task_id) in self._owner_talks:
+            self._tell_owner(sender, sender_id, parent, item)
+            return
         recipient = self._agents.get(item.to)
         if recipient is None:
             self._alert("unknown_recipient", agent=sender_id, task_id=task_id)
@@ -1027,22 +1050,40 @@ class Bus:
             self._alert("queue_full", agent=sender_id, task_id=task_id)
             return
 
+        message = self._logged_message(sender, sender_id, parent, item)
+        if message is None:
+            return
+        self._accept(message)
+        if message.trust is TrustLevel.UNTRUSTED_DATA:
+            self._untrusted_ids.add(message.id)
+            self._taint_task(task_id, message.id)
+        self._check_hop(message)
+
+    def _logged_message(self, sender, sender_id, parent, item):
+        """Tin của agent, đã ghi log; `None` nếu log không ghi được."""
         untrusted = sender.role is Role.DOC_READER or any(r in self._untrusted_ids for r in item.refs)
         message = Message(
             id=self._next_id(), from_=sender_id, to=item.to, type=item.type,
             trust=TrustLevel.UNTRUSTED_DATA if untrusted else TrustLevel.AGENT,
-            body=item.body, refs=item.refs, task_id=task_id, hop=parent.hop + 1,
+            body=item.body, refs=item.refs, task_id=parent.task_id, hop=parent.hop + 1,
         )
         try:
             self._log.append("message", self._message_data(message))
         except _UNLOGGABLE:
-            self._alert("unloggable_output", agent=sender_id, task_id=task_id)
+            self._alert("unloggable_output", agent=sender_id, task_id=parent.task_id)
+            return None
+        return message
+
+    def _tell_owner(self, sender, sender_id, parent, item):
+        """Tin cho chủ dự án chỉ được ghi log và hiện ra: không vào hàng đợi, không gọi agent nào, không đổi quyền hay kết thúc task."""
+        message = self._logged_message(sender, sender_id, parent, item)
+        if message is None:
             return
-        self._accept(message)
-        if untrusted:
+        if message.trust is TrustLevel.UNTRUSTED_DATA:
             self._untrusted_ids.add(message.id)
-            self._taint_task(task_id, message.id)
-        self._check_hop(message)
+        self._history.append(message)
+        self._replies.append((message.task_id, sender_id, message.body))
+        self._answered.add(message.task_id)
 
     def _taint_task(self, task_id, message_id):
         if task_id in self._tainted_tasks:

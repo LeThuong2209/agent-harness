@@ -111,12 +111,6 @@ def test_the_file_list_sent_with_a_request_does_not_fill_the_conversation():
     assert lines[:3] == ["▌ make it blue", "▌ and big", "▌ "] and len(lines) == 8
     assert ("chat", "note: 95 more lines were sent with this message") in [event[:2] for event in events]
 
-def test_the_words_of_a_new_task_are_remembered(monkeypatch):
-    sent = []
-    monkeypatch.setattr("harness.console.Console.new_task", lambda self, text: sent.append((text, self._own)))
-    console()[0].new_task("make it blue")
-    assert sent == [("make it blue", "make it blue")]
-
 def test_only_the_words_of_the_owner_are_shown_for_a_new_task():
     made, events = console()
     made._own = "make it blue"
@@ -644,6 +638,31 @@ def test_a_whole_task_from_the_first_message_to_goodbye(env, terminal):
     ending = after_screen(window.text())
     assert ending.index("anchor ") < ending.index("█")
 
+def test_a_conversation_without_any_command(env, terminal):
+    def message(to, body):
+        return {"kind": "message", "to": to, "type": "report", "body": body}
+    remove = {"kind": "action", "action": "fs.delete", "args": {"path": "workspace/src/old.py"}}
+    (env["workspace"] / "workspace/src/old.py").write_text("x", encoding="utf-8")
+    agents = [{"id": "lead_1", "role": "lead", "kind": "mock", "script": [[message("human", "which-color")], [message("human", "blue-it-is")]]},
+              {"id": "coder_1", "role": "coder", "kind": "mock", "script": [[remove], [message("human", "old-is-gone")]]}]
+    path = env["workspace"] / "harness.yaml"
+    path.write_text(yaml.safe_dump({"version": 1, "policy": str(ROOT / "policy/default.yaml"), "agents": agents,
+                                    "new_task": {"to": "lead_1", "rules": "be brief", "max_calls": 14, "max_tokens": 50000, "max_hop": 20, "time_limit": 900}}), encoding="utf-8")
+    path.chmod(0o600)
+    window = terminal(env, argv=["work", env["workspace"]])
+    window.wait("to lead_1 · new task")
+    window.type("đổi màu nút\r")
+    window.wait("▌ which-color", "to lead_1 · task_1")
+    window.type("xanh\r")
+    window.wait("▌ xanh", "▌ blue-it-is")
+    window.type("@coder_1 xóa old.py\r")
+    window.wait("Permission · act_001", "fs.delete", "workspace/src/old.py")
+    time.sleep(0.8)
+    window.type("1\r")
+    window.wait("ok approve act_001 status=executed", "▌ old-is-gone", "task_1  awaiting_merge")
+    window.type("/quit\r")
+    assert window.close() == 0 and (env["workspace"] / "workspace/src/old.py").exists()
+
 def test_an_approval_is_shown_and_given_by_its_id(env, terminal):
     window = terminal(env)
     window.wait("act_001 fs.delete agent=coder_1", "1 request waiting for you · /pending")
@@ -761,7 +780,7 @@ def test_work_opens_the_panes_and_takes_a_plain_request(env, terminal):
                                     "new_task": {"to": "lead_1", "rules": "be brief", **limits}}), encoding="utf-8")
     path.chmod(0o600)
     window = terminal(env, argv=["work", env["workspace"]])
-    window.wait("/new <what you want>")
+    window.wait("note: type what you want", "to lead_1 · new task")
     window.type("/new Thêm nút Clear " + "vào form " * 40 + "\r")
     window.wait("ok new lead_1 task_1", "all-done-here", "/14 calls")
     window.type("/new " + "dài quá thì xuống dòng " * 9 + "HẾT")

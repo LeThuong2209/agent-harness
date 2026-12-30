@@ -20,7 +20,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from harness.bus import HARNESS_ID, HUMAN_ID, MAX_TASK_TOKENS
-from harness.console import DEFAULT_TOKENS, ON_DRAFT, Console, ConsoleError, line_limit, parse_command, render_args, test_words
+from harness.console import DEFAULT_TOKENS, MAX_GOAL, ON_DRAFT, SHORT, Console, ConsoleError, line_limit, parse_command, render_args, test_words
 from harness.gateway import Status
 from harness.review import quoted
 from harness.style import Activity, Style
@@ -31,10 +31,13 @@ MIN_ROWS, MIN_COLS = 24, 80
 MAX_CHAT = 5000
 _MIN_SIDE = 30
 _MIN_LIMITS = 3
-# Lệnh gõ trong giao diện này phải bắt đầu bằng dấu này. Nó được bỏ đi trước khi gửi, nên lõi nhận đúng lệnh như ở CLI thường.
+# Lệnh gõ trong giao diện này phải bắt đầu bằng dấu này; chữ khác là lời nói với agent. Nó được bỏ đi trước khi gửi, nên lõi nhận đúng lệnh như ở CLI thường.
 MARK = "/"
+_TALK = "chat"
 # Dư một ký tự: dòng quá dài thì lõi từ chối (`line_too_long`), thay vì bị cắt đuôi rồi vẫn được gửi.
 def _typed_limit(text):
+    if not text.lstrip().startswith(MARK):
+        return MAX_GOAL + 1
     return line_limit(text.removeprefix(MARK)) + len(MARK) + 1
 _MORE = "    "
 _MORE_QUOTED = "  |>"
@@ -295,6 +298,10 @@ class Busy:
     def stop(self):
         self._agent = None
 
+    @property
+    def agent(self):
+        return self._agent
+
     def text(self, now):
         if self._agent is None:
             return ""
@@ -309,10 +316,74 @@ _ASK_WIDTH = 58
 # Cửa sổ vừa hiện thì bỏ qua phím chừng này giây, và tính lại từ đầu nếu người dùng vẫn đang gõ: họ gõ lệnh chứ không trả lời.
 _ASK_GUARD = 0.5
 _MAX_DIGITS = 12
+# Một yêu cầu xin phép dài hơn chừng này hàng thì không cho phép được ngay trong cửa sổ.
+_MAX_ASKED = 8
 # Trong khoảng bỏ qua, các phím này không phải là đang gõ lệnh; chuỗi rỗng là phím không có tên, như khi đổi cỡ cửa sổ.
 _ASK_KEYS = ("enter", "esc", "up", "down", "")
 
-class Ask:
+class Question:
+    """Phần chung của các cửa sổ hỏi. `stop`: điều đang hỏi, để biết nó còn đúng không. `_choice`: lựa chọn đang sáng, `None` là phải chọn lại."""
+    def wait(self, now):
+        self._ready = now + _ASK_GUARD
+
+    def key(self, key, now):
+        """Trả về câu trả lời: 0 nếu để sau, `None` nếu chưa trả lời."""
+        if now < self._ready:
+            if key not in _ASK_KEYS:
+                self._choice = None
+            self.wait(now)
+            return None
+        return self._press(key, now)
+
+class Permission(Question):
+    """Câu hỏi khi một agent xin phép. `stop`: (action_id, agent, hành động, task, tham số đã làm sạch).
+
+    Enter ngay lúc mở là để sau: cho phép luôn cần ít nhất hai phím. Chỉ cho phép được ở đây khi thấy trọn yêu cầu."""
+    def __init__(self, stop):
+        self.stop = stop
+        self._id, agent, action, task, args = stop
+        self._who = wrap(f"{agent} wants to run {action} in {task}", _ASK_WIDTH - 4)
+        self._args = wrap(f"{_BAR} {args}", _ASK_WIDTH - 4)
+        self._whole = len(self._args) <= _MAX_ASKED
+        self._options = [*([("approve", "Allow once")] if self._whole else []), ("deny", "Deny"), (0, "Later (the request keeps waiting)")]
+        self._choice = len(self._options) - 1
+
+    def _press(self, key, now):
+        count = len(self._options)
+        if key in ("up", "down"):
+            step = 1 if key == "down" else -1
+            self._choice = (0 if step == 1 else count - 1) if self._choice is None else (self._choice + step) % count
+        elif key.isascii() and key.isdigit() and 1 <= int(key) <= count:
+            self._choice = int(key) - 1
+        elif key == "esc":
+            return 0
+        elif key == "enter":
+            return None if self._choice is None else self._options[self._choice][0]
+        elif key:
+            self._choice = None
+            self.wait(now)
+        return None
+
+    def command(self, answer):
+        return f"{answer} {self._id}"
+
+    def later(self):
+        return f"next: {self._id} still waits; {MARK}approve {self._id} or {MARK}deny {self._id}"
+
+    def view(self):
+        lines = [(text, None) for text in self._who]
+        if self._whole:
+            lines += [(text, _BOLD) for text in self._args]
+        else:
+            lines += [(text, _YELLOW) for text in ("Too long to show here. To allow it, choose Later, read all", f"of it in Requests (Tab, PgDn), then {MARK}approve it.")]
+        lines += [("", None), *((_option(at, text, at == self._choice)) for at, (_, text) in enumerate(self._options))]
+        note = "What you typed was not sent. Choose an answer first." if self._choice is None else ""
+        return f"Permission · {self._id}", [*lines, (note, _YELLOW), (f"↑↓ or number, then Enter · Esc later · {MARK} command", _DIM)], None
+
+def _option(at, text, chosen):
+    return f"{'❯' if chosen else ' '} {at + 1}. {text}", _BOLD + _CYAN if chosen else None
+
+class Ask(Question):
     """Câu hỏi khi một task hết token. Do harness viết, không có chữ nào của agent. `stop`: (task, đã dùng, trần, số lần gọi)."""
     def __init__(self, stop):
         self.stop = stop
@@ -323,17 +394,15 @@ class Ask:
         self._digits = None
         self._error = False
 
-    def wait(self, now):
-        self._ready = now + _ASK_GUARD
-
-    def key(self, key, now):
+    def _press(self, key, now):
         """Trả về số token được thêm, 0 nếu để sau, `None` nếu chưa trả lời."""
-        if now < self._ready:
-            if key not in _ASK_KEYS:
-                self._choice = None
-            self.wait(now)
-            return None
         return self._choose(key, now) if self._digits is None else self._type(key)
+
+    def command(self, answer):
+        return f"raise-tokens {self.task} {answer}"
+
+    def later(self):
+        return f"next: {self.task} is paused; {MARK}raise-tokens {self.task} adds {DEFAULT_TOKENS:,} tokens, {MARK}raise-tokens {self.task} <n> another number"
 
     def _choose(self, key, now):
         if key in ("up", "down"):
@@ -384,7 +453,7 @@ class Ask:
             calls = -(-count * self._calls // self._used) if self._used else 0
             about = f" (about {_count(calls, 'call')})" if calls else ""
             options = (f"Add {_count(count, 'token')}{about}", "Another number...", "Later (the task stays paused)")
-            lines += [(f"{'❯' if at == self._choice else ' '} {at + 1}. {text}", _BOLD + _CYAN if at == self._choice else None) for at, text in enumerate(options)]
+            lines += [_option(at, text, at == self._choice) for at, text in enumerate(options)]
             note = "What you typed was not sent. Choose an answer first." if self._choice is None else ""
             keys = "↑↓ choose · Enter confirm · Esc commands · Ctrl-C quit"
         else:
@@ -464,6 +533,10 @@ class Screen:
         self._named = None
         # Các task đang dừng vì hết token, câu hỏi đang mở (có thể bị ẩn khi cửa sổ quá nhỏ) và các lần dừng đã trả lời.
         self._stops = []
+        # Các yêu cầu chờ duyệt, để hỏi trong cửa sổ: xem `Permission.stop`.
+        self._requests = []
+        # `(agent nhận lời thường, task đang trò chuyện hoặc chuỗi rỗng)`; `None` là phiên không có dự án.
+        self._talk = None
         self._ask = None
         self._asking = False
         self._answered = set()
@@ -501,9 +574,14 @@ class Screen:
             self._tasks = args[0]
         elif name == "drafts":
             self._drafts = args[0]
-        elif name == "stops":
-            self._stops = args[0]
-            if self._ask is not None and self._ask.stop not in self._stops:
+        elif name == "talk":
+            self._talk = args[0]
+        elif name in ("stops", "asks"):
+            if name == "stops":
+                self._stops = args[0]
+            else:
+                self._requests = args[0]
+            if self._ask is not None and self._ask.stop not in (*self._requests, *self._stops):
                 self._ask, self._asking = None, False
 
     def _chat(self, text, kind=None):
@@ -571,6 +649,9 @@ class Screen:
 
     def key(self, key):
         """Trả về một dòng lệnh khi người dùng gõ xong và dòng đó được gửi đi, còn lại `None`."""
+        if self._asking and key == MARK and isinstance(self._ask, Permission):
+            # Đang gõ một lệnh, như `/approve act_001`: không nuốt mất nó.
+            self._reply(0)
         if self._asking:
             return self._reply(self._ask.key(key, self._now))
         pane = self._panes[self._focus]
@@ -586,17 +667,16 @@ class Screen:
                 return self._command(line.strip())
         return None
 
-    def _reply(self, count):
-        if count is None:
+    def _reply(self, answer):
+        if answer is None:
             return None
-        task = self._ask.task
-        self._answered.add(self._ask.stop)
-        self._ask, self._asking = None, False
-        if count:
+        asked, self._ask, self._asking = self._ask, None, False
+        self._answered.add(asked.stop)
+        if answer:
             # Kết quả của lệnh này sắp thay phần thay đổi đang nằm dưới cửa sổ: thoáng thấy một khung hình không phải là đã xem.
             self._changes_of = None
-            return f"raise-tokens {task} {count}"
-        self.event("chat", f"next: {task} is paused; {MARK}raise-tokens {task} adds {DEFAULT_TOKENS:,} tokens, {MARK}raise-tokens {task} <n> another number")
+            return asked.command(answer)
+        self.event("chat", asked.later())
         return None
 
     def _open(self, now):
@@ -604,10 +684,11 @@ class Screen:
         if self._asking or self._editor.text:
             return
         if self._ask is None:
-            stop = next((stop for stop in self._stops if stop not in self._answered), None)
-            if stop is None:
+            waiting = [(kind, stop) for kind, stops in ((Permission, self._requests), (Ask, self._stops)) for stop in stops if stop not in self._answered]
+            if not waiting:
                 return
-            self._ask = Ask(stop)
+            kind, stop = waiting[0]
+            self._ask = kind(stop)
         self._ask.wait(now)
         self._asking = True
 
@@ -627,8 +708,32 @@ class Screen:
     def _command(self, line):
         if line.startswith(MARK) and line[len(MARK):].strip():
             return self._submit(line[len(MARK):])
+        if self._talk is not None and not line.startswith(MARK):
+            return self._words(line)
         self.event("chat", "warning: nothing was sent: a command starts with /, like /help or /quit (the ↑ key brings the line back)")
         return None
+
+    def _words(self, line):
+        """Lời thường cho agent. Gõ đúng một lệnh mà quên dấu `/` thì nhắc, không gửi: mỗi lời là một lần gọi model."""
+        command = self._parse(line)
+        if command is not None and line.split()[0] not in SHORT and (command.name not in ("chat", "new", "say", "task") or not command.args):
+            self.event("chat", f"warning: nothing was sent; for the command type {MARK}{command.name} (the ↑ key brings the line back)")
+            return None
+        if self._busy.agent is not None:
+            self.event("chat", f"note: your message waits until {self._busy.agent} finishes this step")
+        return f"{_TALK} {line}"
+
+    def _where(self):
+        """Lời đang gõ sẽ tới ai."""
+        if self._talk is None:
+            return ""
+        typed = self._editor.text.lstrip()
+        if typed.startswith(MARK):
+            return "─ command "
+        to, task = self._talk
+        if typed.startswith("@"):
+            to = typed[1:].split(None, 1)[0] if typed[1:2].strip() else "?"
+        return f"─ to {to} · {task or 'new task'} ── @<agent> talks to another · {MARK}new starts over "
 
     def _submit(self, line):
         command = self._parse(line)
@@ -707,7 +812,7 @@ class Screen:
         for text, color in self._pad(views["result"], areas.bottom):
             grid.append([("│", None), (fit(text, cols - 2), color), ("│", None)])
         status = " · ".join(filter(None, (self._busy.text(now), self._next())))
-        grid.append([("├" + "─" * (cols - 2) + "┤", None)])
+        grid.append([("├" + fit(self._where() + "─" * cols, cols - 2) + "┤", None)])
         grid.append([("│", None), (fit(status, cols - 2), _CYAN), ("│", None)])
         marks = ["> ", *["  "] * (len(typed) - 1)]
         if below:
@@ -774,8 +879,6 @@ class TuiConsole(Console):
         self._ways = {}
         # Kết quả test lúc task báo xong, bằng lời.
         self._tests = {}
-        # Lời yêu cầu của `new` gần nhất, đúng như chủ dự án gõ.
-        self._own = None
         # Các dòng lúc kết thúc phiên, để in lại ở màn hình thường.
         self.last = []
         for _, adapter in self._model_adapters():
@@ -790,6 +893,12 @@ class TuiConsole(Console):
         if line is INTERRUPT:
             self._closing = True
             raise KeyboardInterrupt
+        if line.split(None, 1)[:1] == [_TALK]:
+            # Lời nói với agent không phải lệnh: để yên ô Result, mọi lỗi hiện trong Hội thoại.
+            try:
+                return super().handle(line)
+            finally:
+                self._publish()
         self._post("command", line)
         self._in_command = True
         try:
@@ -822,9 +931,17 @@ class TuiConsole(Console):
         self._closing = True
         return super()._finish(reason, code)
 
-    def new_task(self, text):
-        self._own = text
-        super().new_task(text)
+    def _show_replies(self):
+        # Chính tin đó đã nằm trong Hội thoại (`_publish`); chỉ còn lời của harness về nó.
+        self._publish()
+        super()._show_replies()
+
+    def _show_reply(self, task_id, agent_id, body):
+        pass
+
+    def _say_sent(self, text):
+        if self._in_command:
+            super()._say_sent(text)
 
     def _shown_lines(self, message):
         """(các dòng để hiện, số dòng không hiện). Chỉ tin của chủ dự án bị rút gọn: danh sách tệp và quy trình do harness thêm vào rất dài."""
@@ -859,6 +976,14 @@ class TuiConsole(Console):
         self._send("tasks", self._needs())
         self._send("drafts", [sanitize(task_id) for task_id, _ in self._gateway.unapplied()])
         self._send("stops", self._still_stopped())
+        self._send("asks", self._asks())
+        if self.project is not None:
+            self._send("talk", [self.project.to, "" if self._talk_over() else sanitize(self.talk)])
+
+    def _asks(self):
+        found = [(action_id, self._gateway.request(action_id)) for action_id in self._bus.pending_approvals()]
+        return [(sanitize(action_id), sanitize(request.agent_id), sanitize(request.action), sanitize(request.task_id), render_args(request.args, _MAX_REQUEST))
+                for action_id, request in found if request is not None]
 
     def _show_live(self):
         """Gọi trong lúc luồng lõi đang chờ model, có thể từ luồng đọc đầu ra: chỉ đọc, và chỉ gửi ô Limits."""

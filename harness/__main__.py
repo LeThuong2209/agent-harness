@@ -458,7 +458,8 @@ def _build(policy_path, options, overrides, watch=None):
         _resume(gateway, bus, task_id, draft_id, mark)
         tasks = [task for task in tasks if task.task_id == task_id][:1] if project is None else [project.task(task_id, "")]
     elif project is not None and _GOAL not in options:
-        print(f"note: type {mark}new <what you want> to start a task", file=sys.stderr)
+        how = "what you want, in your own words," if mark else "new <what you want>"
+        print(f"note: type {how} to start a task", file=sys.stderr)
     _announce(gateway, mark)
     for task in tasks:
         # Mở lại thì chỉ lấy các trần: gửi lại đề bài sẽ làm agent bắt đầu từ đầu.
@@ -482,6 +483,8 @@ def _start(parsed, watch):
 def _open_project(console, options):
     """Nối `harness.yaml` vào console, và giao luôn việc trong `--task-file` nếu có. Trả về False nếu không giao được."""
     console.project = options.get(_PROJECT)
+    if console.project is not None and _RESUME in options:
+        console.talk = _RESUMED.fullmatch(options[_RESUME])[1]
     if _GOAL in options:
         try:
             console.new_task(options[_GOAL])

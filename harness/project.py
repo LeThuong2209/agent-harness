@@ -29,6 +29,13 @@ class Project:
         listed = "" if files is None else f"\n\n{list_files(*files)}"
         return TaskSpec(self.to, task_id, f"{text}{listed}\n\nHow to work:\n{self.rules}", **self.limits)
 
+    def question(self, text, files):
+        """Lời đầu tiên cho một agent không điều phối: chỉ lời của chủ dự án và danh sách tệp, không có quy trình."""
+        return f"{text}\n\n{list_files(*files)}"
+
+    def role_of(self, agent_id):
+        return next(agent.role for agent in self.scenario.agents if agent.agent_id == agent_id)
+
     def list_room(self, text):
         """Số ký tự còn lại cho danh sách tệp để cả tin vẫn gửi được."""
         # Mỗi dòng của danh sách thêm `- `, hai dấu nháy và xuống dòng: tính dư gấp đôi.

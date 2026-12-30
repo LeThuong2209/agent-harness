@@ -17,6 +17,8 @@ class AgentContext:
     peers: tuple = ()
     # Event của lượt này (Bus tạo; hết giờ hay `urgent` đặt nó): hủy đúng lượt, adapter dùng lại được. None nếu không có.
     cancel: object = None
+    # Chủ dự án đã nhắn cho agent này trong task này: agent được nhắn lại cho họ (3.97).
+    owner: bool = False
 
 class AgentAdapter(ABC):
     # Tổng số ký tự `body` tối đa của các tin kết quả nhận gom trong một lần (`receive_many`); 0 là nhận từng tin.

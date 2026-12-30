@@ -5,10 +5,11 @@
 Put Claude Code and Codex in the same room and they will happily discuss, plan, review each other and rewrite your project. This tool lets them do all of that, except the last part. Agents only *propose*. The harness checks every proposal, runs what the rules allow in a draft copy, and nothing reaches your files until you type `/apply`.
 
 ```
-you     /new Add a Clear button to the form
+you     Add a Clear button to the form
 lead    splits the work into numbered requirements        (Codex)
 coder   reads the files, writes the change in a draft     (Claude Code)
 lead    reads the result, asks for a fix if one is needed
+you     Why not reuse the old button?                    (just ask, the lead answers)
 you     /changes task_1     read the diff
 you     /apply task_1       now it is in your project
 ```
@@ -85,18 +86,25 @@ Create these two files? [y/N]
 Then tell the agents what you want, in any language:
 
 ```
-/new Make the header sticky and keep it readable on a phone
+Make the header sticky and keep it readable on a phone
 ```
+
+Plain words go to the lead, and what you write next belongs to the same conversation. The line above the input shows who gets your words.
+
+- Start with a name to talk to another agent: `@coder_1 why did you change this file?`
+- `/new` starts a fresh conversation about something else.
+- When an agent needs permission, a window shows the whole request: allow it once, deny it, or decide later. Writing "yes" in the conversation never approves anything.
+- Every message is at least one model call and counts toward the limits of its task. While an agent is working, your message waits for its current step to end.
 
 Next time, `harness` opens the project straight away, from any folder inside it. A project that is a git repository, with your work committed, is the best place to start.
 
 ## Commands
 
-Inside a session every command starts with `/`.
+Inside a session every command starts with `/`; anything else is a message to the agents. With `--no-tui` it is the other way round: commands have no `/`, and `chat <text>` talks.
 
 | Command | What it does |
 | --- | --- |
-| `/new <request>` | Start a task in plain words |
+| `/new [<request>]` | Start a new conversation |
 | `/say <agent> <task> <text>` | Add something to a running task |
 | `/changes` | Show everything the agents changed in the draft |
 | `/apply` | Copy the draft you just read into your project |

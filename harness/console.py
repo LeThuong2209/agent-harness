@@ -38,6 +38,8 @@ MAX_LINE = 200
 # Lời yêu cầu của `new`; các lệnh khác giữ MAX_LINE.
 MAX_GOAL = 2000
 _NEW = "new"
+_CHAT = "chat"
+_LONG = (_NEW, _CHAT)
 # Đủ chỗ cho một URL dài nhất mà mọi ký tự đều bị escape (10 ký tự mỗi chữ), cùng các khóa còn lại
 # (`offset` là số nguyên dài tới 4.300 chữ số, giới hạn của Python).
 _MAX_SHOW_FETCH = 10 * MAX_URL_CHARS + 5_000
@@ -86,7 +88,8 @@ _COMMANDS = {
     "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: show or change the model of the agent (from its next call)"),
     "models": ((), "models: list the models each agent can use"),
     "usage": ((), "usage: calls per agent and per task, tokens per task and per model"),
-    "new": (("text",), "new <request>: start a task in plain words; it gets a name and limits on its own (only in a `work` session)"),
+    "chat": (("text",), "chat <text>: talk to the lead, in the current task or a new one; start with @<agent> to talk to another agent (only in a `work` session)"),
+    "new": (("text?",), "new [<request>]: start a task in plain words; without a request, the next thing you write starts it (only in a `work` session)"),
     "task": (("id", "id", "text"), "task <agent> <task> <text>: give the agent a task (a message from you, of type task)"),
     "say": (("id", "id", "text"), "say <agent> <task> <text>: tell the agent more within a task (of type question)"),
     "help": ((), "help: list the commands"),
@@ -96,11 +99,11 @@ _COMMANDS = {
 _MIN_MEANING = 24
 # Không ghi task thì là nháp duy nhất của phiên này đang có thay đổi; không có hoặc có nhiều thì từ chối, không đoán.
 ON_DRAFT = ("changes", "apply", "discard")
-_SHORT = {"a": "approve", "d": "deny", "c": "changes", "u": "usage", "p": "pending"}
+SHORT = {"a": "approve", "d": "deny", "c": "changes", "u": "usage", "p": "pending"}
 _GROUPS = (
     ("Requests", ("pending", "approve", "approve-rest", "deny", "deny-pause")),
     ("Changes (the task can be left out while there is only one draft)", ("changes", "apply", "discard", "checkpoints", "rollback", "rollback-task", "drop-checkpoint")),
-    ("Tasks", ("new", "task", "say", "answer", "state", "usage")),
+    ("Tasks", ("chat", "new", "task", "say", "answer", "state", "usage")),
     ("Stop and go on", ("pause", "resume", "kill", "killtask")),
     ("Raise a limit", ("raise-calls", "raise-tokens", "resume-task", "extend", "raise-budget")),
     ("Model", ("model", "models")),
@@ -119,6 +122,12 @@ class ConsoleError(ValueError):
         self.code = code
         self.detail = detail
 
+class _WrongName(ConsoleError):
+    """Lời sau `@` không chỉ đúng một agent, hoặc không có lời nào sau tên."""
+    def __init__(self, code, names):
+        super().__init__(code, "no single agent has this name, or there is no text after it")
+        self.names = names
+
 class ScenarioError(ValueError):
     def __init__(self, code, detail):
         super().__init__(f"{code}: {detail}")
@@ -134,7 +143,8 @@ class Command:
 
 def line_limit(line):
     """Số ký tự tối đa của một dòng lệnh."""
-    return MAX_GOAL + len(_NEW) + 1 if line.split(None, 1)[:1] == [_NEW] else MAX_LINE
+    name = "".join(line.split(None, 1)[:1])
+    return MAX_GOAL + len(name) + 1 if name in _LONG else MAX_LINE
 
 def parse_command(line):
     """Trả về `Command`, hoặc `None` nếu dòng trống. Thông báo lỗi không chép lại dòng."""
@@ -145,12 +155,12 @@ def parse_command(line):
     tokens = line.split()
     if not tokens:
         return None
-    name = _SHORT.get(tokens[0], tokens[0])
+    name = SHORT.get(tokens[0], tokens[0])
     spec = _COMMANDS.get(name)
     if spec is None:
         raise ConsoleError("unknown_command", "unknown command")
     kinds = spec[0]
-    if kinds and kinds[-1] == "text":
+    if kinds and kinds[-1].rstrip("?") == "text":
         tokens = line.split(None, len(kinds))
         tokens[-1] = tokens[-1].rstrip()
     required = sum(1 for kind in kinds if not kind.endswith("?"))
@@ -529,6 +539,10 @@ class Console:
         self._shown = {}
         # Báo cáo cuối gần nhất, để `answer` hiện lại: (task, agent, nội dung, số tin bị bỏ).
         self._answer = None
+        # Task đang trò chuyện; `None` thì lời kế tiếp mở task mới.
+        self.talk = None
+        # Lời gần nhất của chủ dự án mà harness gửi kèm thêm chữ của nó, đúng như họ gõ.
+        self._own = None
 
     def handle(self, line):
         """Chạy một dòng lệnh. Trả về False khi gặp `quit`. Chỉ lỗi ghi log mới được ném ra."""
@@ -536,7 +550,7 @@ class Console:
             command = parse_command(line)
         except ConsoleError as exc:
             name, *rest = line.split() or [""]
-            asked = exc.code == "bad_arguments" and _SHORT.get(name, name) in _ON_REQUEST
+            asked = exc.code == "bad_arguments" and SHORT.get(name, name) in _ON_REQUEST
             if rest or not asked:
                 self._say(f"error {exc.code}")
             if asked:
@@ -562,6 +576,9 @@ class Console:
                 raise
             self._say(f"error {exc.code}")
             self._say_gone(command, exc.code)
+        except _WrongName as exc:
+            self._say(f"error {exc.code}")
+            self._say(f"nothing was sent; the agents are: {', '.join('@' + sanitize(name) for name in exc.names)}")
         except ValueError as exc:
             # BusError mang `code`; ValueError khác là lỗi bất ngờ.
             for text in error_lines(exc):
@@ -654,6 +671,7 @@ class Console:
 
     def _step(self):
         self._bus.step()
+        self._show_replies()
         self._show_reports()
         for action_id in self._bus.take_new_approvals():
             line = self._request_line(action_id)
@@ -691,6 +709,17 @@ class Console:
     def _out_of_tokens(self, task_id, used, limit):
         """Giao diện chia ô dùng chỗ này để hỏi chủ dự án; CLI thường chỉ có dòng thông báo."""
 
+    def _show_replies(self):
+        for task_id, agent_id, body in self._bus.take_replies():
+            self._answer = task_id, agent_id, body, None
+            self._show_reply(task_id, agent_id, body)
+            # Agent có thể vừa sửa nháp theo lời chủ dự án: kết quả test cũ không còn nói về bản này.
+            if self._bus.task_state(task_id) == "awaiting_merge" and any(name == task_id for name, _ in self._gateway.unapplied()):
+                self._say_tests(self._checked(task_id))
+
+    def _show_reply(self, task_id, agent_id, body):
+        self._show_answer(task_id, agent_id, body, None)
+
     def _show_reports(self):
         for task_id, agent_id, body, dropped in self._bus.take_reports():
             self._report(task_id, agent_id, body, dropped)
@@ -724,8 +753,10 @@ class Console:
         self._show_answer(*answer)
 
     def _show_answer(self, task_id, agent_id, body, dropped):
-        """Báo cáo cuối của Lead. Nội dung là của agent: mỗi dòng có tiền tố riêng nên không giả được dòng của harness."""
-        self._say(f"report {sanitize(task_id)} from={sanitize(agent_id)} dropped={dropped} (the agent's own words, not checked by the harness)")
+        """Báo cáo cuối của Lead, hoặc tin của một agent cho chủ dự án (`dropped` là `None`). Nội dung là của agent: mỗi dòng có tiền tố riêng nên không giả được dòng của harness."""
+        what = "message" if dropped is None else "report"
+        count = "" if dropped is None else f" dropped={dropped}"
+        self._say(f"{what} {sanitize(task_id)} from={sanitize(agent_id)}{count} (the agent's own words, not checked by the harness)")
         for line in body.split("\n"):
             self._say(quoted(line), "quote")
 
@@ -844,8 +875,14 @@ class Console:
             self._models()
         elif name == "usage":
             self._usage()
-        elif name == _NEW:
+        elif name == _CHAT:
+            self.chat(args[0])
+        elif name == _NEW and args:
             self.new_task(args[0])
+        elif name == _NEW:
+            self._require_project()
+            self.talk = None
+            self._say("ok new: what you write next starts a new task")
         elif name in ("task", "say"):
             kind = MessageType.TASK if name == "task" else MessageType.QUESTION
             # Trong phiên `work`, task tự đặt tên cũng không được chạy không trần.
@@ -853,6 +890,7 @@ class Console:
             bus.post_human(args[0], args[2], args[1], kind)
             if fresh:
                 set_limits(bus, self.project.task(args[1], ""))
+            self.talk = args[1]
             self._say(f"ok {name} {args[0]} {args[1]}")
         else:
             self._help()
@@ -869,19 +907,66 @@ class Console:
     def _task_ids(self):
         return [task_id for task_id, _, _ in self._bus.task_calls()]
 
+    def _require_project(self):
+        if self.project is None:
+            raise ConsoleError("no_project", "this works in a session started with work")
+
     def new_task(self, text):
         """Giao một việc mới theo `harness.yaml`: tự đặt tên, kèm quy trình chung và đủ các trần."""
-        if self.project is None:
-            raise ConsoleError("no_project", "new works in a session started with work")
-        files = self._gateway.visible_files(self.project.readers(self._gateway.writers()), max_chars=self.project.list_room(text))
-        task = self.project.task(self._gateway.next_task_id(self._task_ids()), text, files)
-        self._bus.post_human(task.to, task.body, task.task_id)
-        set_limits(self._bus, task)
-        self._say(f"ok new {task.to} {task.task_id}")
+        self._require_project()
+        self._open_task(self.project.to, text)
+
+    def _open_task(self, to, text):
+        task_id = self._gateway.next_task_id(self._task_ids())
+        self._bus.post_human(to, self._first_words(to, task_id, text), task_id)
+        set_limits(self._bus, self.project.task(task_id, ""))
+        self.talk = task_id
+        self._say_sent(f"ok new {to} {task_id}")
+
+    def _first_words(self, to, task_id, text):
+        """Lời đầu tiên một agent nhận trong task: kèm tên các tệp mà mọi bên liên quan đều được đọc; Lead nhận cả quy trình."""
+        roles = dict.fromkeys((*self.project.readers(self._gateway.writers()), self.project.role_of(to)))
+        files = self._gateway.visible_files(tuple(roles), max_chars=self.project.list_room(text))
+        self._own = text
+        return self.project.task(task_id, text, files).body if to == self.project.to else self.project.question(text, files)
+
+    def chat(self, text):
+        """Lời thường của chủ dự án: cho Lead, hoặc agent có tên sau `@` ở đầu; trong task đang trò chuyện, chưa có thì mở task mới.
+
+        Không bao giờ được hiểu là một lệnh hay một lần duyệt."""
+        self._require_project()
+        to, text = self._addressee(text)
+        task_id = self.talk
+        if self._talk_over():
+            self._open_task(to, text)
+            return
+        known = any(message.to == to and message.task_id == task_id for message in self._bus.history)
+        self._bus.post_human(to, text if known else self._first_words(to, task_id, text), task_id, MessageType.QUESTION)
+        self._say_sent(f"ok chat {to} {task_id}")
+
+    def _talk_over(self):
+        return self.talk is None or self._bus.task_state(self.talk) == "killed"
+
+    def _addressee(self, text):
+        """(agent, lời cho nó). `@coder` đủ khi chỉ một agent có tên `coder_<gì đó>`; không rõ là ai thì không gửi."""
+        if not text.startswith("@"):
+            return self.project.to, text
+        name, *rest = text[1:].split(None, 1) if text[1:2].strip() else [""]
+        name = name.rstrip(",:")
+        names = [agent.agent_id for agent in self.project.scenario.agents]
+        found = [name] if name in names else [known for known in names if known.rpartition("_")[0] == name != ""]
+        if len(found) != 1:
+            raise _WrongName("unknown_agent", names)
+        if not rest:
+            raise _WrongName("bad_arguments", names)
+        return found[0], rest[0]
+
+    def _say_sent(self, text):
+        self._say(text)
 
     def _help(self):
         """Hai cột: cách gõ và ý nghĩa. Trong terminal, ý nghĩa dài thì xuống dòng trong cột của nó."""
-        short = {name: letter for letter, name in _SHORT.items()}
+        short = {name: letter for letter, name in SHORT.items()}
         parts = {name: (self.mark + text).split(": ", 1) for name, (_, text) in _COMMANDS.items()}
         left = max(len(usage) for usage, _ in parts.values())
         for title, names in _GROUPS:

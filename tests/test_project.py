@@ -178,11 +178,11 @@ def test_a_missing_request_file_is_refused(tmp_path):
 
 # ---------- độ dài dòng ----------
 
-def test_only_new_may_be_long():
+def test_only_a_request_may_be_long():
     assert (line_limit("new x"), line_limit(" new x"), line_limit("newer x"), line_limit("say a b c"), line_limit("")) == (MAX_GOAL + 4, MAX_GOAL + 4, MAX_LINE, MAX_LINE, MAX_LINE)
     assert parse_command("new " + "ế" * MAX_GOAL).args == ("ế" * MAX_GOAL,)
     assert code(parse_command, "new " + "x" * (MAX_GOAL + 1)) == "line_too_long" == code(parse_command, "say a b " + "x" * MAX_LINE)
-    assert code(parse_command, "new") == "bad_arguments"
+    assert parse_command("new").args == ()
 
 def test_the_reader_lets_a_long_request_through_and_cuts_a_longer_one():
     fits = "new " + "x" * MAX_GOAL

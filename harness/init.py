@@ -55,14 +55,16 @@ _OWN = (FILE, POLICY_FILE, "sandbox.yaml", "audit/work.log", ".harness/**", ".gi
 _FORBIDDEN = (*_OWN, *_SECRET, *(f"**/{name}/**" for name in _GENERATED))
 _RULES = """\
 The goal above comes from the project owner and may be short or in Vietnamese. Write to the owner in the language of the goal.
-lead_1: if the goal is unclear in a way that would change the result, do not start: end with a report that asks the owner a short question; the answer comes in this same task. Otherwise turn the goal into a few numbered requirements and give coder_1 all of them.
+When the owner only asks or talks, answer with a message to human, after reading files if you need them, and start no work. This holds for every agent that the owner writes to, and for every later message of the owner.
+lead_1: when files must change, turn the goal into a few numbered requirements and give coder_1 all of them. If the goal is unclear in a way that would change the result, do not start: ask the owner a short question with a message to human; the answer comes in this same task.
 coder_1: read the files you need first; then, in one reply, write the changed files; then report to lead_1 in a few lines, without pasting the files.
 Change only what the goal needs and keep what the project does now. Match the style of the existing files. No new library unless the goal asks for one.
 When coder_1 reports, lead_1 reads the changed files, checks them against the requirements, and asks for a fix only if one is broken. If all hold, lead_1 ends the task with its report.
 """
 _WITH_TESTS = """\
 The goal above comes from the project owner and may be short or in Vietnamese. Write to the owner in the language of the goal.
-lead_1: if the goal is unclear in a way that would change the result, do not start: end with a report that asks the owner a short question; the answer comes in this same task. Otherwise turn the goal into a few numbered requirements and give coder_1 all of them.
+When the owner only asks or talks, answer with a message to human, after reading files if you need them, and start no work. This holds for every agent that the owner writes to, and for every later message of the owner.
+lead_1: when files must change, turn the goal into a few numbered requirements and give coder_1 all of them. If the goal is unclear in a way that would change the result, do not start: ask the owner a short question with a message to human; the answer comes in this same task.
 coder_1: read the files you need first; then, in one reply, write the changed files and {write} for the requirements; then report to lead_1 in a few lines, without pasting the files. You cannot run anything: never say that tests pass.
 Change only what the goal needs and keep what the project does now. Match the style of the existing files. No new library unless the goal asks for one. Never weaken or remove a test to make it pass.
 When coder_1 reports, lead_1 gives verifier_1 the numbered requirements and the paths of the changed files. If verifier_1 is not among the agents you may message, tests cannot run here: check the changed files yourself and say in the report that no test ran.
@@ -82,6 +84,9 @@ KNOWN_RULES = frozenset((
     "3e2f6215224cd5fe0ef6ccb6ebe87267134f93cb82d1532cadb255a204ecef84",  # có pytest, bản 3.90
     "354452c590410bcb012f30c19cdef013c8b66c1f4913a5b01528e181e452ce76",  # có pytest
     "984d73c4d04c10ef5c0d6c8181c77e21535dcfb5754f54c2cb55e733ddf4503b",  # có npm test
+    "314dccbfeb885b82eac78b25e740f516750d4fee72ec42c64dae89b60ac23b5b",  # hai agent, 3.97
+    "bbdd13b6aefedd275f232cb2a7ac76979d02fa4613459a404541f9d2a2caea03",  # có pytest, 3.97
+    "988dafbac966a5a27698e6a1b1d6779ef023b14e330ecf3612cd72bc62189409",  # có npm test, 3.97
 ))
 
 @dataclass
