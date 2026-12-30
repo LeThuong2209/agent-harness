@@ -113,7 +113,7 @@ Inside a session every command starts with `/`; anything else is a message to th
 | `/pending`, `/approve <id>`, `/deny <id>` | Answer an agent that asks for permission |
 | `/pause <agent>`, `/resume <agent>`, `/kill <agent>` | Stop one agent, for now or for good |
 | `/usage` | How much of its limits each task used, and the tokens per agent and per model |
-| `/raise-tokens <task> [<n>]`, `/raise-calls <task> <n>` | Let a task that hit its limit go on (10,000 tokens unless you say otherwise) |
+| `/raise-tokens <task> [<n>]`, `/raise-calls <task> <n>` | Let a task that hit its limit go on; a window also asks you when it happens |
 | `/help`, `/quit` | Everything else, and the way out |
 
 `/changes`, `/apply` and `/discard` work on the only draft of the session. With several drafts, add the task: `/apply task_2`.
@@ -136,7 +136,7 @@ Setup creates two files in your project. They are yours: agents can neither read
 A new version of the harness may bring better instructions for the agents. A project that still has older ones says so when you open it; `harness update-rules` shows what changes and replaces only the instructions, after you agree. Instructions that you wrote or edited yourself are never replaced.
 
 - **`harness.policy.yaml`** says what each role may read, write and run. Anything not listed is denied, and `forbidden_paths` always wins.
-- **`harness.yaml`** names the agents, their models, and the limits every task gets: by default 14 model calls, 50,000 tokens and 15 minutes, or 20 calls and 90,000 tokens when an agent runs the tests. A small change to a small web page has used about 40,000 tokens, so raise `max_tokens` for bigger work. When a task runs out of tokens, a window asks whether to add 10,000, another amount, or leave it paused.
+- **`harness.yaml`** names the agents, their models, and the limits every task gets: by default 14 model calls, 50,000 tokens and 15 minutes, or 20 calls and 90,000 tokens when an agent runs the tests. A small change to a small web page has used about 40,000 tokens, so raise `max_tokens` for bigger work. When a task runs out of tokens or calls, a window asks whether to add more (10,000 tokens or 10 calls, or your own number) or leave it paused.
 
 Logs, drafts and backups live in `.harness/`, which git ignores on its own.
 

@@ -4,7 +4,7 @@ import time
 import pytest
 from harness import tui
 from harness.auditlog import verify
-from harness.bus import HUMAN_ID, MAX_TASK_TOKENS, Bus
+from harness.bus import HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_TOKENS, Bus
 from harness.console import parse_command
 from harness.tui import Screen, cells
 from fakes import output_text, schema_message
@@ -505,3 +505,86 @@ def test_ctrl_c_still_stops_while_the_window_is_open(env, fake_ollama, terminal)
     window.wait("Out of tokens · task_1")
     window.type("\x03")
     assert window.close() == 130 and verify(env["log"]) > 0
+
+# ---------- hết số lần gọi (3.98) ----------
+
+CALLS = ("task_1", 20, 20)
+OUT = "Out of calls"
+
+def out_of_calls(*stops):
+    shown = Shown()
+    shown.screen.event("call_stops", list(stops))
+    return shown.ready()
+
+def test_the_window_for_calls_says_how_many_were_used():
+    lines = "\n".join(out_of_calls(CALLS).draw())
+    for word in (f"{OUT} · task_1", "Used 20/20 calls.", "1. Add 10 calls", "2. Another number", "3. Later"):
+        assert word in lines
+    assert "token" not in lines
+
+@pytest.mark.parametrize("keys, sent", [(("enter",), ["raise-calls task_1 10"]), (("2", "enter", "2", "5", "enter"), ["raise-calls task_1 25"]), (("esc",), []), (("3", "enter"), [])])
+def test_the_answer_about_calls_becomes_a_command(keys, sent):
+    shown = out_of_calls(CALLS)
+    assert shown.press(*keys) == sent and not shown.has(OUT)
+    assert not sent or parse_command(sent[0]).name == "raise-calls"
+
+def test_later_says_how_to_add_calls():
+    shown = out_of_calls(CALLS)
+    shown.press("esc")
+    assert shown.has("/raise-calls task_1 10") and not shown.has("/raise-tokens")
+
+def test_the_number_of_calls_stops_at_what_the_bus_accepts():
+    shown = out_of_calls(("task_1", MAX_TASK_CALLS - 4, MAX_TASK_CALLS - 4))
+    assert shown.has("1. Add 4 calls") and shown.press("2", "enter", "5", "enter") == [] and shown.has("from 1 to 4.") and shown.has("How many more calls?")
+    assert shown.press("backspace", "4", "enter") == ["raise-calls task_1 4"]
+
+def test_a_window_about_calls_closes_when_the_stop_is_over():
+    shown = out_of_calls(CALLS)
+    assert shown.has(OUT)
+    shown.screen.event("call_stops", [])
+    assert not shown.has(OUT)
+
+def test_calls_and_tokens_are_asked_one_after_the_other():
+    shown = out_of_calls(CALLS)
+    shown.screen.event("stops", [OTHER])
+    assert shown.has(OUT) and shown.press("enter") == ["raise-calls task_1 10"]
+    shown.draw(1.0)
+    assert shown.press("enter") == ["raise-tokens task_2 10000"]
+
+class OutOfCalls(ScreenBus):
+    def __init__(self):
+        super().__init__()
+        self.stops, self.state, self.used = [("task_1", 14, 14)], "paused_budget", (14, 14)
+
+    def take_call_stops(self):
+        stops, self.stops = self.stops, []
+        return stops
+
+    def task_state(self, task_id):
+        return self.state
+
+    def task_calls(self):
+        return [("task_1", *self.used)]
+
+@pytest.mark.parametrize("change", [{"state": "killed"}, {"state": "running", "used": (14, 24)}, {"used": (14, 24)}])
+def test_a_stop_for_calls_is_sent_once_and_taken_back(change):
+    source = OutOfCalls()
+    made, events = console(source)
+    made._step()
+    made._step()
+    assert named(events, "call_stops") == [([("task_1", 14, 14)],)] and named(events, "stops") == []
+    for name, value in change.items():
+        setattr(source, name, value)
+    made._step()
+    assert named(events, "call_stops")[1:] == [([],)]
+
+def test_ten_more_calls_are_accepted_by_the_real_bus(log):
+    bus = Bus(log, max_hop=1000)
+    chatty(bus)
+    bus.post_human("lead_1", "go", "task_1")
+    bus.set_task_call_limit("task_1", 3)
+    bus.run()
+    (stop,) = bus.take_call_stops()
+    line, = out_of_calls(stop).press("enter")
+    _, text = console_for(bus, log, line)
+    assert "ok raise-calls task_1 total=13\n" in text and bus.task_calls() == [("task_1", 13, 13)]

@@ -688,6 +688,7 @@ class Console:
         for task_id, used, limit in self._bus.take_call_stops():
             task = sanitize(task_id)
             self._stopped(task_id, f"{used}/{limit} calls used", f"raise-calls {task} <n>")
+            self._out_of_calls(task_id, used, limit)
         for task_id, used, limit in self._bus.take_token_stops():
             task = sanitize(task_id)
             if used >= MAX_TASK_TOKENS:
@@ -708,6 +709,9 @@ class Console:
 
     def _out_of_tokens(self, task_id, used, limit):
         """Giao diện chia ô dùng chỗ này để hỏi chủ dự án; CLI thường chỉ có dòng thông báo."""
+
+    def _out_of_calls(self, task_id, used, limit):
+        """Như `_out_of_tokens`, cho số lần gọi."""
 
     def _show_replies(self):
         for task_id, agent_id, body in self._bus.take_replies():
@@ -735,7 +739,12 @@ class Console:
         if changed:
             self._say_tests(self._checked(task_id))
         steps = f"{self.mark}changes {task}, then {self.mark}apply or {self.mark}discard" if changed else f"no draft changes in {task}"
-        self._say(f"next: {steps}; {self.mark}task or {self.mark}say reopens it")
+        self._say(f"next: {steps}; {self._go_on()}")
+
+    def _go_on(self):
+        if self.project is None:
+            return f"{self.mark}task or {self.mark}say reopens it"
+        return "just write to go on" if self.mark else "chat <text> goes on"
 
     def _checked(self, task_id):
         """Các lần chạy test trên bản vừa xong. Không đọc được thì thôi: `changes` sẽ nói đủ, còn báo cáo vẫn phải hiện."""

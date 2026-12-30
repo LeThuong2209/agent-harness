@@ -19,7 +19,7 @@ import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
-from harness.bus import HARNESS_ID, HUMAN_ID, MAX_TASK_TOKENS
+from harness.bus import HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_TOKENS
 from harness.console import DEFAULT_TOKENS, MAX_GOAL, ON_DRAFT, SHORT, Console, ConsoleError, line_limit, parse_command, render_args, test_words
 from harness.gateway import Status
 from harness.review import quoted
@@ -316,6 +316,8 @@ _ASK_WIDTH = 58
 # Cửa sổ vừa hiện thì bỏ qua phím chừng này giây, và tính lại từ đầu nếu người dùng vẫn đang gõ: họ gõ lệnh chứ không trả lời.
 _ASK_GUARD = 0.5
 _MAX_DIGITS = 12
+# Lựa chọn đầu tiên khi hết số lần gọi.
+_DEFAULT_CALLS = 10
 # Một yêu cầu xin phép dài hơn chừng này hàng thì không cho phép được ngay trong cửa sổ.
 _MAX_ASKED = 8
 # Trong khoảng bỏ qua, các phím này không phải là đang gõ lệnh; chuỗi rỗng là phím không có tên, như khi đổi cỡ cửa sổ.
@@ -385,9 +387,12 @@ def _option(at, text, chosen):
 
 class Ask(Question):
     """Câu hỏi khi một task hết token. Do harness viết, không có chữ nào của agent. `stop`: (task, đã dùng, trần, số lần gọi)."""
+    _WORD, _COMMAND, _STEP = "token", "raise-tokens", DEFAULT_TOKENS
+
     def __init__(self, stop):
         self.stop = stop
-        self.task, self._used, self._limit, self._calls = stop
+        self.task, self._used, self._limit, *rest = stop
+        self._calls = rest[0] if rest else 0
         # Lựa chọn đang sáng; None là người dùng vừa gõ phím lạ, phải chọn lại thì Enter mới có tác dụng.
         self._choice = 0
         # Số đang nhập; None là đang ở danh sách lựa chọn.
@@ -395,11 +400,11 @@ class Ask(Question):
         self._error = False
 
     def _press(self, key, now):
-        """Trả về số token được thêm, 0 nếu để sau, `None` nếu chưa trả lời."""
+        """Trả về số được thêm, 0 nếu để sau, `None` nếu chưa trả lời."""
         return self._choose(key, now) if self._digits is None else self._type(key)
 
     def command(self, answer):
-        return f"raise-tokens {self.task} {answer}"
+        return f"{self._COMMAND} {self.task} {answer}"
 
     def later(self):
         return f"next: {self.task} is paused; {MARK}raise-tokens {self.task} adds {DEFAULT_TOKENS:,} tokens, {MARK}raise-tokens {self.task} <n> another number"
@@ -422,7 +427,7 @@ class Ask(Question):
         return None
 
     def _default(self):
-        return min(DEFAULT_TOKENS, self._room())
+        return min(self._STEP, self._room())
 
     def _room(self):
         return MAX_TASK_TOKENS - self._used
@@ -445,23 +450,33 @@ class Ask(Question):
     def view(self):
         """(tiêu đề, các dòng `(chữ, mã màu)`, con trỏ `(hàng, ô)` hoặc None)."""
         after = f" after {_count(self._calls, 'call')}" if self._calls else ""
-        lines = [(f"Used {self._used:,}/{self._limit:,} tokens{after}.", None), ("The task is paused; nothing is lost.", None), ("", None)]
+        lines = [(f"Used {self._used:,}/{self._limit:,} {self._WORD}s{after}.", None), ("The task is paused; nothing is lost.", None), ("", None)]
         cursor = None
         if self._digits is None:
             # Đủ số lần gọi để dùng hết phần thêm, nếu mỗi lần tốn như trung bình tới giờ; lần cuối được phép vượt.
             count = self._default()
             calls = -(-count * self._calls // self._used) if self._used else 0
             about = f" (about {_count(calls, 'call')})" if calls else ""
-            options = (f"Add {_count(count, 'token')}{about}", "Another number...", "Later (the task stays paused)")
+            options = (f"Add {_count(count, self._WORD)}{about}", "Another number...", "Later (the task stays paused)")
             lines += [_option(at, text, at == self._choice) for at, text in enumerate(options)]
             note = "What you typed was not sent. Choose an answer first." if self._choice is None else ""
             keys = "↑↓ choose · Enter confirm · Esc commands · Ctrl-C quit"
         else:
             typed = f"> {int(self._digits):,}" if self._digits else "> "
             cursor = len(lines) + 1, cells(typed)
-            lines += [("How many more tokens?", None), (typed, _BOLD), (f"Enter a number from 1 to {self._room():,}." if self._error else "", _YELLOW)]
+            lines += [(f"How many more {self._WORD}s?", None), (typed, _BOLD), (f"Enter a number from 1 to {self._room():,}." if self._error else "", _YELLOW)]
             note, keys = "", "Enter confirm · Esc back · Ctrl-C quit"
-        return f"Out of tokens · {self.task}", [*lines, (note, _YELLOW), (keys, _DIM)], cursor
+        return f"Out of {self._WORD}s · {self.task}", [*lines, (note, _YELLOW), (keys, _DIM)], cursor
+
+class AskCalls(Ask):
+    """Câu hỏi khi một task hết số lần gọi. `stop`: (task, đã gọi, trần)."""
+    _WORD, _COMMAND, _STEP = "call", "raise-calls", _DEFAULT_CALLS
+
+    def later(self):
+        return f"next: {self.task} is paused; {MARK}raise-calls {self.task} {_DEFAULT_CALLS} adds {_DEFAULT_CALLS} calls"
+
+    def _room(self):
+        return MAX_TASK_CALLS - self._limit
 
 def _span(row, start, stop):
     """Phần từ ô `start` tới trước ô `stop` của một hàng `(chữ, mã màu)`. Chữ rộng hai ô bị cắt đôi thì thay bằng khoảng trắng."""
@@ -533,6 +548,7 @@ class Screen:
         self._named = None
         # Các task đang dừng vì hết token, câu hỏi đang mở (có thể bị ẩn khi cửa sổ quá nhỏ) và các lần dừng đã trả lời.
         self._stops = []
+        self._call_stops = []
         # Các yêu cầu chờ duyệt, để hỏi trong cửa sổ: xem `Permission.stop`.
         self._requests = []
         # `(agent nhận lời thường, task đang trò chuyện hoặc chuỗi rỗng)`; `None` là phiên không có dự án.
@@ -576,12 +592,9 @@ class Screen:
             self._drafts = args[0]
         elif name == "talk":
             self._talk = args[0]
-        elif name in ("stops", "asks"):
-            if name == "stops":
-                self._stops = args[0]
-            else:
-                self._requests = args[0]
-            if self._ask is not None and self._ask.stop not in (*self._requests, *self._stops):
+        elif name in ("stops", "call_stops", "asks"):
+            setattr(self, {"stops": "_stops", "call_stops": "_call_stops", "asks": "_requests"}[name], args[0])
+            if self._ask is not None and self._ask.stop not in (*self._requests, *self._call_stops, *self._stops):
                 self._ask, self._asking = None, False
 
     def _chat(self, text, kind=None):
@@ -684,7 +697,7 @@ class Screen:
         if self._asking or self._editor.text:
             return
         if self._ask is None:
-            waiting = [(kind, stop) for kind, stops in ((Permission, self._requests), (Ask, self._stops)) for stop in stops if stop not in self._answered]
+            waiting = [(kind, stop) for kind, stops in ((Permission, self._requests), (AskCalls, self._call_stops), (Ask, self._stops)) for stop in stops if stop not in self._answered]
             if not waiting:
                 return
             kind, stop = waiting[0]
@@ -875,6 +888,8 @@ class TuiConsole(Console):
         self._sent = {}
         # Các lần dừng vì hết token đã báo: {task: (đã dùng, trần)}.
         self._stops = {}
+        # Như trên, cho các lần dừng vì hết số lần gọi.
+        self._call_stops = {}
         # Lệnh cho từng task đang dừng chạy tiếp, theo thông báo dừng gần nhất.
         self._ways = {}
         # Kết quả test lúc task báo xong, bằng lời.
@@ -918,6 +933,9 @@ class TuiConsole(Console):
 
     def _out_of_tokens(self, task_id, used, limit):
         self._stops[task_id] = used, limit
+
+    def _out_of_calls(self, task_id, used, limit):
+        self._call_stops[task_id] = used, limit
 
     def _show_reports(self):
         # Tin nhắn có trước báo cáo cuối thì phải hiện trước.
@@ -976,6 +994,7 @@ class TuiConsole(Console):
         self._send("tasks", self._needs())
         self._send("drafts", [sanitize(task_id) for task_id, _ in self._gateway.unapplied()])
         self._send("stops", self._still_stopped())
+        self._send("call_stops", self._still_out_of_calls())
         self._send("asks", self._asks())
         if self.project is not None:
             self._send("talk", [self.project.to, "" if self._talk_over() else sanitize(self.talk)])
@@ -1015,6 +1034,12 @@ class TuiConsole(Console):
         self._stops = {task_id: stop for task_id, stop in self._stops.items()
                        if tokens.get(task_id) == stop and self._bus.task_state(task_id).startswith("paused")}
         return [(sanitize(task_id), *stop, calls.get(task_id, 0)) for task_id, stop in self._stops.items()]
+
+    def _still_out_of_calls(self):
+        calls = {task_id: (used, limit) for task_id, used, limit in self._bus.task_calls()} if self._call_stops else {}
+        self._call_stops = {task_id: stop for task_id, stop in self._call_stops.items()
+                            if calls.get(task_id) == stop and self._bus.task_state(task_id).startswith("paused")}
+        return [(sanitize(task_id), *stop) for task_id, stop in self._call_stops.items()]
 
     def _request(self, action_id):
         request = self._gateway.request(action_id)

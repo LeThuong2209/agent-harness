@@ -566,3 +566,14 @@ def test_two_kinds_of_questions_at_once_start_with_the_request():
 def test_eight_rows_are_the_most_that_can_be_allowed_here(rows, allowed):
     window = Window((*ASK[:4], "x" * (52 * rows)))
     assert window.has("Allow once") == allowed
+
+# ---------- câu gợi ý sau báo cáo (3.98) ----------
+
+def test_after_a_report_the_owner_just_writes(seen):
+    made, events = seen
+    made._report("task_1", "lead_1", "done", 0)
+    assert ("next: no draft changes in task_1; just write to go on",) in [event[:1] for event in named(events, "chat")]
+
+def test_after_a_report_the_plain_session_names_chat(talk):
+    talk._report("task_1", "lead_1", "done", 0)
+    assert "next: no draft changes in task_1; chat <text> goes on" in talk._out.text
