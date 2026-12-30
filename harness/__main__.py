@@ -403,6 +403,10 @@ def _resume(gateway, bus, task_id, draft_id, mark):
         print(f"note: skipped {resumed.skipped} earlier draft(s) of {task_id} without changes", file=sys.stderr)
     print(f"next: {mark}changes {task_id}, or {mark}say <agent> {task_id} <text> with everything the agent needs to know", file=sys.stderr)
 
+def _greeted(options):
+    """Giao diện chia ô có mở ra lúc chưa có việc nào trong một dự án không."""
+    return _TUI in options and options.get(_PROJECT) is not None and _RESUME not in options and _GOAL not in options
+
 def _build(policy_path, options, overrides, watch=None):
     """Dựng log, gateway, bus và đăng ký agent theo scenario. Lỗi cấu hình ném ra cho `_run` báo.
 
@@ -429,7 +433,9 @@ def _build(policy_path, options, overrides, watch=None):
             print(f"warning: {count} sandbox entries pending; see sandbox-status", file=sys.stderr)
     drafts = _NO_DRAFT not in options
     mark = tui.MARK if _TUI in options else ""
-    if drafts:
+    # Lời chào của giao diện chia ô đã nói cả hai điều dưới đây.
+    greeted = _greeted(options)
+    if drafts and not greeted:
         print(f"note: draft mode, agents write to .harness/drafts; use {mark}changes, {mark}apply and {mark}discard (--no-draft turns it off)", file=sys.stderr)
     # Không có cờ thì Gateway không có hàm tải: `net.fetch` chỉ là stub.
     fetcher = fetch if _NET in options else None
@@ -457,7 +463,7 @@ def _build(policy_path, options, overrides, watch=None):
         task_id, draft_id = _RESUMED.fullmatch(options[_RESUME]).groups()
         _resume(gateway, bus, task_id, draft_id, mark)
         tasks = [task for task in tasks if task.task_id == task_id][:1] if project is None else [project.task(task_id, "")]
-    elif project is not None and _GOAL not in options:
+    elif project is not None and _GOAL not in options and not greeted:
         how = "what you want, in your own words," if mark else "new <what you want>"
         print(f"note: type {how} to start a task", file=sys.stderr)
     _announce(gateway, mark)
@@ -513,6 +519,9 @@ def _run_tui(parsed):
     console = tui.TuiConsole(bus, gateway, log, adapters, turns, post=post)
     if not _open_project(console, parsed[1]):
         return 2
+    if _greeted(parsed[1]):
+        for line in tui.welcome(console.project, _NO_DRAFT not in parsed[1]):
+            post("chat", line)
     return tui.run(console, events, sys.stdout, color=not os.environ.get("NO_COLOR"))
 
 def _run(argv):

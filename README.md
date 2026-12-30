@@ -121,7 +121,7 @@ Next time, `harness` opens the project straight away, from any folder inside it.
 
 ## Commands
 
-Inside a session every command starts with `/`; anything else is a message to the agents. With `--no-tui` it is the other way round: commands have no `/`, and `chat <text>` talks.
+Inside a session every command starts with `/`; anything else is a message to the agents. With `--no-tui` it is the other way round: commands have no `/`, and `chat <text>` talks. Type `/` to list the commands, or `@` to list the agents: Tab fills in the name, and nothing is sent until you press Enter.
 
 | Command | What it does |
 | --- | --- |

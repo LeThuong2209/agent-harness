@@ -650,8 +650,12 @@ def test_a_conversation_without_any_command(env, terminal):
                                     "new_task": {"to": "lead_1", "rules": "be brief", "max_calls": 14, "max_tokens": 50000, "max_hop": 20, "time_limit": 900}}), encoding="utf-8")
     path.chmod(0o600)
     window = terminal(env, argv=["work", env["workspace"]])
-    window.wait("to lead_1 · new task")
-    window.type("đổi màu nút\r")
+    window.wait("to lead_1 · new task", "it goes to lead_1", "@coder_1 why", "type /apply", "no task yet")
+    window.type("/chan")
+    window.wait("/changes [<task>]", "Tab fills in")
+    window.type("\t")
+    window.wait("> /changes ")
+    window.type("\x7f" * len("/changes") + "đổi màu nút\r")
     window.wait("▌ which-color", "to lead_1 · task_1")
     window.type("xanh\r")
     window.wait("▌ xanh", "▌ blue-it-is")
@@ -662,6 +666,17 @@ def test_a_conversation_without_any_command(env, terminal):
     window.wait("ok approve act_001 status=executed", "▌ old-is-gone", "task_1  ready for you to read")
     window.type("/quit\r")
     assert window.close() == 0 and (env["workspace"] / "workspace/src/old.py").exists()
+
+def test_a_session_without_drafts_says_so_when_it_opens(env, terminal):
+    path = env["workspace"] / "harness.yaml"
+    path.write_text(yaml.safe_dump({"version": 1, "policy": str(ROOT / "policy/default.yaml"), "agents": yaml.safe_load(TALK)["agents"],
+                                    "new_task": {"to": "lead_1", "rules": "be brief", "max_calls": 14, "max_tokens": 50000, "max_hop": 20, "time_limit": 900}}), encoding="utf-8")
+    path.chmod(0o600)
+    window = terminal(env, argv=["work", env["workspace"], "--no-draft"])
+    lines = window.wait("warning: drafts are off", "to lead_1 · new task")
+    assert not any("Nothing changes" in line for line in lines)
+    window.type("/quit\r")
+    assert window.close() == 0
 
 def test_an_approval_is_shown_and_given_by_its_id(env, terminal):
     window = terminal(env)
@@ -713,7 +728,7 @@ def test_the_window_can_shrink_and_grow(env, terminal):
     window.resize(10, 40)
     window.wait("80x24")
     window.resize(40, 130)
-    assert {tui.cells(line) for line in window.wait("act_001 fs.delete", "Result")} == {130}
+    assert {tui.cells(line) for line in window.wait("act_001 fs.delete", "waiting for your answer")} == {130}
     window.type("/quit\r")
     assert window.close() == 0
 
@@ -780,7 +795,9 @@ def test_work_opens_the_panes_and_takes_a_plain_request(env, terminal):
                                     "new_task": {"to": "lead_1", "rules": "be brief", **limits}}), encoding="utf-8")
     path.chmod(0o600)
     window = terminal(env, argv=["work", env["workspace"]])
-    window.wait("note: type what you want", "to lead_1 · new task")
+    lines = window.wait("Write what you want in your own words", "to lead_1 · new task")
+    # Lời chào thay cho hai dòng này.
+    assert not any("draft mode" in line or "to start a task" in line for line in lines)
     window.type("/new Thêm nút Clear " + "vào form " * 40 + "\r")
     window.wait("ok new lead_1 task_1", "all-done-here", "/14 calls")
     window.type("/new " + "dài quá thì xuống dòng " * 9 + "HẾT")

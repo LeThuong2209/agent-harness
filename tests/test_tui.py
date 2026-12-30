@@ -328,14 +328,14 @@ def test_the_requests_take_one_row_until_there_is_one(size):
     assert empty.pending == 1 and waiting.pending >= 4 and waiting.limits >= 3 and (empty.top, empty.bottom) == (waiting.top, waiting.bottom)
     assert waiting.pending + waiting.limits + 1 == waiting.top
 
-@pytest.mark.parametrize("wanted, bottom", [(0, 3), (3, 3), (5, 5), (500, 18)])
+@pytest.mark.parametrize("wanted, bottom", [(1, 3), (3, 3), (5, 5), (500, 18)])
 def test_the_result_pane_is_as_tall_as_its_lines_up_to_half_of_the_window(wanted, bottom):
     areas = layout(40, 120, wanted)
     assert areas.bottom == bottom and areas.top + areas.bottom + 6 == 40 and areas.pending + areas.limits + 1 == areas.top
 
 @pytest.mark.parametrize("reading", [True, False])
 @pytest.mark.parametrize("waiting", [True, False])
-@pytest.mark.parametrize("wanted", [0, 500])
+@pytest.mark.parametrize("wanted", [1, 500])
 @pytest.mark.parametrize("typed_rows", [1, 2, 6])
 def test_the_panes_make_room_for_a_long_request(wanted, waiting, reading, typed_rows):
     areas = layout(24, 80, wanted, waiting=waiting, reading=reading, typed=typed_rows)
@@ -411,7 +411,7 @@ def test_the_dots_are_in_the_status_line():
     made.event("busy", "coder_1", 88.0)
     lines = text_of(made)
     row = next(i for i, line in enumerate(lines) if "coder_1 is thinking" in line)
-    assert "12s" in lines[row] and row == len(lines) - 3 and "chat 49" in lines[next(i for i, line in enumerate(lines) if "Result" in line) - 1]
+    assert "12s" in lines[row] and row == len(lines) - 3 and "chat 49" in lines[next(i for i, line in enumerate(lines) if "Tab next" in line) - 4]
     made.event("idle")
     assert not any("is thinking" in line for line in text_of(made))
 
@@ -487,7 +487,6 @@ def test_a_long_request_can_be_read_to_its_end():
     made.event("pending", ["act_001 " + "x" * 500 + "THE-END"], 1)
     assert not any("THE-END" in line for line in text_of(made))
     made.key("tab")
-    made.key("tab")
     for _ in range(20):
         made.key("pgdn")
         made.render(24, 80, 100.0)
@@ -499,7 +498,6 @@ def test_the_same_pending_list_again_keeps_the_place_being_read():
     text_of(made)
     top = text_of(made)
     made.key("tab")
-    made.key("tab")
     made.key("pgdn")
     before = text_of(made)
     assert before[1:5] != top[1:5]
@@ -508,6 +506,8 @@ def test_the_same_pending_list_again_keeps_the_place_being_read():
 
 def test_tab_moves_the_focus_and_marks_it():
     made = screen()
+    made.event("command", "usage")
+    made.event("result", "x")
     marks = []
     for _ in range(5):
         marks.append(next(name for name in ("Result", "Chat", "Requests", "Limits") if any(f"[{name}" in line for line in text_of(made))))
@@ -679,8 +679,10 @@ def test_looking_at_changes_moves_the_focus_to_them_once():
 
 def test_another_command_leaves_the_focus_alone():
     made = screen()
+    changes(made, count=3)
     made.key("tab")
     made.event("command", "usage")
+    made.event("result", "x")
     assert any("[Chat" in line for line in text_of(made))
 
 def test_the_next_command_gives_the_window_back():
@@ -797,7 +799,6 @@ def test_the_conversation_is_bounded():
     made = screen()
     for number in range(MAX_CHAT + 10):
         made.event("chat", f"chat {number}")
-    made.key("tab")
     made.key("home")
     assert any("10 older lines" in line for line in text_of(made))
 
@@ -960,6 +961,7 @@ def test_the_result_pane_grows_with_its_lines():
     def height():
         lines = text_of(made, (40, 120))
         return len(lines) - 5 - next(i for i, line in enumerate(lines) if "Result" in line)
+    changes(made, count=1, size=(40, 120))
     assert height() == 3
     changes(made, count=8, size=(40, 120))
     assert height() == 8

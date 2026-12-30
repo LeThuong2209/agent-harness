@@ -392,7 +392,7 @@ def test_the_bar_says_who_gets_the_words(typed, shown):
     assert bar(made).startswith(f"├─ {shown} ")
 
 def test_the_bar_says_when_a_new_task_starts():
-    assert "to lead_1 · new task" in bar(talking()) and set(bar(screen())) == set("├─┤")
+    assert "to lead_1 · new task" in bar(talking()) and set(bar(screen())) == set("├─┴┤")
 
 def test_words_typed_while_an_agent_works_are_said_to_wait():
     made = talking("task_1")

@@ -113,6 +113,10 @@ _GROUPS = (
     ("Other", ("help", "quit")),
 )
 
+def command_names():
+    """Mọi lệnh: `(tên, cách gõ, ý nghĩa, có đối số bắt buộc)`."""
+    return [(name, *text.split(": ", 1), any(not kind.endswith("?") for kind in kinds)) for name, (kinds, text) in _COMMANDS.items()]
+
 class _Eof:
     def __repr__(self):
         return "EOF"

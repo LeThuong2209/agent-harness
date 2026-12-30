@@ -20,7 +20,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from harness.bus import HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_SECONDS, MAX_TASK_TOKENS
-from harness.console import DEFAULT_TOKENS, MAX_GOAL, ON_DRAFT, SHORT, Console, ConsoleError, line_limit, parse_command, render_args, test_words
+from harness.console import DEFAULT_TOKENS, MAX_GOAL, ON_DRAFT, SHORT, Console, ConsoleError, command_names, line_limit, parse_command, render_args, test_words
 from harness.gateway import Status
 from harness.review import quoted
 from harness.style import Activity, Style
@@ -59,7 +59,11 @@ _MAX_OWN = 8
 _MIN_RESULT = 3
 # Lúc đọc diff, hai ô trên chỉ giữ chừng này hàng.
 _MIN_TOP = 4
+# Danh sách gợi ý hiện tối đa chừng này hàng; các lệnh hay dùng đứng đầu.
+_MAX_OFFERS = 6
+_USED_MOST = ("changes", "apply", "discard", "new", "usage", "pending", "help", "quit")
 _HELP = " Tab next pane · PgUp/PgDn or Ctrl-B/F scroll · ↑↓ old lines · /help, /quit "
+_HELP_OFFERS = " Tab fills in a name, again for the next one · Enter sends the line "
 
 # ---------- chữ ----------
 
@@ -90,6 +94,10 @@ def _break(text, width):
     end = _cut(text, width)
     space = text.rfind(" ", 0, end) + 1
     return space if end < len(text) and space > width // 2 else end
+
+def _clip(text, width):
+    """Cắt cho vừa `width` ô; `…` cho biết còn chữ."""
+    return text if cells(text) <= width else text[:_cut(text, width - 1)] + "…"
 
 def wrap(text, width):
     """Cắt một dòng thành nhiều hàng. Bỏ dấu ở đầu các hàng sau (bốn ký tự, hai với lời của agent) rồi nối lại thì được đúng dòng gốc."""
@@ -250,6 +258,10 @@ class Editor:
         self.text = self.text[:start] + text + self.text[end:]
         self.cursor = start + len(text)
 
+    def fill(self, text):
+        """Thay cả dòng đang gõ."""
+        self.text, self.cursor = text, len(text)
+
     def _enter(self):
         line = self.text
         if line and self._old[-1:] != [line]:
@@ -309,6 +321,30 @@ class Busy:
         # Cộng một chút vì phép trừ số thực có thể ra 0,7999 thay vì 0,8.
         dots = "." * (1 + int(spent / _DOT_SECONDS + 1e-6) % 3)
         return f"{self._agent} is thinking{dots:<3} {int(spent + 1e-6)}s"
+
+# ---------- lời chào và gợi ý ----------
+
+def welcome(project, drafts):
+    """Các dòng đầu tiên của một phiên có dự án mà chưa có việc nào. `drafts`: agent làm trên bản nháp."""
+    other = next((agent.agent_id for agent in project.scenario.agents if agent.agent_id != project.to), None)
+    lines = [f"Write what you want in your own words; it goes to {sanitize(project.to)}. For example:", "", "    Add a delete button to the form"]
+    if other is not None:
+        lines.append(f"    @{sanitize(other)} why did you write it this way?")
+    if drafts:
+        ending = f"Agents work on a draft. Nothing changes in your project until you type {MARK}apply."
+    else:
+        ending = "warning: drafts are off: agents write straight into your project"
+    return [*lines, "", f"For the commands, type {MARK}", ending]
+
+def _offered_commands():
+    """`(chữ được điền, cách gõ, ý nghĩa)` của mọi lệnh. Dấu cách ở cuối: lệnh còn cần đối số."""
+    order = {name: at for at, name in enumerate(_USED_MOST)}
+    found = sorted(command_names(), key=lambda command: order.get(command[0], len(order)))
+    return tuple((f"{MARK}{name}{' ' if more else ''}", MARK + usage, meaning) for name, usage, meaning, more in found)
+
+_COMMAND_OFFERS = _offered_commands()
+# Chỉ có tác dụng trong phiên có dự án.
+_PROJECT_ONLY = tuple(MARK + name for name in (_TALK, "new"))
 
 # ---------- hỏi nâng trần token ----------
 
@@ -563,7 +599,7 @@ class Areas:
     limits: int
 
 def layout(rows, cols, wanted=None, *, waiting=False, reading=False, typed=1):
-    """`wanted`: số hàng ô Result cần; ô chỉ cao chừng đó (tối đa nửa cửa sổ), phần còn lại dành cho Chat.
+    """`wanted`: số hàng ô Result cần (0: ô và tiêu đề của nó không hiện); ô chỉ cao chừng đó (tối đa nửa cửa sổ), phần còn lại dành cho Chat.
     `waiting`: có yêu cầu chờ duyệt; không có thì ô Requests chỉ chiếm một hàng.
     `reading`: đang đọc diff; ô Result được lấy gần hết cửa sổ nếu cần. `typed`: số hàng của ô gõ lệnh."""
     if rows < MIN_ROWS or cols < MIN_COLS:
@@ -574,6 +610,8 @@ def layout(rows, cols, wanted=None, *, waiting=False, reading=False, typed=1):
     if wanted is not None:
         bottom = min(bottom, max(wanted, _MIN_RESULT))
     top = rows - 6 - bottom
+    if wanted == 0:
+        top, bottom = rows - 5, 0
     limits = min(max(_MIN_LIMITS, (top - 1) // 3), top - 2) if waiting else top - 2
     return Areas(cols - 3 - right, right, top, bottom, top - 1 - limits, limits)
 
@@ -610,6 +648,11 @@ class Screen:
         self._requests = []
         # `(agent nhận lời thường, task đang trò chuyện hoặc chuỗi rỗng)`; `None` là phiên không có dự án.
         self._talk = None
+        # `(tên, role)` của các agent trong dự án, để gợi ý sau dấu `@`.
+        self._agents = []
+        # Chữ đã gõ lúc bấm Tab lần đầu, và gợi ý đang được điền: Tab nữa thì sang gợi ý kế tiếp của cùng chữ đó.
+        self._stem = None
+        self._picked = 0
         self._ask = None
         self._asking = False
         self._answered = set()
@@ -649,6 +692,8 @@ class Screen:
             self._drafts = args[0]
         elif name == "talk":
             self._talk = args[0]
+        elif name == "agents":
+            self._agents = args[0]
         elif name in ("stops", "call_stops", "limit_stops", "asks"):
             setattr(self, {"stops": "_stops", "call_stops": "_call_stops", "limit_stops": "_limit_stops", "asks": "_requests"}[name], args[0])
             if self._ask is not None and self._ask.stop not in (*self._requests, *self._call_stops, *self._stops, *self._limit_stops):
@@ -724,9 +769,16 @@ class Screen:
             self._reply(0)
         if self._asking:
             return self._reply(self._ask.key(key, self._now))
-        pane = self._panes[self._focus]
+        if key == "tab" and (offers := self._offers()):
+            self._stem, self._picked = (self._editor.text, 0) if self._stem is None else (self._stem, (self._picked + 1) % len(offers))
+            self._editor.fill(offers[self._picked][0])
+            return None
+        if key:
+            # Phím không có tên, như khi đổi cỡ cửa sổ, không phải là gõ thêm.
+            self._stem = None
+        pane = self._panes[self._focused()]
         if key == "tab":
-            self._focus = self._ORDER[(self._ORDER.index(self._focus) + 1) % len(self._ORDER)]
+            self._next_pane()
         elif key in ("pgup", "pgdn"):
             pane.scroll((1 if key == "pgdn" else -1) * max(pane._height - 1, 1))
         elif key in ("home", "end") and not self._editor.text:
@@ -736,6 +788,27 @@ class Screen:
             if line and line.strip():
                 return self._command(line.strip())
         return None
+
+    def _focused(self):
+        """Ô nhận phím cuộn. Ô Result chưa có gì thì không hiện: Chat nhận thay, và Result nhận lại ngay khi có dòng đầu tiên."""
+        return "chat" if self._focus == "result" and self._panes["result"].empty() else self._focus
+
+    def _next_pane(self):
+        order, at = self._ORDER, self._focus
+        if self._panes["result"].empty():
+            order, at = [name for name in order if name != "chat"], "result" if at == "chat" else at
+        self._focus = order[(order.index(at) + 1) % len(order)]
+
+    def _offers(self):
+        """Các gợi ý `(chữ được điền, cách gõ, ý nghĩa)` cho tên lệnh hoặc tên agent đang gõ ở đầu dòng. Chỉ để điền chữ: Enter luôn gửi đúng chữ trong ô gõ."""
+        typed = self._editor.text if self._stem is None else self._stem
+        if typed.startswith(MARK):
+            offers = [offer for offer in _COMMAND_OFFERS if self._talk is not None or offer[0].rstrip() not in _PROJECT_ONLY]
+        elif typed.startswith("@"):
+            offers = [(f"@{name} ", f"@{name}", role) for name, role in self._agents]
+        else:
+            return []
+        return [offer for offer in offers if offer[0].rstrip().startswith(typed)]
 
     def _reply(self, answer):
         if answer is None:
@@ -775,6 +848,20 @@ class Screen:
         for y, middle in enumerate(box, start=top):
             grid[y] = [*_span(grid[y], 0, left), *middle, *_span(grid[y], left + _ASK_WIDTH, cols)]
         return None if cursor is None else (top + 1 + cursor[0], left + 2 + cursor[1])
+
+    def _under(self, grid, cols, offers):
+        """Vẽ danh sách gợi ý đè lên các hàng cuối của `grid`, ngay trên ô gõ."""
+        first = max(self._picked - _MAX_OFFERS + 1, 0) if self._stem is not None else 0
+        shown = offers[first:first + _MAX_OFFERS]
+        what = "commands" if offers[0][0].startswith(MARK) else "agents"
+        many = f" {first + 1}-{first + len(shown)} of {len(offers)} ─" if len(offers) > len(shown) else ""
+        rows = [[("├" + fit(f"─ {what} ─{many}" + "─" * cols, cols - 2) + "┤", None)]]
+        left = max(cells(usage) for _, usage, _ in shown)
+        for at, (_, usage, meaning) in enumerate(shown, start=first):
+            chosen = self._stem is not None and at == self._picked
+            text = _clip(f"{'❯' if chosen else ' '} {usage}{' ' * (left - cells(usage))}  {meaning}", cols - 2)
+            rows.append([("│", None), (fit(text, cols - 2), _BOLD + _CYAN if chosen else None), ("│", None)])
+        grid[-len(rows):] = rows
 
     def _command(self, line):
         if line.startswith(MARK) and line[len(MARK):].strip():
@@ -864,8 +951,11 @@ class Screen:
         }
         if not self._waiting:
             views["pending"] = [("nothing waits for you", _DIM)]
-        if self._asking:
-            # Cửa sổ hỏi đang che: những gì ở dưới chưa tính là đã xem.
+        if self._panes["limits"].empty():
+            views["limits"] = [("no task yet", _DIM)]
+        offers = self._offers()
+        if self._asking or offers:
+            # Cửa sổ hỏi hay danh sách gợi ý đang che: những gì ở dưới chưa tính là đã xem.
             self._panes["result"].seen_end = False
         if self._changes_of is not None and self._done and self._panes["result"].seen_end and self._asked[self._changes_of] <= 0:
             self._read.add(self._changes_of)
@@ -879,11 +969,18 @@ class Screen:
             else:
                 row += [("│", None), (fit(side[0], areas.right), side[1]), ("│", None)]
             grid.append(row)
-        grid.append([("├", None), self._title("result", "Result", areas.left), ("┴" + "─" * areas.right + "┤", None)])
+        if areas.bottom:
+            grid.append([("├", None), self._title("result", "Result", areas.left), ("┴" + "─" * areas.right + "┤", None)])
         for text, color in self._pad(views["result"], areas.bottom):
             grid.append([("│", None), (fit(text, cols - 2), color), ("│", None)])
         status = " · ".join(filter(None, (self._busy.text(now), self._next())))
-        grid.append([("├" + fit(self._where() + "─" * cols, cols - 2) + "┤", None)])
+        if offers:
+            self._under(grid, cols, offers)
+        where = "├" + fit(self._where() + "─" * cols, cols - 2) + "┤"
+        joint = areas.left + 1
+        if not areas.bottom and not offers and cells(where[:joint]) == joint and where[joint] == "─":
+            where = where[:joint] + "┴" + where[joint + 1:]
+        grid.append([(where, None)])
         grid.append([("│", None), (fit(status, cols - 2), _CYAN), ("│", None)])
         marks = ["> ", *["  "] * (len(typed) - 1)]
         if below:
@@ -891,7 +988,7 @@ class Screen:
         if above:
             marks[0] = "↑ "
         grid += [[("│" + mark + fit(text, cols - 4) + "│", None)] for mark, text in zip(marks, typed)]
-        grid.append([("└" + fit(_HELP + "─" * cols, cols - 2) + "┘", None)])
+        grid.append([("└" + fit((_HELP_OFFERS if offers else _HELP) + "─" * cols, cols - 2) + "┘", None)])
         return grid, self._over(grid, cols) if self._asking else (rows - 1 - len(typed) + down, 3 + at)
 
     @staticmethod
@@ -907,7 +1004,7 @@ class Screen:
         text = f"{title} {self._panes[name].position()}".rstrip()
         if name == "result" and self._reading() and (percent := self._panes[name].percent()):
             text += " · read" if self._changes_of in self._read else f" · {percent}%"
-        focused = name == self._focus
+        focused = name == self._focused()
         return fit("─" + (f"[{text}]" if focused else f" {text} ") + "─" * width, width), _BOLD if focused else None
 
     def _small(self, rows, cols):
@@ -1065,6 +1162,7 @@ class TuiConsole(Console):
         self._send("limit_stops", self._still_limited())
         self._send("asks", self._asks())
         if self.project is not None:
+            self._send("agents", [(sanitize(agent.agent_id), agent.role.value) for agent in self.project.scenario.agents])
             self._send("talk", [self.project.to, "" if self._talk_over() else sanitize(self.talk)])
 
     def _asks(self):

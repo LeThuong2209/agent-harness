@@ -18,7 +18,7 @@ from harness import __main__ as cli
 from harness import init
 from harness.llm import Completion, LlmAdapter
 from harness.project import load_project
-from harness.tui import Screen, ScreenActivity, TuiConsole, cells
+from harness.tui import Screen, ScreenActivity, TuiConsole, cells, welcome
 
 ROWS, COLS = 32, 104
 _SIZE, _WIDE, _HIGH, _PAD, _BAR = 15, 9.03, 18, 16, 34
@@ -98,7 +98,7 @@ class Film:
     def type(self, text):
         """Gõ từng chữ; trả về dòng được gửi tới lõi."""
         for at, key in enumerate(text):
-            self.screen.key(key)
+            self.screen.key("tab" if key == "\t" else key)
             if at % 3 == 2:
                 self.shoot(0.1)
         self.shoot(0.7)
@@ -127,6 +127,8 @@ def play(folder):
         cli.build_adapter = real
     console = TuiConsole(bus, gateway, log, adapters, turns, post=film.post)
     console.project = project
+    for line in welcome(project, True):
+        film.post("chat", line)
     console._publish()
     def enter(text, pause):
         console.handle(film.type(text))
@@ -138,7 +140,7 @@ def play(folder):
     film.shoot(1.0)
     enter("mean() crashes on an empty list. Make it return 0 and add a test.", 3.0)
     enter("@coder_1 why 0 and not None?", 3.0)
-    enter("/changes", 3.5)
+    enter("/ch\t", 3.5)
     enter("/apply", 3.5)
     if (folder / "src/stats.py").read_text(encoding="utf-8") != _FIXED:
         raise SystemExit("the change did not reach the project")
