@@ -59,7 +59,6 @@ If your shell cannot find `harness`, run `uv tool update-shell` and open a new t
 <details>
 <summary><b>What is different on Windows (not yet tried on a real computer)</b></summary>
 
-> [!WARNING]
 > **Not yet tried on a real Windows computer.** Everything inside the container has been tested, and the Windows command only with simulated paths. Please report what breaks.
 
 You type the same commands, but the harness runs inside a Docker container that sees only your project.
