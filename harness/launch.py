@@ -18,7 +18,7 @@ _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 HELP = (
     "usage: harness [the options of work]   open the project of this folder; the first time, propose a configuration\n"
     "       harness init [--yes]            only create harness.yaml and harness.policy.yaml in this folder\n"
-    "       harness setup-tests [--yes]     let an agent run the tests of this Python project, in Docker\n"
+    "       harness setup-tests [--yes]     let an agent run the tests of this project, in Docker\n"
     "       harness <command> ...           any command below, for example: harness verify .harness/audit/work.log\n\n"
 ) + USAGE.replace("python -m harness", "harness")
 

@@ -42,6 +42,9 @@ _SETTINGS = (
     "*.config.*", "setup.py", "setup.cfg", "conftest.py", "noxfile.py", "gulpfile.*", "gruntfile.*", "pyproject.toml", "requirements*.txt", "pytest.ini",
     "tox.ini", "package.json", "tsconfig*.json", "go.mod", "cargo.toml", "gemfile", "composer.json", "pom.xml", "build.gradle*", "makefile", "dockerfile",
 )
+# Tệp cấu hình có tên bắt đầu bằng dấu chấm của công cụ test JavaScript; mọi tên khác bắt đầu bằng dấu chấm đều không thấy.
+_DOT_SETTINGS = (".babelrc", ".babelrc.json", ".mocharc.json", ".mocharc.yml", ".mocharc.yaml", ".mocharc.js", ".mocharc.cjs", ".swcrc")
+_JAVASCRIPT = frozenset(".js .mjs .cjs .jsx .ts .tsx .vue .svelte".split())
 # Dự án Python chưa có dòng mã nào vẫn nhận ra được nhờ các tệp này.
 _PYTHON = ("setup.py", "setup.cfg", "conftest.py", "pyproject.toml", "requirements*.txt", "pytest.ini", "tox.ini")
 _SECRET = (
@@ -57,21 +60,27 @@ coder_1: read the files you need first; then, in one reply, write the changed fi
 Change only what the goal needs and keep what the project does now. Match the style of the existing files. No new library unless the goal asks for one.
 When coder_1 reports, lead_1 reads the changed files, checks them against the requirements, and asks for a fix only if one is broken. If all hold, lead_1 ends the task with its report.
 """
-_TEST_RULES = """\
+_WITH_TESTS = """\
 The goal above comes from the project owner and may be short or in Vietnamese. Write to the owner in the language of the goal.
 lead_1: if the goal is unclear in a way that would change the result, do not start: end with a report that asks the owner a short question; the answer comes in this same task. Otherwise turn the goal into a few numbered requirements and give coder_1 all of them.
-coder_1: read the files you need first; then, in one reply, write the changed files and pytest tests for the requirements; then report to lead_1 in a few lines, without pasting the files. You cannot run anything: never say that tests pass.
+coder_1: read the files you need first; then, in one reply, write the changed files and {write} for the requirements; then report to lead_1 in a few lines, without pasting the files. You cannot run anything: never say that tests pass.
 Change only what the goal needs and keep what the project does now. Match the style of the existing files. No new library unless the goal asks for one. Never weaken or remove a test to make it pass.
 When coder_1 reports, lead_1 gives verifier_1 the numbered requirements and the paths of the changed files. If verifier_1 is not among the agents you may message, tests cannot run here: check the changed files yourself and say in the report that no test ran.
-verifier_1: in one reply, read the changed code and tests and run the command ["pytest", "-q"] (add paths of test files to run only those). Then tell lead_1 the exit code, the tests that fail and why, and any requirement that the tests do not check or the code breaks. If the command could not run, say so and do not try again.
-If a test fails or a requirement is broken, lead_1 gives coder_1 the exact findings, then asks verifier_1 again; at most two such rounds. Then lead_1 ends the task with its report: what was done, the last test result, and what is still broken or untested.
+verifier_1: in one reply, read the changed code and tests and run the command {run}. Then tell lead_1 the exit code, the tests that fail and why, and any requirement that the tests do not check or the code breaks. If the command could not run, say so and do not try again.
+Only a failing test or a broken requirement is a reason for another round: lead_1 gives coder_1 the exact findings, then asks verifier_1 again; at most two such rounds. Anything else that verifier_1 notices goes into the report for the owner to decide, not back to coder_1. Then lead_1 ends the task with its report: what was done, the last test result, and what is still broken or untested.
 """
+# Theo ngôn ngữ: Coder viết loại test nào, Verifier gõ lệnh gì.
+TEST_WORDS = {
+    "python": {"write": "pytest tests", "run": '["pytest", "-q"] (add paths of test files to run only those)'},
+    "node": {"write": "tests in files named like cart.test.js, with the test tool that package.json uses (node:test and node:assert if it names none),", "run": '["npm", "test"], exactly so'},
+}
 
 @dataclass
 class _Folder:
     """Những gì thấy trong một thư mục ở gốc dự án."""
     code: bool = False
     python: bool = False
+    javascript: bool = False
     docs: bool = False
     hidden: list = field(default_factory=list)
     sizes: dict = field(default_factory=dict)
@@ -87,6 +96,10 @@ class Proposal:
     missing: tuple
     policy: dict
     project: dict
+    language: str | None
+
+def test_rules(language):
+    return _WITH_TESTS.format(**TEST_WORDS[language])
 
 def _literal(path):
     """Mẫu khớp đúng đường dẫn này. `*`, `?` và ký tự lạ trong tên thành `?` (một ký tự bất kỳ)."""
@@ -139,6 +152,7 @@ def _look(path, relative, seen, left, depth=1):
             suffix = os.path.splitext(name)[1].lower()
             code = code or suffix in _CODE
             seen.python = seen.python or suffix == ".py"
+            seen.javascript = seen.javascript or suffix in _JAVASCRIPT
             seen.docs = seen.docs or suffix in _DOCS
     seen.sizes[relative] = total
     if code:
@@ -166,14 +180,34 @@ def _fit(folders, extra):
 def _setting(name):
     return any(fnmatchcase(name.lower(), pattern) for pattern in _SETTINGS)
 
+def root_language(names):
+    """Ngôn ngữ của test theo tên các tệp cấu hình ở gốc, hoặc None. Có cả hai thì là Python."""
+    names = [name.lower() for name in names]
+    if any(fnmatchcase(name, pattern) for name in names for pattern in _PYTHON):
+        return "python"
+    return "node" if "package.json" in names else None
+
+def _language(read, write, folders):
+    """`python`, `node`, hoặc None nếu harness chưa biết chạy test của dự án này."""
+    found = root_language(read)
+    if found is not None:
+        return found
+    if any(_suffix(name) == ".py" for name in write) or any(seen.python for seen in folders):
+        return "python"
+    if any(_suffix(name) in _JAVASCRIPT for name in write) or any(seen.javascript for seen in folders):
+        return "node"
+    # Dự án còn trống thì chưa biết sẽ viết bằng gì: coi như Python.
+    known = any(_setting(name) for name in read) or any(_suffix(name) in _CODE for name in write) or any(seen.code for seen in folders)
+    return None if known else "python"
+
 def propose(folder, programs):
     """Cấu hình đề xuất. `programs`: tên các CLI (`claude`, `codex`) có trên máy. Không ghi gì."""
     folder = Path(folder)
     left = [_MAX_ENTRIES]
-    folders, write, read, unseen, extra, python = {}, [], [], [], 0, False
+    folders, write, read, unseen, extra = {}, [], [], [], 0
     for name in _entries(folder, left):
         info = os.lstat(folder / name)
-        if name.startswith("."):
+        if name.startswith(".") and name not in _DOT_SETTINGS:
             continue
         if _forbidden(name):
             unseen.append(_literal(name) + ("/" if stat.S_ISDIR(info.st_mode) else ""))
@@ -188,18 +222,16 @@ def propose(folder, programs):
         elif not _usable(info) or not _plain(name):
             unseen.append(_literal(name))
         else:
-            suffix = os.path.splitext(name)[1].lower()
-            if suffix in _CODE and not _setting(name):
+            suffix = _suffix(name)
+            if suffix in _CODE and not _setting(name) and name not in _DOT_SETTINGS:
                 write.append(name)
-                python = python or suffix == ".py"
-            elif suffix in _DOCS or _setting(name):
+            elif suffix in _DOCS or _setting(name) or name in _DOT_SETTINGS:
                 read.append(name)
             else:
                 unseen.append(name)
                 continue
             extra += info.st_size
     _fit(folders, extra)
-    python = python or any(seen.python for seen in folders.values())
     places = [name for name, seen in folders.items() if seen.code or name.lower() in ("src", "tests")]
     # Chỗ mặc định cho dự án còn trống. Đã có thứ cùng tên mà không nằm trong `places` nghĩa là nó vừa bị loại: không cấp lại.
     free = [name for name in ("src", "tests") if not os.path.lexists(folder / name)]
@@ -213,25 +245,34 @@ def propose(folder, programs):
     write = [f"{name}/**" for name in places] + write
     read = [f"{name}/**" for name in folders if name not in places] + read
     hidden = tuple(sorted(pattern for seen in folders.values() for pattern in seen.hidden))
-    # Dự án còn trống thì chưa biết sẽ viết bằng gì: coi như Python, ngôn ngữ duy nhất chạy được test.
-    python = python or any(fnmatchcase(name.lower(), pattern) for name in read for pattern in _PYTHON)
-    python = python or not (any(_setting(name) for name in read) or any(_suffix(name) in _CODE for name in write) or any(seen.code for seen in folders.values()))
-    tests = [part for name in places if is_test(f"{name}/_") for part in (name, f"{name}/**")]
-    tests = tests + [name for name in write if _suffix(name) == ".py" and is_test(name)] if python else []
+    language = _language(read, write, folders.values())
+    command = None
+    if language == "python":
+        tests = [part for name in places if is_test(f"{name}/_") for part in (name, f"{name}/**")]
+        command = pytest_command(tests + [name for name in write if _suffix(name) == ".py" and is_test(name)])
+    elif language == "node":
+        command = npm_command()
     return Proposal(folder, tuple(write), tuple(read), hidden, tuple(unseen), tuple(name for name in PROGRAMS if name not in programs),
-                    _policy(write, read, hidden, tests), _project(programs, tests))
+                    _policy(write, read, hidden, command), _project(programs, language), language)
 
-def _policy(write, read, hidden, tests):
+def npm_command():
+    # Đúng lệnh này, không thêm đối số nào: `npm` còn cài gói và chạy chương trình khác được.
+    return {"program": "npm", "args": ["test"]}
+
+def pytest_command(tests):
+    return {"program": "pytest", "rest": ["-q", "-x", "-v", *tests]}
+
+def _policy(write, read, hidden, command):
     coder = {"actions": ["msg.send", "fs.read", "fs.write", "fs.delete"], "fs_read": [*write, *read], "fs_write": [*write],
              "needs_approval": ["fs.delete"], "max_tool_calls": 200}
     lead = {"actions": ["msg.send", "task.report", "fs.read"], "fs_read": [*write, *read], "max_tool_calls": 100}
     roles = {"coder": coder, "lead": lead}
-    if tests:
+    if command is not None:
         roles["verifier"] = {"actions": ["msg.send", "fs.read", "shell.run"], "fs_read": [*write, *read],
-                             "shell_allow": [{"program": "pytest", "rest": ["-q", "-x", "-v", *tests]}], "max_tool_calls": 100}
+                             "shell_allow": [command], "max_tool_calls": 100}
     return {"version": 1, "forbidden_paths": [*_FORBIDDEN, *hidden], "roles": roles}
 
-def _project(programs, tests):
+def _project(programs, language):
     lead, coder = _LEAD, _CODER
     if "codex" in programs and "claude" not in programs:
         coder = _LEAD
@@ -239,10 +280,10 @@ def _project(programs, tests):
         lead = _CODER
     team = [("lead_1", "lead", lead), ("coder_1", "coder", coder)]
     limits, rules = _LIMITS, _RULES
-    if tests:
+    if language is not None:
         # Cùng model với Lead: khác model viết mã nếu máy có cả hai chương trình.
         team.append(("verifier_1", "verifier", lead))
-        limits, rules = _TEST_LIMITS, _TEST_RULES
+        limits, rules = _TEST_LIMITS, test_rules(language)
     agents = [{"id": name, "role": role, "kind": kind, "options": {"model": model, "effort": "medium", "max_calls": 60, "timeout_s": 180}}
               for name, role, (kind, model) in team]
     return {"version": 1, "policy": POLICY_FILE, "agents": agents, "new_task": {"to": "lead_1", **limits, "rules": rules}}

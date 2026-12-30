@@ -287,7 +287,7 @@ def test_an_older_project_gets_the_tester(folder, docker, monkeypatch, capsys):
     fresh = init.propose(folder, BOTH)
     assert [agent.agent_id for agent in project.scenario.agents] == ["lead_1", "coder_1", "verifier_1"]
     assert "shell.run" not in policy.roles[Role.CODER].actions and policy.roles[Role.VERIFIER].shell_allow[0].rest == ("-q", "-x", "-v", "tests", "tests/**")
-    assert project.rules == init._TEST_RULES.strip() and project.limits["max_tokens"] == fresh.project["new_task"]["max_tokens"]
+    assert project.rules == init.test_rules("python").strip() and project.limits["max_tokens"] == fresh.project["new_task"]["max_tokens"]
     text = capsys.readouterr().out
     assert "verifier_1" in text and ".harness/backup" in text
     assert backups(folder) == ["harness.policy.yaml", "harness.yaml"]
@@ -369,8 +369,8 @@ def test_an_older_project_is_told_about_the_setup_and_keeps_its_agents(folder, d
     on, agents, note = opened(folder)
     assert not on and agents == PAIR and "harness setup-tests" in note
 
-def test_a_project_without_python_hears_nothing(folder, docker):
-    fill(folder, "a.js")
+def test_a_project_in_another_language_hears_nothing(folder, docker):
+    fill(folder, "a.go")
     init.create(init.propose(folder, BOTH))
     assert opened(folder) == (False, PAIR, "")
 

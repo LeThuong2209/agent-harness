@@ -132,21 +132,27 @@ Logs, drafts and backups live in `.harness/`, which git ignores on its own.
 
 ### Letting agents run your tests
 
-For Python projects, one agent can write the code and another run the tests. With Docker running, type this once in your project:
+For Python and JavaScript projects, one agent can write the code and another run the tests. With Docker running, type this once in your project:
 
 ```bash
 harness setup-tests
 ```
 
-It lists the packages your project asks for in `requirements*.txt` and `pyproject.toml`, asks you, and builds a Docker image with `pytest` and those packages. After that, every task goes like this: the coder writes code and tests, the verifier runs `pytest`, and what fails goes back to the coder, at most twice. `/changes` tells you whether the tests passed on exactly the version you are looking at.
+It lists the packages your project asks for, asks you, and builds a Docker image with them. After that, every task goes like this: the coder writes code and tests, the verifier runs the tests, and what fails goes back to the coder, at most twice. `/changes` tells you whether the tests passed on exactly the version you are looking at.
 
-- The coder cannot run anything, and the verifier cannot change a file.
-- Tests run on a read-only copy, in a container without network, never directly on your computer. The network is used only while the image is built.
+| | Python | JavaScript and TypeScript |
+| --- | --- | --- |
+| Packages from | `requirements*.txt`, `pyproject.toml` | `package.json`, with the versions of `package-lock.json` if you have one |
+| Command | `pytest` | `npm test`: the `test` script of `package.json`, or `node --test` if there is none |
+
+- The coder cannot run anything, and the verifier cannot change a file. Neither can change which packages or which command are used.
+- Tests run on a read-only copy, in a container without network, never directly on your computer. The network is used only while the image is built, and no install script of a package is run.
 - The first test run of a task starts on its own; each later one asks you, because the output of a test may try to steer an agent.
 - Run the command again when your packages change; the harness reminds you. If Docker is off, the session goes on without tests and says so.
 - A project set up by an older version is updated after you agree, and your old files are kept in `.harness/backup`.
+- A project with both languages runs its Python tests if it has a Python configuration file at the top.
 
-What does not work: packages without a ready-made wheel for Linux, packages from anywhere but PyPI, tests that need the network or a database, folders with spaces in their path, and Windows.
+What does not work: packages that must be compiled during installation, packages from anywhere but PyPI and npm, npm workspaces, tests that need a browser such as Playwright, the network or a database, folders with spaces in their path, and Windows.
 
 ## How it keeps you in charge
 

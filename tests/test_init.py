@@ -86,8 +86,8 @@ def test_private_files_are_out_of_reach(folder, path):
 def ids(project):
     return [agent.agent_id for agent in project.scenario.agents]
 
-@pytest.mark.parametrize("names", [["src/a.js"], ["index.html"], ["package.json"], ["src/a.js", "package.json"]])
-def test_without_python_there_is_no_tester(folder, names):
+@pytest.mark.parametrize("names", [["src/a.go"], ["index.html"], ["go.mod"], ["src/a.go", "go.mod"]])
+def test_without_python_or_javascript_there_is_no_tester(folder, names):
     fill(folder, *names)
     project, policy = made(folder)
     assert ids(project) == ["lead_1", "coder_1"] and Role.VERIFIER not in policy.roles and "verifier_1" not in project.rules
@@ -123,6 +123,13 @@ def test_the_rules_give_the_tester_a_command_that_the_policy_allows(folder):
     command = json.loads(re.search(r'\["pytest".*?\]', project.rules)[0])
     assert command_allowed(policy.roles[Role.VERIFIER].shell_allow, *split_command(command))
 
+@pytest.mark.parametrize("language", ["python", "node"])
+def test_only_a_failure_or_a_broken_requirement_costs_another_round(language):
+    # Vòng thật 3.93: một lưu ý ngoài yêu cầu của Verifier tốn thêm 19.000 token.
+    rules = init.test_rules(language)
+    assert "Only a failing test or a broken requirement is a reason for another round" in rules
+    assert "Anything else that verifier_1 notices goes into the report" in rules and "at most two such rounds" in rules
+
 @pytest.mark.parametrize("programs, kind", [(BOTH, "codex-cli"), (("claude",), "claude-cli"), (("codex",), "codex-cli"), ((), "codex-cli")])
 def test_the_tester_is_not_the_model_that_writes_when_there_is_a_choice(folder, programs, kind):
     assert made(folder, programs)[0].scenario.agents[2].kind == kind
@@ -130,7 +137,7 @@ def test_the_tester_is_not_the_model_that_writes_when_there_is_a_choice(folder, 
 def test_the_proposal_names_the_tester_and_how_to_turn_it_on(folder):
     text = init.describe(init.propose(folder, BOTH))
     assert "verifier_1 (verifier): codex-cli" in text and "harness setup-tests" in text
-    fill(folder, "a.js")
+    fill(folder, "a.go")
     assert "setup-tests" not in init.describe(init.propose(folder, BOTH))
 
 # ---------- thứ harness không nhận ----------
@@ -205,7 +212,7 @@ def test_a_symlink_at_the_root_is_never_followed(folder, tmp_path):
 @pytest.mark.parametrize("programs, kinds", [(BOTH, ["codex-cli", "claude-cli"]), (("claude",), ["claude-cli", "claude-cli"]), (("codex",), ["codex-cli", "codex-cli"]),
                                              ((), ["codex-cli", "claude-cli"])])
 def test_the_agents_use_the_programs_on_this_machine(folder, programs, kinds):
-    fill(folder, "src/a.js")
+    fill(folder, "src/a.go")
     project = made(folder, programs)[0]
     assert [agent.kind for agent in project.scenario.agents] == kinds and project.to == "lead_1"
 

@@ -490,7 +490,7 @@ def test_words(runs):
     last = runs[-1]
     if last.error is not None or last.exit_code is None:
         return "tests could not run"
-    # `pytest` thoát 5 khi không tìm thấy test nào.
+    # `pytest` thoát 5 khi không tìm thấy test nào; script chạy test JavaScript của harness cũng vậy.
     return {0: "tests passed", 5: "no tests were found"}.get(last.exit_code, "tests FAILED")
 
 def _path(path):
