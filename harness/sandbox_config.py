@@ -1,7 +1,7 @@
 """Nạp cấu hình sandbox của chủ dự án (Giai đoạn 3, bước D3).
 
 File `sandbox.yaml` nằm **cạnh file policy** và do chủ dự án viết: `image` (ghim digest hoặc id), `programs` (tên -> đường
-dẫn tuyệt đối trong container), `docker` (tùy chọn, đường dẫn tuyệt đối của chương trình `docker` trên máy) và `dependencies`
+dẫn tuyệt đối trong container), `docker` (tùy chọn, đường dẫn tuyệt đối; phải đúng là chương trình `docker` của máy) và `dependencies`
 (tùy chọn, dấu của danh sách thư viện lúc `harness setup-tests` dựng image). Thư mục chứa
 nó phải ngoài tầm với của agent: ngoài workspace, hoặc (sau khi giải symlink) trong vùng `forbidden_paths` của policy, và
 **chính hai file** (policy và `sandbox.yaml`) phải khớp một mẫu vùng cấm. Mọi lỗi là `SandboxError("bad_config")` với câu cố
@@ -9,6 +9,7 @@ nó phải ngoài tầm với của agent: ngoài workspace, hoặc (sau khi gi�
 """
 
 import os
+import shutil
 import stat
 import yaml
 from harness.normalize import in_zone
@@ -92,6 +93,13 @@ def _check_socket(host, root, forbidden):
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
         _fail("the docker socket must be a socket that belongs to the user")
 
+def find_docker(root):
+    """Chương trình `docker` của máy, theo `PATH`; None nếu không có, hoặc nếu `PATH` dẫn vào chính dự án `root`."""
+    found = shutil.which("docker")
+    if found is None or not os.path.isabs(found) or _relative_to(os.path.realpath(found), root) is not None:
+        return None
+    return found
+
 def _parse(text):
     try:
         data = yaml.load(text, Loader=_StrictLoader)
@@ -129,6 +137,12 @@ def _load(policy_path, workspace, forbidden):
         _fail("docker must be an absolute path")
     if not _out_of_reach(os.path.realpath(docker), root, forbidden):
         _fail("the docker program must be out of the agents' reach")
+    if docker != DEFAULT_DOCKER:
+        # Tệp này có thể đi cùng một dự án tải về, nên nó không được chọn chương trình nào sẽ chạy trên máy.
+        found = find_docker(root)
+        if found is None or os.path.realpath(found) != os.path.realpath(docker):
+            _fail("the docker program is not the one of this computer")
+        docker = found
     host = data.get("docker_host")
     if "docker_host" in data:
         _check_socket(host, root, forbidden)

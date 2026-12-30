@@ -25,6 +25,7 @@ def case(tmp_path, monkeypatch):
     policy = tmp_path / "default.yaml"
     policy.write_bytes((ROOT / "policy/default.yaml").read_bytes())
     fake = FakeDocker(tmp_path / "bin")
+    monkeypatch.setenv("PATH", f"{fake.dir}{os.pathsep}{os.environ['PATH']}")
     config = tmp_path / "sandbox.yaml"
     config.write_text(f"image: sha256:{'c' * 64}\nprograms: {{pytest: /usr/local/bin/pytest}}\n"
                       f"docker: {fake.path}\ndocker_host: {HOST}\n", encoding="utf-8")

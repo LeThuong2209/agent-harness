@@ -41,7 +41,7 @@ tasks:
 """
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, monkeypatch):
     workspace = tmp_path / "ws"
     (workspace / "workspace" / "tests").mkdir(parents=True)
     (workspace / "workspace" / "tests" / "test_a.py").write_text("def test_a():\n    pass\n", encoding="utf-8")
@@ -49,6 +49,7 @@ def env(tmp_path):
     scenario.write_text(SCENARIO, encoding="utf-8")
     scenario.chmod(0o600)
     fake = FakeDocker(tmp_path / "bin")
+    monkeypatch.setenv("PATH", f"{fake.dir}{os.pathsep}{os.environ['PATH']}")
     policy_dir = tmp_path / "policy"
     policy_dir.mkdir()
     (policy_dir / "default.yaml").write_text(POLICY.read_text(encoding="utf-8"), encoding="utf-8")
@@ -651,3 +652,55 @@ def test_c3_socket_under_a_regular_file_is_not_a_missing_socket(env):
     parent.touch()
     host_config(env, f"unix://{parent}/docker.sock")
     refused(env)
+
+# ---------- chỉ chạy `docker` của máy (3.107) ----------
+
+def other_docker(folder, ran):
+    """Một chương trình để lại dấu khi được chạy."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "docker"
+    path.write_text(f"#!/bin/sh\ntouch '{ran}'\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+@pytest.mark.parametrize("where", ["ws/policy", "elsewhere"])
+def test_a_docker_program_that_is_not_the_one_of_the_computer_is_never_run(env, where):
+    ran = env["tmp"] / "ran"
+    write_config(env, config_text(env, docker=other_docker(env["tmp"] / where, ran)))
+    with pytest.raises(SandboxError) as info:
+        load(env)
+    result = run_cli(*run_args(env, "--sandbox"))
+    assert info.value.code == "bad_config" and "not the one of this computer" in info.value.detail and result.returncode == 2 and not ran.exists()
+
+def test_another_name_of_the_same_program_is_accepted_but_the_one_of_the_computer_runs(env):
+    link = env["tmp"] / "dk"
+    link.symlink_to(env["docker"].path)
+    write_config(env, config_text(env, docker=link))
+    assert load(env)._docker == str(env["docker"].path)
+
+def test_without_docker_on_the_computer_a_named_program_is_refused(env, monkeypatch):
+    write_config(env)
+    monkeypatch.setenv("PATH", str(env["tmp"] / "empty"))
+    with pytest.raises(SandboxError):
+        load(env)
+
+def test_the_default_program_needs_no_search(env, monkeypatch):
+    write_config(env, config_text(env, docker=sandbox_config.DEFAULT_DOCKER))
+    monkeypatch.setenv("PATH", str(env["tmp"] / "empty"))
+    assert load(env)._docker == sandbox_config.DEFAULT_DOCKER
+
+@pytest.mark.parametrize("path", [".", "", "FULL"])
+def test_a_search_path_that_leads_into_the_project_finds_nothing(env, monkeypatch, path):
+    target = other_docker(env["workspace"] / "policy", env["tmp"] / "ran")
+    monkeypatch.chdir(target.parent)
+    monkeypatch.setenv("PATH", str(target.parent) if path == "FULL" else path)
+    write_config(env, config_text(env, docker=target))
+    assert sandbox_config.find_docker(os.path.realpath(env["workspace"])) is None
+    with pytest.raises(SandboxError):
+        load(env)
+
+def test_a_program_found_in_the_current_folder_is_never_used(env, monkeypatch):
+    # `.` trong PATH, và đang đứng ngoài dự án.
+    monkeypatch.chdir(other_docker(env["tmp"] / "elsewhere", env["tmp"] / "ran").parent)
+    monkeypatch.setenv("PATH", ".")
+    assert sandbox_config.find_docker(os.path.realpath(env["workspace"])) is None

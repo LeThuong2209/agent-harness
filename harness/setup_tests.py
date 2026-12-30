@@ -12,7 +12,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -28,7 +27,7 @@ from harness.project import FILE, check_exposure, load_project, shares_policy
 from harness.review import is_test
 from harness.roles import Role
 from harness.sandbox import _IMAGE, _INPUT_PATH, SandboxError, check_docker_host
-from harness.sandbox_config import CONFIG_NAME, _out_of_reach, _parse, _read_config, load_sandbox
+from harness.sandbox_config import CONFIG_NAME, _out_of_reach, _parse, _read_config, find_docker, load_sandbox
 from harness.text import MAX_SHOW, sanitize
 
 DEFAULT_HOST = "unix:///var/run/docker.sock"
@@ -297,12 +296,11 @@ def _ask_docker(docker, *args):
         return None
     return done.stdout.strip() if done.returncode == 0 else None
 
-def _find_docker():
+def _find_docker(folder):
     """(chương trình, địa chỉ socket). Chỉ nhận Docker trên chính máy này."""
-    docker = shutil.which("docker")
+    docker = find_docker(os.path.realpath(folder))
     if docker is None:
         raise ScenarioError("docker_missing", "running tests needs Docker, and its docker command was not found")
-    docker = os.path.abspath(docker)
     host = os.environ.get("DOCKER_HOST") or _ask_docker(docker, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
     try:
         check_docker_host(host or "")
@@ -490,7 +488,7 @@ def run(folder, ask):
         language = test_language(folder, policy)
         recipe, mark = _RECIPES[language](folder), fingerprint(folder, language)
         change = _upgrade(folder, project, language)
-        docker, host = _find_docker()
+        docker, host = _find_docker(folder)
         print(_describe(recipe, change.notes), flush=True)
         if not ask("Build the image now? [y/N] "):
             print("nothing was changed")

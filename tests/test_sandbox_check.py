@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import pytest
 from fake_docker import FakeDocker
 from tools import sandbox_check as tool
@@ -11,8 +12,9 @@ def identity(name):
     return hashlib.sha256(name.encode()).hexdigest()
 
 @pytest.fixture
-def fake(tmp_path):
+def fake(tmp_path, monkeypatch):
     fake = FakeDocker(tmp_path / "bin")
+    monkeypatch.setenv("PATH", f"{fake.dir}{os.pathsep}{os.environ['PATH']}")
     fake.configure(user="65534:65534")
     return fake
 

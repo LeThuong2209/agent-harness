@@ -548,7 +548,7 @@ def main(argv):
     parser.add_argument("--image", required=True)
     parser.add_argument("--docker-host", required=True)
     parser.add_argument("--root", required=True)
-    parser.add_argument("--docker", default="/usr/local/bin/docker")
+    parser.add_argument("--docker", default="/usr/local/bin/docker", help="the group recover needs another program to be the first docker on PATH")
     parser.add_argument("groups", nargs="*")
     options = parser.parse_args(argv)
     if not set(options.groups) <= set(GROUPS):

@@ -85,12 +85,13 @@ def test_a_wrong_use_of_the_flag_shows_the_usage(env, extra):
     assert result.returncode == 2 and "[--draft | --no-draft]" in result.stderr
     assert not env["log"].exists() and (env["workspace"] / FILE).read_text() == "original"
 
-def test_the_sandbox_gets_the_draft_when_both_flags_are_used(env):
+def test_the_sandbox_gets_the_draft_when_both_flags_are_used(env, monkeypatch):
     folder = env["tmp"] / "policy"
     folder.mkdir()
     policy = folder / "default.yaml"
     policy.write_text(POLICY.read_text(encoding="utf-8"), encoding="utf-8")
     fake = FakeDocker(env["tmp"] / "bin")
+    monkeypatch.setenv("PATH", f"{fake.dir}{os.pathsep}{os.environ['PATH']}")
     config = folder / "sandbox.yaml"
     config.write_text(f"image: sha256:{'c' * 64}\nprograms: {{pytest: /usr/local/bin/pytest}}\ndocker: {fake.path}\n", encoding="utf-8")
     config.chmod(0o600)

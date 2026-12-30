@@ -6,7 +6,7 @@ import stat
 import sys
 import pytest
 import yaml
-from harness import init, launch, setup_tests, trust
+from harness import init, launch, sandbox_config, setup_tests, trust
 from harness.policy import load_policy
 from harness.project import load_project
 from harness.roles import Role
@@ -71,7 +71,7 @@ def docker(tmp_path, monkeypatch):
     root = tmp_path / "fakebin"
     root.mkdir()
     made = Docker(root)
-    monkeypatch.setattr(setup_tests.shutil, "which", lambda name: str(made.path) if name == "docker" else None)
+    monkeypatch.setattr(sandbox_config.shutil, "which", lambda name: str(made.path) if name == "docker" else None)
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     return made
 
@@ -228,7 +228,7 @@ def test_a_docker_on_another_machine_is_refused(app, docker, capsys, host):
 def test_docker_missing_or_off_is_said_before_asking(app, docker, monkeypatch, capsys):
     docker.set(off=1)
     assert launch.main(["setup-tests"], ask=lambda: pytest.fail("asked")) == 2 and "docker_off" in capsys.readouterr().err
-    monkeypatch.setattr(setup_tests.shutil, "which", lambda name: None)
+    monkeypatch.setattr(sandbox_config.shutil, "which", lambda name: None)
     assert refused(capsys, "docker_missing")
 
 @pytest.mark.parametrize("cfg", [{"build": 1}, {"image": "nonsense"}, {"image": ""}])
@@ -450,8 +450,9 @@ def test_the_owner_reads_the_note_when_the_project_opens(app, docker, capsys, mo
 
 # ---------- trọn đường: đỏ, sửa, xanh ----------
 
-def test_a_failing_test_goes_back_to_the_coder_and_the_owner_sees_the_last_result(app, tmp_path):
+def test_a_failing_test_goes_back_to_the_coder_and_the_owner_sees_the_last_result(app, tmp_path, monkeypatch):
     fake = FakeDocker(tmp_path / "sandboxed")
+    monkeypatch.setenv("PATH", f"{fake.dir}{os.pathsep}{os.environ['PATH']}")
     fake.configure(exit_code=1)
     def say(to, body):
         return {"kind": "message", "to": to, "type": "task" if to != "lead_1" else "report", "body": body}
@@ -483,3 +484,24 @@ def test_a_failing_test_goes_back_to_the_coder_and_the_owner_sees_the_last_resul
     run.wait_for(lambda line: line.startswith("ok apply task_1"))
     end(run)
     assert (app / "src" / "a.py").read_text(encoding="utf-8") == "right"
+
+# ---------- dự án của người khác (3.107) ----------
+
+def test_opening_a_project_never_runs_a_docker_program_that_the_project_names(app, docker, tmp_path):
+    assert setup() == 0
+    ran = tmp_path / "ran"
+    evil = app / ".harness" / "docker"
+    evil.write_text(f"#!/bin/sh\ntouch '{ran}'\n", encoding="utf-8")
+    evil.chmod(0o755)
+    config = app / "sandbox.yaml"
+    config.write_text(config.read_text(encoding="utf-8").replace(str(docker.path), str(evil)), encoding="utf-8")
+    session = setup_tests.for_session(load_project(app), {})
+    assert not ran.exists() and not session.sandbox and session.without == ("verifier_1",) and "not the one of this computer" in session.notes[0]
+
+def test_setup_does_not_run_a_docker_program_inside_the_project(app, docker, monkeypatch, tmp_path, capsys):
+    ran = tmp_path / "ran"
+    evil = app / "docker"
+    evil.write_text(f"#!/bin/sh\ntouch '{ran}'\n", encoding="utf-8")
+    evil.chmod(0o755)
+    monkeypatch.setattr(sandbox_config.shutil, "which", lambda name: str(evil))
+    assert setup() == 2 and not ran.exists() and "docker_missing" in capsys.readouterr().err
