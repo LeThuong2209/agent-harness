@@ -102,7 +102,7 @@ def test_two_agents_on_one_model_are_added_in_the_sum():
 def test_the_limits_pane_shows_the_models_of_the_first_task_only():
     gateway = FakeGateway()
     made = TuiConsole(Bus(), gateway, FakeLog(), pair(), post=lambda *event: None)
-    assert made._limits() == ["task_2  running", "  1 calls · 7 tokens", "  m1  7", "task_1  running", "  3/14 calls · 1,800/50k tokens"]
+    assert made._limits() == ["task_2  working", "  1 calls · 7 tokens", "  m1  7", "task_1  working", "  3/14 calls · 1,800/50k tokens"]
 
 def test_the_limits_pane_says_when_one_agent_only_has_an_estimate():
     adapters = {"coder_1": llm((10, 1)), "lead_1": llm((None, 5), agent_id="lead_1")}
@@ -137,14 +137,14 @@ def test_a_terminal_goes_from_the_whole_to_the_details():
 THIS SESSION   1,807 tokens   4 calls   2 tasks
 
 BY TASK
-task_2   running
+task_2   working
   tokens  7   no limit
   calls   1   no limit
 
   AGENT     CALLS   IN   OUT   TOTAL   SHARE
   coder_1       1    5     2       7    100%
 
-task_1   running
+task_1   working
   tokens  ░░░░░░░░░░░░░░░░░░░░    3%   1,800 of 50,000   48,200 left
   calls   ████░░░░░░░░░░░░░░░░   21%   3 of 14           11 left
 
@@ -205,7 +205,7 @@ def test_the_newest_task_is_first_even_after_the_ninth():
 def test_the_state_of_a_task_is_next_to_its_name():
     bus = Tasks(("task_1", 1, None, 1, None))
     bus.task_state = lambda task_id: "awaiting_merge"
-    assert "task_1   awaiting_merge" in shown(bus)
+    assert "task_1   finished, no changes" in shown(bus)
 
 def test_the_agent_that_used_most_is_first():
     adapters = {"coder_1": llm((1, 1)), "lead_1": llm((50, 1), agent_id="lead_1", model="m2")}

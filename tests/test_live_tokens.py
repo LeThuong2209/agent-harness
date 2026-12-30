@@ -234,8 +234,8 @@ def test_the_limits_pane_moves_while_a_model_answers():
     _, events = screen(coder_1=coder)
     call(coder)
     assert limits(events)[1:] == [
-        ["task_2  running", "  1 calls · 7 tokens", "task_1  running", "  3/14 calls · ~14k/50k tokens", "  m1  ~12.3k ▲"],
-        ["task_2  running", "  1 calls · 7 tokens", "task_1  running", "  3/14 calls · ~14k/50k tokens", "  m1  ~12.9k ▲"],
+        ["task_2  working", "  1 calls · 7 tokens", "task_1  working", "  3/14 calls · ~14k/50k tokens", "  m1  ~12.3k ▲"],
+        ["task_2  working", "  1 calls · 7 tokens", "task_1  working", "  3/14 calls · ~14k/50k tokens", "  m1  ~12.9k ▲"],
     ]
 
 def test_both_models_of_a_task_are_shown_and_the_working_one_is_marked():
@@ -244,7 +244,7 @@ def test_both_models_of_a_task_are_shown_and_the_working_one_is_marked():
     coder = Streaming([(500, 0, 1)], agent_id="coder_1")
     _, events = screen(coder_1=coder, lead_1=lead)
     call(coder, "task_2")
-    assert limits(events)[-1][:4] == ["task_2  running", "  1 calls · ~507 tokens", "  m1         ~500 ▲", "  model-two  9,400"]
+    assert limits(events)[-1][:4] == ["task_2  working", "  1 calls · ~507 tokens", "  m1         ~500 ▲", "  model-two  9,400"]
 
 def test_the_tokens_of_earlier_calls_are_kept_under_the_live_ones():
     coder = Streaming([(500, 0, 1)], [Completion(REPLY, 100, 50), Completion(REPLY, 1, 1)], agent_id="coder_1")
@@ -258,7 +258,7 @@ def test_agents_with_the_same_model_share_one_line():
     for adapter in adapters.values():
         call(adapter, "task_2")
     made, _ = screen(**adapters)
-    assert made._limits()[2:4] == ["  m1  300", "task_1  running"]
+    assert made._limits()[2:4] == ["  m1  300", "task_1  working"]
 
 def test_one_estimate_marks_the_whole_line_of_its_model():
     made, _ = screen()

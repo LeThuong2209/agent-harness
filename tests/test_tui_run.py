@@ -116,7 +116,7 @@ def test_only_the_words_of_the_owner_are_shown_for_a_new_task():
     made._own = "make it blue"
     made._bus.history = (said("make it blue\n\nFiles of the project\n- a", from_="human", to="lead_1"),)
     made._step()
-    assert named(events, "message")[0][-1] == ["▌ make it blue"] and ("chat", "note: 3 more lines were sent with this message", None) in events
+    assert named(events, "message")[0][-1] == ["▌ make it blue"] and ("chat", "note: the harness added 3 lines: file names and working rules", None) in events
 
 @pytest.mark.parametrize("from_, count", [("human", 8), ("lead_1", 100)])
 def test_short_requests_and_the_words_of_agents_are_never_cut(from_, count):
@@ -185,7 +185,7 @@ def test_the_limits_show_calls_and_tokens():
     made, events = console()
     made._step()
     (lines,), = named(events, "limits")
-    assert lines == ["task_2  running", "  1 calls · 5 tokens", "task_1  running", "  7/14 calls · 32k/50k tokens"]
+    assert lines == ["task_2  working", "  1 calls · 5 tokens", "task_1  working", "  7/14 calls · 32k/50k tokens"]
 
 @pytest.mark.parametrize("used, limit, said", [(0, None, "0 tokens"), (9999, 10000, "9,999/10k tokens"), (49_999, 50_000, "49k/50k tokens"), (51_240, 50_000, "51k/50k tokens"),
                                                (1_234_567, 2_000_000, "1,234k/2,000k tokens")])
@@ -200,7 +200,7 @@ def test_the_limits_mark_an_estimate():
     made, events = console()
     made._used = lambda: [("task_1", "m", 1, 1, 5, 5, True), ("task_2", "m", 1, 1, 5, 5, False)]
     made._step()
-    assert named(events, "limits")[0][0] == ["task_2  running", "  1 calls · 5 tokens", "  m  10", "task_1  running", "  7/14 calls · ~32k/50k tokens"]
+    assert named(events, "limits")[0][0] == ["task_2  working", "  1 calls · 5 tokens", "  m  10", "task_1  working", "  7/14 calls · ~32k/50k tokens"]
 
 def test_the_tasks_that_need_the_owner_or_still_work_come_first():
     states = {"task_1": "running", "task_2": "awaiting_merge", "task_3": "paused_time", "task_4": "done", "task_5": "waiting_approval", "task_6": "killed", "task_7": "awaiting_merge"}
@@ -659,7 +659,7 @@ def test_a_conversation_without_any_command(env, terminal):
     window.wait("Permission · act_001", "fs.delete", "workspace/src/old.py")
     time.sleep(0.8)
     window.type("1\r")
-    window.wait("ok approve act_001 status=executed", "▌ old-is-gone", "task_1  awaiting_merge")
+    window.wait("ok approve act_001 status=executed", "▌ old-is-gone", "task_1  ready for you to read")
     window.type("/quit\r")
     assert window.close() == 0 and (env["workspace"] / "workspace/src/old.py").exists()
 
@@ -764,7 +764,7 @@ def test_a_draft_left_behind_goes_on_in_the_panes(env, terminal):
     assert first.close() == 0
     env["log"] = env["tmp"] / "second.log"
     window = terminal(env, "--resume", "task_1")
-    window.wait("note: resumed task_1, 1 file(s) changed", "next: /changes task_1, or /say <agent> task_1 <text>", "task_1  awaiting_merge", "0 calls", "task_1 is ready · /changes task_1")
+    window.wait("note: resumed task_1, 1 file(s) changed", "next: /changes task_1, or /say <agent> task_1 <text>", "task_1  ready for you to read", "0 calls", "task_1 is ready · /changes task_1")
     window.type("/changes task_1\r")
     window.wait("to apply: /apply task_1")
     window.type("/apply task_1\r")

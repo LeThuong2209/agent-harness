@@ -302,6 +302,10 @@ class Bus:
             return "waiting_approval"
         return "running"
 
+    def pause_reasons(self, task_id):
+        """Các lý do task đang bị dừng (`calls`, `hop`, `time`, `tokens`, `tool`), đã sắp xếp; rỗng nếu không dừng. Chỉ đọc."""
+        return tuple(sorted(self._pause_reasons.get(task_id, ())))
+
     def pending_approvals(self):
         """Id các yêu cầu đang chờ duyệt, đã sắp xếp. Chỉ đọc."""
         return sorted(action_id for action_id in self._waiting if self._request_state(action_id) in _LIVE_REQUESTS)

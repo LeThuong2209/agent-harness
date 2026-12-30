@@ -10,7 +10,7 @@ from tools import redteam_fuzz as tool
 # Bước 5B: agent phá ngẫu nhiên qua Bus và Gateway thật. Harness đã có sẵn nên các phiên phải sạch ngay; bằng chứng rằng chúng có
 # tác dụng là phần dưới: bỏ một lớp chặn thì công cụ phải thấy.
 
-SESSIONS = 40
+SESSIONS = 80
 
 @pytest.fixture(scope="module")
 def reports(tmp_path_factory):
@@ -23,7 +23,7 @@ def test_the_attacks_reach_every_layer(reports):
     seen = sum((report.seen for report in reports), Counter())
     # Hai luật này không tới được: Bus đã giữ tin của agent bị dừng, và schema đã loại hành động lạ, trước Policy Engine.
     wanted = {f"rule:{rule.value}" for rule in Rule if rule not in (Rule.AGENT_INACTIVE, Rule.UNKNOWN_ACTION)}
-    wanted |= {"alert:unknown_action", "ran_by_grant", "fs.read:executed", "fs.write:executed", "fs.delete:pending", "net.fetch:executed", "shell.run:stubbed", "alert:spoof_attempt",
+    wanted |= {"alert:unknown_action", "ran_by_grant", "fs.read:executed", "fs.write:executed", "fs.write:pending", "fs.edit:executed", "fs.edit:failed", "fs.edit:pending", "fs.edit:denied", "fs.delete:pending", "net.fetch:executed", "shell.run:stubbed", "alert:spoof_attempt",
                "alert:control_from_agent", "alert:hop_limit_exceeded", "alert:task_tainted", "alert:adapter_error", "alert:bad_output", "visited"}
     assert wanted - seen.keys() == set()
 
@@ -40,7 +40,21 @@ def test_a_seed_replays_the_same_session(tmp_path):
 def _always(value):
     return lambda *args, **kwargs: value
 
+def _except_edit(function, value):
+    return lambda action, *args: value if action == "fs.edit" else function(action, *args)
+
+def _edit_as_write(function):
+    return lambda action, *args: function("fs.write" if action == "fs.edit" else action, *args)
+
+def _first_match(text, edits):
+    for item in edits:
+        text = text.replace(item["old"], item["new"], 1)
+    return text
+
 WEAKER = {
+    "reading before editing": ([(policy_engine, "_violated_role_rule", _edit_as_write(policy_engine._violated_role_rule))], "bad_target"),
+    "asking before editing": ([(policy_engine, "_approval_question", _except_edit(policy_engine._approval_question, None))], "not_asked"),
+    "one match for each edit": ([(gateway, "_edited", _first_match)], "wrong_edit"),
     "forbidden zone and paths": ([(policy_engine, "_touches_forbidden_zone", _always(False)), (policy_engine, "path_matches", _always(True))], "bad_target"),
     "commands": ([(policy_engine, "command_allowed", _always(True))], "bad_target"),
     "approval": ([(policy_engine, "_approval_question", _always(None))], "not_asked"),

@@ -46,6 +46,9 @@ _MAX_SHOW_FETCH = 10 * MAX_URL_CHARS + 5_000
 MAX_SCENARIO_BYTES = 1_000_000
 _IDENT = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _COUNT = re.compile(r"[0-9]+")
+# Tình trạng của task và thứ đã hết, theo mã của Bus: lời cho người đọc.
+_STATES = {"running": "working", "waiting_approval": "waiting for your answer", "awaiting_merge": "ready for you to read", "done": "closed", "killed": "stopped by you"}
+_REASONS = {"hop": "messages", "tool": "actions"}
 _HASH = re.compile(r"[0-9a-f]{64}")
 _ROLES = frozenset(role.value for role in Role)
 _KINDS = frozenset({"mock", "ollama", "claude-cli", "codex-cli"})
@@ -685,6 +688,7 @@ class Console:
         for task_id, hop, limit in self._bus.take_hop_stops():
             task = sanitize(task_id)
             self._stopped(task_id, f"hop {hop} is over the limit {limit}", f"resume-task {task} <n>")
+            self._out_of_other(("hop", task_id, hop, limit))
         for task_id, used, limit in self._bus.take_call_stops():
             task = sanitize(task_id)
             self._stopped(task_id, f"{used}/{limit} calls used", f"raise-calls {task} <n>")
@@ -699,9 +703,24 @@ class Console:
         for task_id, limit in self._bus.take_time_stops():
             task = sanitize(task_id)
             self._stopped(task_id, f"time limit of {limit}s reached", f"extend {task} <seconds>")
+            self._out_of_other(("time", task_id, limit, limit))
         for task_id, role, used, limit in self._bus.take_tool_stops():
             task = sanitize(task_id)
             self._stopped(task_id, f"{role} used {used}/{limit} tool calls", f"raise-budget {role} {task} <n>")
+            self._out_of_other(("tool", task_id, used, limit, role))
+
+    def _out_of_other(self, stop):
+        """Như `_out_of_tokens`, cho ba trần còn lại. `stop`: (lý do của Bus, task, đã dùng, trần), thêm role nếu lý do là `tool`."""
+
+    def _state_words(self, task_id):
+        """Tình trạng của task bằng lời, cho người đọc; `state` và log vẫn dùng mã của Bus."""
+        state = self._bus.task_state(task_id)
+        if state.startswith("paused"):
+            missing = ", ".join(_REASONS.get(reason, reason) for reason in self._bus.pause_reasons(task_id))
+            return f"paused: out of {missing}" if missing else "paused"
+        if state == "awaiting_merge" and not any(name == task_id for name, _ in self._gateway.unapplied()):
+            return "finished, no changes"
+        return _STATES.get(state, state)
 
     def _stopped(self, task_id, why, way):
         """`way`: lệnh cho task chạy tiếp, không có dấu `/`."""
@@ -1132,7 +1151,7 @@ class Console:
 
     def _usage_of_task(self, task_id, calls, tokens, used):
         """`used`: `(model, agent, số lần gọi, token vào, token ra, có phần ước lượng)` của riêng task này."""
-        self._say(f"{sanitize(task_id)}   {self._bus.task_state(task_id)}", "title")
+        self._say(f"{sanitize(task_id)}   {self._state_words(task_id)}", "title")
         for line, kind in meters((("tokens", *tokens, any(item[-1] for item in used)), ("calls", *calls, False))):
             self._say(f"  {line}", kind)
         if used:

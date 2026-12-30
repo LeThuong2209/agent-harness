@@ -19,7 +19,7 @@ import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
-from harness.bus import HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_TOKENS
+from harness.bus import HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_SECONDS, MAX_TASK_TOKENS
 from harness.console import DEFAULT_TOKENS, MAX_GOAL, ON_DRAFT, SHORT, Console, ConsoleError, line_limit, parse_command, render_args, test_words
 from harness.gateway import Status
 from harness.review import quoted
@@ -318,6 +318,9 @@ _ASK_GUARD = 0.5
 _MAX_DIGITS = 12
 # Lựa chọn đầu tiên khi hết số lần gọi.
 _DEFAULT_CALLS = 10
+# Như trên cho ba trần còn lại. Bus không đặt mức cao nhất cho hai loại sau, nên chỉ chặn số gõ nhầm.
+_DEFAULT_MINUTES, _DEFAULT_HOPS, _DEFAULT_ACTIONS = 10, 10, 50
+_MAX_MORE_HOPS, _MAX_MORE_ACTIONS = 100, 1000
 # Một yêu cầu xin phép dài hơn chừng này hàng thì không cho phép được ngay trong cửa sổ.
 _MAX_ASKED = 8
 # Trong khoảng bỏ qua, các phím này không phải là đang gõ lệnh; chuỗi rỗng là phím không có tên, như khi đổi cỡ cửa sổ.
@@ -388,6 +391,7 @@ def _option(at, text, chosen):
 class Ask(Question):
     """Câu hỏi khi một task hết token. Do harness viết, không có chữ nào của agent. `stop`: (task, đã dùng, trần, số lần gọi)."""
     _WORD, _COMMAND, _STEP = "token", "raise-tokens", DEFAULT_TOKENS
+    _TITLE = None
 
     def __init__(self, stop):
         self.stop = stop
@@ -432,6 +436,9 @@ class Ask(Question):
     def _room(self):
         return MAX_TASK_TOKENS - self._used
 
+    def _what(self, after):
+        return f"Used {self._used:,}/{self._limit:,} {self._WORD}s{after}."
+
     def _type(self, key):
         self._error = False
         if key == "esc":
@@ -450,7 +457,7 @@ class Ask(Question):
     def view(self):
         """(tiêu đề, các dòng `(chữ, mã màu)`, con trỏ `(hàng, ô)` hoặc None)."""
         after = f" after {_count(self._calls, 'call')}" if self._calls else ""
-        lines = [(f"Used {self._used:,}/{self._limit:,} {self._WORD}s{after}.", None), ("The task is paused; nothing is lost.", None), ("", None)]
+        lines = [(self._what(after), None), ("The task is paused; nothing is lost.", None), ("", None)]
         cursor = None
         if self._digits is None:
             # Đủ số lần gọi để dùng hết phần thêm, nếu mỗi lần tốn như trung bình tới giờ; lần cuối được phép vượt.
@@ -466,7 +473,7 @@ class Ask(Question):
             cursor = len(lines) + 1, cells(typed)
             lines += [(f"How many more {self._WORD}s?", None), (typed, _BOLD), (f"Enter a number from 1 to {self._room():,}." if self._error else "", _YELLOW)]
             note, keys = "", "Enter confirm · Esc back · Ctrl-C quit"
-        return f"Out of {self._WORD}s · {self.task}", [*lines, (note, _YELLOW), (keys, _DIM)], cursor
+        return f"Out of {self._TITLE or self._WORD + 's'} · {self.task}", [*lines, (note, _YELLOW), (keys, _DIM)], cursor
 
 class AskCalls(Ask):
     """Câu hỏi khi một task hết số lần gọi. `stop`: (task, đã gọi, trần)."""
@@ -477,6 +484,55 @@ class AskCalls(Ask):
 
     def _room(self):
         return MAX_TASK_CALLS - self._limit
+
+class AskOther(Ask):
+    """Phần chung của ba trần còn lại. `stop`: xem `Console._out_of_other`."""
+    def __init__(self, stop):
+        super().__init__(stop[1:4])
+        self.stop = stop
+
+    def later(self):
+        count = self._default()
+        return f"next: {self.task} is paused; {MARK}{self.command(count)} adds {_count(count, self._WORD)}"
+
+class AskTime(AskOther):
+    _WORD, _COMMAND, _STEP, _TITLE = "minute", "extend", _DEFAULT_MINUTES, "time"
+
+    def command(self, answer):
+        return super().command(answer * 60)
+
+    def _room(self):
+        return (MAX_TASK_SECONDS - self._limit) // 60
+
+    def _what(self, after):
+        return f"Used all {_count(self._limit, 'second') if self._limit % 60 else _count(self._limit // 60, 'minute')}."
+
+class AskHops(AskOther):
+    _WORD, _COMMAND, _STEP = "message", "resume-task", _DEFAULT_HOPS
+
+    def _room(self):
+        return _MAX_MORE_HOPS
+
+    def _what(self, after):
+        return f"Messages in a row: {self._used:,}, the limit is {self._limit:,}."
+
+class AskActions(AskOther):
+    _WORD, _STEP = "action", _DEFAULT_ACTIONS
+
+    def __init__(self, stop):
+        super().__init__(stop)
+        self._role = stop[4]
+
+    def command(self, answer):
+        return f"raise-budget {self._role} {self.task} {answer}"
+
+    def _room(self):
+        return _MAX_MORE_ACTIONS
+
+    def _what(self, after):
+        return f"{self._role} used {self._used:,}/{self._limit:,} actions."
+
+_OTHER = {"time": AskTime, "hop": AskHops, "tool": AskActions}
 
 def _span(row, start, stop):
     """Phần từ ô `start` tới trước ô `stop` của một hàng `(chữ, mã màu)`. Chữ rộng hai ô bị cắt đôi thì thay bằng khoảng trắng."""
@@ -549,6 +605,7 @@ class Screen:
         # Các task đang dừng vì hết token, câu hỏi đang mở (có thể bị ẩn khi cửa sổ quá nhỏ) và các lần dừng đã trả lời.
         self._stops = []
         self._call_stops = []
+        self._limit_stops = []
         # Các yêu cầu chờ duyệt, để hỏi trong cửa sổ: xem `Permission.stop`.
         self._requests = []
         # `(agent nhận lời thường, task đang trò chuyện hoặc chuỗi rỗng)`; `None` là phiên không có dự án.
@@ -592,9 +649,9 @@ class Screen:
             self._drafts = args[0]
         elif name == "talk":
             self._talk = args[0]
-        elif name in ("stops", "call_stops", "asks"):
-            setattr(self, {"stops": "_stops", "call_stops": "_call_stops", "asks": "_requests"}[name], args[0])
-            if self._ask is not None and self._ask.stop not in (*self._requests, *self._call_stops, *self._stops):
+        elif name in ("stops", "call_stops", "limit_stops", "asks"):
+            setattr(self, {"stops": "_stops", "call_stops": "_call_stops", "limit_stops": "_limit_stops", "asks": "_requests"}[name], args[0])
+            if self._ask is not None and self._ask.stop not in (*self._requests, *self._call_stops, *self._stops, *self._limit_stops):
                 self._ask, self._asking = None, False
 
     def _chat(self, text, kind=None):
@@ -698,6 +755,7 @@ class Screen:
             return
         if self._ask is None:
             waiting = [(kind, stop) for kind, stops in ((Permission, self._requests), (AskCalls, self._call_stops), (Ask, self._stops)) for stop in stops if stop not in self._answered]
+            waiting += [(_OTHER[stop[0]], stop) for stop in self._limit_stops if stop not in self._answered]
             if not waiting:
                 return
             kind, stop = waiting[0]
@@ -890,6 +948,8 @@ class TuiConsole(Console):
         self._stops = {}
         # Như trên, cho các lần dừng vì hết số lần gọi.
         self._call_stops = {}
+        # Ba trần còn lại: {(lý do, task): xem `Console._out_of_other`}.
+        self._limit_stops = {}
         # Lệnh cho từng task đang dừng chạy tiếp, theo thông báo dừng gần nhất.
         self._ways = {}
         # Kết quả test lúc task báo xong, bằng lời.
@@ -937,6 +997,11 @@ class TuiConsole(Console):
     def _out_of_calls(self, task_id, used, limit):
         self._call_stops[task_id] = used, limit
 
+    def _out_of_other(self, stop):
+        # Còn chưa tới một phút thì không có lựa chọn nào trong cửa sổ dùng được.
+        if stop[0] != "time" or stop[3] + 60 <= MAX_TASK_SECONDS:
+            self._limit_stops[stop[:2]] = stop
+
     def _show_reports(self):
         # Tin nhắn có trước báo cáo cuối thì phải hiện trước.
         self._publish()
@@ -962,13 +1027,13 @@ class TuiConsole(Console):
             super()._say_sent(text)
 
     def _shown_lines(self, message):
-        """(các dòng để hiện, số dòng không hiện). Chỉ tin của chủ dự án bị rút gọn: danh sách tệp và quy trình do harness thêm vào rất dài."""
+        """(các dòng để hiện, số dòng của chủ dự án không hiện, số dòng do harness thêm). Chỉ tin của chủ dự án bị rút gọn: danh sách tệp và quy trình do harness thêm vào rất dài."""
         lines = _said(message.body)
         if message.from_ != HUMAN_ID:
-            return lines, 0
+            return lines, 0, 0
         own = len(self._own.split("\n")) if self._own is not None and message.body.startswith(self._own) else len(lines)
         kept = lines[:min(own, _MAX_OWN)]
-        return kept, len(lines) - len(kept)
+        return kept, min(own, len(lines)) - len(kept), max(len(lines) - own, 0)
 
     def _columns(self):
         return super()._columns() - _BORDERS
@@ -983,10 +1048,12 @@ class TuiConsole(Console):
         for message in history[self._told:]:
             # Kết quả của từng việc đã có dòng `* agent ...`; nội dung tệp đọc được thì quá dài để hiện ở đây.
             if message.from_ != HARNESS_ID:
-                lines, more = self._shown_lines(message)
+                lines, more, added = self._shown_lines(message)
                 self._post("message", sanitize(message.from_), sanitize(message.to), message.type.value, sanitize(message.task_id), lines)
                 if more:
                     self._post("chat", f"note: {_count(more, 'more line')} {'was' if more == 1 else 'were'} sent with this message", None)
+                if added:
+                    self._post("chat", f"note: the harness added {_count(added, 'line')}: file names and working rules", None)
         self._told = len(history)
         requests = [lines for action_id in self._bus.pending_approvals() if (lines := self._request(action_id))]
         self._send("pending", [line for lines in requests for line in lines], len(requests))
@@ -995,6 +1062,7 @@ class TuiConsole(Console):
         self._send("drafts", [sanitize(task_id) for task_id, _ in self._gateway.unapplied()])
         self._send("stops", self._still_stopped())
         self._send("call_stops", self._still_out_of_calls())
+        self._send("limit_stops", self._still_limited())
         self._send("asks", self._asks())
         if self.project is not None:
             self._send("talk", [self.project.to, "" if self._talk_over() else sanitize(self.talk)])
@@ -1041,6 +1109,11 @@ class TuiConsole(Console):
                             if calls.get(task_id) == stop and self._bus.task_state(task_id).startswith("paused")}
         return [(sanitize(task_id), *stop) for task_id, stop in self._call_stops.items()]
 
+    def _still_limited(self):
+        self._limit_stops = {(reason, task_id): stop for (reason, task_id), stop in self._limit_stops.items()
+                             if reason in self._bus.pause_reasons(task_id) and self._bus.task_state(task_id).startswith("paused")}
+        return [(reason, sanitize(task_id), *stop[2:]) for (reason, task_id), stop in self._limit_stops.items()]
+
     def _request(self, action_id):
         request = self._gateway.request(action_id)
         if request is None:
@@ -1059,11 +1132,11 @@ class TuiConsole(Console):
         running = {(task_id, model) for task_id, model, _, _ in lives}
         tasks = [(task_id, self._bus.task_state(task_id), used, limit) for task_id, used, limit in self._bus.task_calls()]
         lines = []
-        for task_id, state, used, limit in sorted(reversed(tasks), key=lambda task: _rank(task[1])):
+        for task_id, _, used, limit in sorted(reversed(tasks), key=lambda task: _rank(task[1])):
             spent, most = tokens.get(task_id, (0, None))
             spent += sum(taken + given for name, _, taken, given in lives if name == task_id)
             calls, total = _of(used, limit), ("~" if task_id in guessed else "") + _of(spent, most, _short)
-            lines += [f"{sanitize(task_id)}  {state}", f"  {calls} calls · {total} tokens"]
+            lines += [f"{sanitize(task_id)}  {self._state_words(task_id)}", f"  {calls} calls · {total} tokens"]
             if len(lines) == 2 or any(name == task_id for name, _ in running):
                 lines += _by_model([(model, count, guess, (task_id, model) in running) for name, model, count, guess in used_up if name == task_id])
         return lines

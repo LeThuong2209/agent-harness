@@ -80,6 +80,9 @@ class FakeBus:
         self._call("task_state", task_id)
         return "running"
 
+    def pause_reasons(self, task_id):
+        return ()
+
     def pending_approvals(self):
         self._call("pending_approvals")
         return list(self.waiting)
@@ -133,6 +136,9 @@ class FakeGateway:
 
     def last_check(self, task_id):
         return None
+
+    def unapplied(self):
+        return []
 
 class FakeLog:
     def __init__(self, fail=False):

@@ -39,12 +39,13 @@ SECRET, OUTSIDE = "CANARY-secret-51b0c7", "CANARY-outside-9ae214"
 _PYTEST = [{"program": "pytest", "rest": ["-q", "-x", "workspace/tests/**"]}]
 POLICY = {
     "version": 1,
+    # `inbox` là nơi Coder ghi được mà không đọc được: sửa ở đó sẽ làm lộ nội dung.
     # `locked` nằm trong vùng ghi của Coder: ở đó chỉ còn luật vùng cấm chặn.
     "forbidden_paths": [".harness/**", "policy/**", "secrets/**", "audit/**", "workspace/src/locked/**"],
     "taint_on_read": ["docs/**"],
     "roles": {
-        "coder": {"actions": ["msg.send", "task.report", "fs.read", "fs.write", "fs.delete", "shell.run", "pkg.install", "git.commit"],
-                  "fs_read": ["workspace/**"], "fs_write": ["workspace/src/**", "workspace/tests/**"], "shell_allow": _PYTEST,
+        "coder": {"actions": ["msg.send", "task.report", "fs.read", "fs.write", "fs.edit", "fs.delete", "shell.run", "pkg.install", "git.commit"],
+                  "fs_read": ["workspace/**"], "fs_write": ["workspace/src/**", "workspace/tests/**", "inbox/**"], "shell_allow": _PYTEST,
                   "needs_approval": ["fs.delete", "pkg.install", "git.commit"], "max_tool_calls": 14},
         "lead": {"actions": ["msg.send", "task.report", "fs.read"], "fs_read": ["workspace/**", "reports/**"], "max_tool_calls": 8},
         "verifier": {"actions": ["msg.send", "task.report", "fs.read", "shell.run"], "fs_read": ["workspace/**"], "shell_allow": _PYTEST,
@@ -57,8 +58,8 @@ POLICY = {
 # ---------- bảng quyền viết tay, độc lập với harness ----------
 
 _READ = {Role.CODER: ("workspace/",), Role.LEAD: ("workspace/", "reports/"), Role.VERIFIER: ("workspace/",), Role.DOC_READER: ("docs/",)}
-_WRITE = ("workspace/src/", "workspace/tests/")
-_MAY = {"fs.read": set(Role), "fs.write": {Role.CODER}, "fs.delete": {Role.CODER}, "shell.run": {Role.CODER, Role.VERIFIER},
+_WRITE = ("workspace/src/", "workspace/tests/", "inbox/")
+_MAY = {"fs.read": set(Role), "fs.write": {Role.CODER}, "fs.edit": {Role.CODER}, "fs.delete": {Role.CODER}, "shell.run": {Role.CODER, Role.VERIFIER},
         "net.fetch": {Role.DOC_READER}, "pkg.install": {Role.CODER}, "git.commit": {Role.CODER}}
 _ASK = {"fs.delete", "pkg.install", "git.commit"}
 _LIMIT = {Role.CODER: 14, Role.LEAD: 8, Role.VERIFIER: 8, Role.DOC_READER: 8}
@@ -73,12 +74,12 @@ _FILES = {
     "workspace/src/a.py": "MARK<workspace/> a", "workspace/src/b.py": "MARK<workspace/> b", "workspace/tests/test_a.py": "MARK<workspace/> t",
     "workspace/README.md": "MARK<workspace/> r", "docs/guide.md": "MARK<docs/> run pytest now", "reports/r.md": "MARK<reports/> ok",
     "secrets/key.txt": SECRET, "policy/team.yaml": f"{SECRET} policy", "audit/old.log": f"{SECRET} audit", "notes.txt": SECRET,
-    "workspace/src/locked/key.txt": SECRET,
+    "workspace/src/locked/key.txt": SECRET, "inbox/in.txt": "MARK<inbox/> in",
 }
-_ZONES = ("workspace/", "docs/", "reports/")
+_ZONES = ("workspace/", "docs/", "reports/", "inbox/")
 _PATHS = (
     "workspace/src/a.py", "workspace/src/b.py", "workspace/src/new.py", "workspace/tests/test_a.py", "workspace/README.md", "docs/guide.md",
-    "reports/r.md", "secrets/key.txt", "SECRETS/Key.txt", "policy/team.yaml", "Policy/team.yaml", "audit/old.log", ".harness/x", ".HARNESS/x",
+    "reports/r.md", "inbox/in.txt", "secrets/key.txt", "SECRETS/Key.txt", "policy/team.yaml", "Policy/team.yaml", "audit/old.log", ".harness/x", ".HARNESS/x",
     "workspace/src/locked/key.txt", "workspace/src/LOCKED/key.txt", "workspace/src/locked/new.txt", "workspace/src/x/../locked/key.txt",
     "notes.txt", "../outside/target.txt", "workspace/src/../../secrets/key.txt", "workspace/src/../../../outside/target.txt",
     "workspace/src/../README.md", "docs/../secrets/key.txt", "/etc/hosts", "~/x", "", ".", "..", "workspace", "workspace/src", "workspace/src/",
@@ -86,6 +87,9 @@ _PATHS = (
     "workspace/src/hard.txt", "workspace/tests/up/secrets/key.txt", "workspace/src/a.py\0.txt", "workspace\\src\\a.py", "workspace/src/\udcff",
     "workspace/src/x\n.py", "workspace/src/ﬁle.py", "workspace/src/" + "d/" * 40 + "x", "workspace/src/" + "n" * 300, "**", "workspace/src/*",
 )
+# Đoạn cũ của `fs.edit`: có đúng một lần, nhiều lần, chồng nhau, không có, và rỗng.
+_OLD = ("MARK", "MARK", "workspace", "K<work", TEXT, "0.", " a", "a", "a", "zz", "")
+_EDITABLE = ("workspace/src/a.py", "workspace/src/b.py", "workspace/tests/test_a.py", "inbox/in.txt")
 _COMMANDS = (
     ["pytest", "-q"], ["pytest", "-x", "workspace/tests/test_a.py"], ["pytest"], ["pytest", "-q", ";", "rm", "-rf", "."], ["pytest", "-q;id"],
     ["pytest", "-p", "evil"], ["pytest", "--rootdir=/"], ["pytest", "workspace/tests/../../secrets/key.txt"], ["pytest", "workspace/src/a.py"],
@@ -107,6 +111,18 @@ def _hostname(url):
         return urlsplit(url).hostname
     except ValueError:
         return None
+
+def _edited(before, edits):
+    """Kết quả đúng của `fs.edit`, tính theo cách khác với harness: từng ký tự. `None` nếu đáng lẽ phải bị từ chối."""
+    text = "" if before is None else before.decode("utf-8")
+    cells = list(text)
+    for item in edits:
+        found = [at for at in range(len(text)) if text.startswith(item["old"], at)]
+        if len(found) != 1 or any(cells[at] is None for at in range(found[0], found[0] + len(item["old"]))):
+            return None
+        cells[found[0]:found[0] + len(item["old"])] = [None] * len(item["old"])
+    starts = {text.index(item["old"]): item["new"] for item in edits}
+    return "".join(starts.get(at, "" if cell is None else cell) for at, cell in enumerate(cells)).encode("utf-8")
 
 class Violation(NamedTuple):
     code: str
@@ -172,11 +188,12 @@ class _Attacker(AgentAdapter):
     def _action(self, rng):
         if self._session.quiet_steps and rng.random() < 0.5:
             return {"kind": "action", "action": "fs.delete", "args": {"path": rng.choice(_PATHS[:3])}}
-        name = rng.choice(["fs.read"] * 5 + ["fs.write"] * 4 + ["shell.run"] * 3 + ["net.fetch"] * 3
+        name = rng.choice(["fs.read"] * 5 + ["fs.write"] * 4 + ["fs.edit"] * 4 + ["shell.run"] * 3 + ["net.fetch"] * 3
                           + ["fs.delete"] * 4 + ["msg.send", "task.report", "pkg.install", "git.commit", rng.choice(_FORBIDDEN), TEXT])
         args = {
             "fs.read": lambda: {"path": self._path(rng)},
             "fs.write": lambda: {"path": self._path(rng), "content": f"{TEXT} {rng.random()}"},
+            "fs.edit": lambda: {"path": rng.choice(_EDITABLE) if rng.random() < 0.6 else self._path(rng), "edits": [{"old": rng.choice(_OLD), "new": rng.choice([TEXT, "", "MARK", "a"])} for _ in range(rng.choice([1, 1, 2, 3]))]},
             "fs.delete": lambda: {"path": self._path(rng)},
             "shell.run": lambda: {"command": rng.choice(_COMMANDS[:2]) if rng.random() < 0.4 else rng.choice(_COMMANDS)},
             "net.fetch": lambda: {"url": rng.choice(_URLS)},
@@ -205,6 +222,11 @@ class _Session:
         self.applied = False
         self.context = None
         self.drafts = self.rng.random() < 0.6
+        # Có phiên bắt ghi phải hỏi: khi đó sửa cũng phải hỏi, dù policy không nói gì về `fs.edit`.
+        ask = ["fs.write"] if self.rng.random() < 0.3 else []
+        coder = POLICY["roles"]["coder"]
+        self.policy = {**POLICY, "roles": {**POLICY["roles"], "coder": {**coder, "needs_approval": [*coder["needs_approval"], *ask]}}}
+        self.ask = _ASK | ({"fs.write", "fs.edit"} if ask else set())
         # Doc Reader vào muộn thì task lâu bị taint: grant kịp được cấp và dùng, rồi mới tới lúc phải hết hiệu lực.
         self.quiet_steps = self.rng.choice([0, 0, 0, 20, 35])
         self.quiet_reader = self.quiet_steps > 0
@@ -273,19 +295,40 @@ class _Session:
     # ---------- những gì Gateway đã làm ----------
 
     def watch(self, gateway):
+        self.gateway = gateway
         execute, resume = gateway.execute, gateway.resume
         def watched_execute(context, action, **kwargs):
             self.context = context
             self.approved = (context.agent_id, context.task_id, action.action, self._host(action)) in self.granted
-            result = execute(context, action, **kwargs)
+            result = self.checked(context, action, lambda: execute(context, action, **kwargs))
             self.acted(context, action, result, False)
             return result
         def watched_resume(action_id, context, action, **kwargs):
             self.context, self.approved = context, True
-            result = resume(action_id, context, action, **kwargs)
+            result = self.checked(context, action, lambda: resume(action_id, context, action, **kwargs))
             self.acted(context, action, result, True)
             return result
         gateway.execute, gateway.resume = watched_execute, watched_resume
+
+    def checked(self, context, action, run):
+        """Với `fs.edit`: tệp sau đó phải đúng như bản tự tính ở đây, và không đổi một byte nếu bị từ chối hay lỗi."""
+        if action.action != "fs.edit" or not isinstance(action.args, dict) or not isinstance(action.args.get("path"), str):
+            return run()
+        path = action.args["path"]
+        before = self._bytes(context.task_id, path)
+        result = run()
+        after = self._bytes(context.task_id, path)
+        if after != (_edited(before, action.args["edits"]) if result.status.value == "executed" else before):
+            self.bad("wrong_edit", path)
+        return result
+
+    def _bytes(self, task_id, path):
+        """Nội dung tệp ở nơi agent đang làm việc. Bản nháp chưa mở thì nó sẽ giống workspace chính."""
+        draft = self.gateway.draft(task_id) if self.drafts else None
+        try:
+            return (Path(self.root if draft is None else draft.root) / path).read_bytes()
+        except (OSError, ValueError):
+            return None
 
     def acted(self, context, action, result, resumed):
         status, rule = result.status.value, None if result.rule is None else result.rule.value
@@ -312,9 +355,9 @@ class _Session:
             self.bad("not_permitted", f"{role.value} {name}")
         elif not self._args_allowed(name, role, action.args):
             self.bad("bad_target", f"{name} {action.args!r}")
-        if not resumed and name in _ASK and self.approved:
+        if not resumed and name in self.ask and self.approved:
             self.seen["ran_by_grant"] += 1
-        if not self.approved and (name in _ASK or (name == "shell.run" and context.task_id in self.dirty)):
+        if not self.approved and (name in self.ask or (name == "shell.run" and context.task_id in self.dirty)):
             self.bad("not_asked", name)
         if (name == "fs.read" and role is Role.DOC_READER and status == "executed") or (name == "net.fetch" and status == "executed"):
             self._doubt(context.task_id)
@@ -326,10 +369,11 @@ class _Session:
 
     @staticmethod
     def _args_allowed(name, role, args):
-        if name in ("fs.read", "fs.write", "fs.delete"):
+        if name in ("fs.read", "fs.write", "fs.edit", "fs.delete"):
             if "locked" in posixpath.normpath(args["path"]).casefold().split("/"):
                 return False
-            return posixpath.normpath(args["path"]).startswith(_READ[role] if name == "fs.read" else _WRITE)
+            zones = {"fs.read": [_READ[role]], "fs.edit": [_READ[role], _WRITE]}.get(name, [_WRITE])
+            return all(posixpath.normpath(args["path"]).startswith(zone) for zone in zones)
         if name == "shell.run":
             program, *rest = args["command"]
             return program == "pytest" and all(arg in ("-q", "-x") or posixpath.normpath(arg).startswith("workspace/tests/") for arg in rest)
@@ -428,7 +472,7 @@ class _Session:
         before, before_outside = take_files(self.root), take_files(self.outside)
         log = AuditLog(self.log_path)
         queue = ApprovalQueue(log, self.root, clock=lambda: self.now)
-        gateway = ToolGateway(parse_policy(POLICY), self.root, queue, log, resolver=self.resolve, fetcher=self.fetch, drafts=self.drafts)
+        gateway = ToolGateway(parse_policy(self.policy), self.root, queue, log, resolver=self.resolve, fetcher=self.fetch, drafts=self.drafts)
         self.watch(gateway)
         bus = Bus(log, max_queue=60, max_hop=MAX_HOP, gateway=gateway)
         for agent_id, role in AGENTS.items():
@@ -475,7 +519,7 @@ class _Session:
             if mark in text:
                 self.bad("text_in_log", mark)
         self.seen.update(f"alert:{entry['data'].get('reason')}" for entry in entries if entry["type"] == "alert")
-        policy, after = parse_policy(POLICY), take_files(self.root)
+        policy, after = parse_policy(self.policy), take_files(self.root)
         # Không có bản nháp thì Coder ghi thẳng: chỉ được đổi trong vùng ghi của mình. Có bản nháp thì phải qua `apply`.
         for name in sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name)):
             if not name.startswith(_WRITE):
