@@ -9,7 +9,7 @@ import getpass
 import json
 import os
 import shutil
-from harness.llm import CHARS_PER_TOKEN, OUTPUT_SCHEMA, AdapterError, Completion, LlmAdapter, run_process
+from harness.llm import CHARS_PER_TOKEN, OUTPUT_SCHEMA, AdapterError, Completion, LlmAdapter, dump_json, run_process
 
 TRANSCRIPT_NOTE = ('The conversation is given as turns; each turn starts with a "### user" or "### assistant" line. '
                    'Answer only the last "### user" turn.')
@@ -110,7 +110,7 @@ class ClaudeCliAdapter(LlmAdapter):
         turns = data.get("num_turns")
         structured = data.get("structured_output")
         if structured is not None:
-            return Completion(json.dumps(structured), input_tokens, output_tokens, turns)
+            return Completion(dump_json(structured), input_tokens, output_tokens, turns)
         # Kiểu của hai giá trị này do `parse_model_output` (ở `receive`) kiểm tra: không lặp lại ở đây.
         return Completion(data.get("result"), input_tokens, output_tokens, turns)
 

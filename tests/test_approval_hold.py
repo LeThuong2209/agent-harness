@@ -57,7 +57,7 @@ def test_the_owner_still_reaches_a_waiting_agent_at_once(team):
     assert bodies(t.coder) == ["do it", "why?"] and t.bus.held == 1
 
 def test_other_agents_of_the_task_keep_working(team):
-    t = team(coder=MockAgent([[say("lead_1"), DELETE]]), results=[pending_result()])
+    t = team(coder=MockAgent([[say("lead_1"), READ, DELETE]]))
     assert bodies(t.lead) == ["hi"]
 
 def test_the_agent_keeps_working_on_another_task(team):

@@ -118,7 +118,7 @@ def test_an_owner_message_of_another_task_is_neither_dropped_nor_in_the_way(make
 
 def test_a_task_with_a_waiting_approval_cannot_be_ended(make_world, alerts, events):
     world = make_world(agents={
-        "coder_1": (Role.CODER, by_body({"go": [act("fs.delete", path="workspace/src/b.py"), say("lead_1", body="ready")]})),
+        "coder_1": (Role.CODER, by_body({"go": [act("fs.read", path="workspace/src/b.py"), act("fs.delete", path="workspace/src/b.py"), say("lead_1", body="ready")]})),
         "lead_1": (Role.LEAD, by_body({"ready": [finish()]})),
     })
     drive(world, "coder_1")
@@ -155,14 +155,14 @@ def test_a_request_that_expires_during_the_last_turn_cannot_wake_the_ended_task(
         now[0] += 10_000
         return [finish()]
     world = make_world(clock=lambda: now[0], agents={
-        "coder_1": (Role.CODER, by_body({"go": [act("fs.delete", path="workspace/src/b.py"), say("lead_1", body="ready")]})),
+        "coder_1": (Role.CODER, by_body({"go": [act("fs.read", path="workspace/src/b.py"), act("fs.delete", path="workspace/src/b.py"), say("lead_1", body="ready")]})),
         "lead_1": (Role.LEAD, lead),
     })
     drive(world, "coder_1")
     world.bus.run()
     assert world.bus.task_state("task_1") == "awaiting_merge"
     assert [m.body for m, _ in world.agents["coder_1"].received] == ["go"]
-    assert data(events, "task_reported")[0]["dropped"] == 1
+    assert data(events, "task_reported")[0]["dropped"] == 2
 
 @pytest.mark.parametrize("reads", range(5))
 def test_an_ended_task_stays_asleep_whenever_the_request_expires(make_world, reads):
@@ -179,7 +179,7 @@ def test_an_ended_task_stays_asleep_whenever_the_request_expires(make_world, rea
         left[0] = reads
         return [finish()]
     world = make_world(clock=clock, agents={
-        "coder_1": (Role.CODER, by_body({"go": [act("fs.delete", path="workspace/src/b.py"), say("lead_1", body="ready")]})),
+        "coder_1": (Role.CODER, by_body({"go": [act("fs.read", path="workspace/src/b.py"), act("fs.delete", path="workspace/src/b.py"), say("lead_1", body="ready")]})),
         "lead_1": (Role.LEAD, lead),
     })
     drive(world, "coder_1")

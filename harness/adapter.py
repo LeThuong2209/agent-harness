@@ -6,6 +6,8 @@ from harness.roles import Role
 MAX_OUTPUTS = 8
 # Mã lỗi của một câu trả lời bị bỏ cả: agent sửa được, nên Bus báo lại cho nó (3.61). Lỗi khác thì không.
 REFUSED_REPLIES = ("bad_output", "too_many_outputs")
+# Action đổi tệp của dự án.
+CHANGES = ("fs.write", "fs.edit", "fs.delete")
 
 @dataclass(frozen=True)
 class AgentContext:

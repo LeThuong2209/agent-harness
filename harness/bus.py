@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from collections import Counter, deque
-from harness.adapter import MAX_OUTPUTS, REFUSED_REPLIES, AgentAdapter, AgentContext
+from harness.adapter import CHANGES, MAX_OUTPUTS, REFUSED_REPLIES, AgentAdapter, AgentContext
 from harness.approvals import RequestState
 from harness.auditlog import AuditLogError
 from harness.gateway import GatewayError, Status, ToolResult
@@ -55,6 +55,8 @@ _FINISH = "task.report"
 _REPORTED, _DONE = "awaiting_merge", "done"
 _REFUSED_NOTE = (f"Nothing in your last reply was done. Reply again: one JSON object in the required format, with at most {MAX_OUTPUTS} items. "
                  "Send the rest in a later turn.")
+_NOT_SENT = json.dumps({"status": "not_sent", "note": "The messages in your last reply were not sent: a change in it did not work, is not finished, "
+                        "or no agent could receive them. Send your report again when the work is done."}, sort_keys=True, separators=(",", ":"))
 _RECORDED_NOTE = "Recorded only: not delivered. Messages between agents go through kind: message."
 
 def _is_int(value):
@@ -68,6 +70,12 @@ class BusError(ValueError):
 
 def _dump(body):
     return json.dumps(body, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+def _finishes(outputs):
+    """Câu trả lời chỉ gồm thao tác đổi tệp và tin nhắn, có đủ cả hai: agent coi như xong việc nếu mọi thao tác đều chạy được."""
+    kinds = [raw.get("kind") if isinstance(raw, dict) else None for raw in outputs]
+    changes = [raw for raw, kind in zip(outputs, kinds) if kind == "action"]
+    return 0 < len(changes) < len(outputs) == len(changes) + kinds.count("message") and all(raw.get("action") in CHANGES for raw in changes)
 
 _META_KEYS = frozenset({"offset", "total_chars", "sha256"})
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -277,6 +285,8 @@ class Bus:
         # Task đã có câu trả lời cho lời gần nhất của chủ dự án; hết việc thì chờ họ thay vì mãi `running`.
         self._answered = set()
         self._turn = None
+        # Kết quả của các thao tác trong một câu trả lời kết thúc việc (`_finish_work`); `None` thì gửi thẳng cho agent.
+        self._collected = None
 
     @property
     def pending(self):
@@ -968,6 +978,9 @@ class Bus:
             self._alert("bad_output", agent=agent_id, task_id=task_id,
                         output_type=type(outputs).__name__)
             return
+        if self._gateway is not None and _finishes(outputs):
+            self._finish_work(agent_id, parent, outputs, turn)
+            outputs = []
         for index, raw in enumerate(outputs):
             if self._turn_over(task_id, turn):
                 self._report_cancelled(agent_id, task_id, turn)
@@ -979,6 +992,37 @@ class Bus:
         # Hủy đến sau output cuối: tin đã nhận và action đã chạy không thu hồi được; chỉ báo.
         self._report_cancelled(agent_id, task_id, turn)
         self._rest_if_answered(task_id)
+
+    def _finish_work(self, agent_id, parent, outputs, turn):
+        """Đổi tệp trước, gửi tin sau. Mọi thao tác chạy được và có tin tới nơi thì không gọi lại agent; không thì nó nhận các kết quả.
+
+        Tin cho agent khác bị giữ lại khi có thao tác chưa chạy được; tin cho chủ dự án thì không: họ có thể cần nó để duyệt."""
+        task_id = parent.task_id
+        changes = [raw for raw in outputs if raw["kind"] == "action"]
+        messages = [raw for raw in outputs if raw["kind"] == "message"]
+        self._collected = []
+        try:
+            for raw in changes:
+                if self._turn_over(task_id, turn):
+                    break
+                self._handle_output(agent_id, parent, raw)
+        finally:
+            results, self._collected = self._collected, None
+        for result in results:
+            self._taint_if_needed(result, task_id)
+        over = self._turn_over(task_id, turn)
+        worked = not over and [result.status for result in results] == [Status.EXECUTED] * len(changes)
+        sent = sum(self._handle_output(agent_id, parent, raw) for raw in messages if worked or not over and raw.get("to") == HUMAN_ID)
+        if worked and sent:
+            return
+        for result in results:
+            self._send_result(agent_id, parent, result)
+        if sent == len(messages):
+            return
+        self._alert("message_not_sent", agent=agent_id, task_id=task_id, count=len(messages) - sent)
+        note = self._send_harness(agent_id, parent, _NOT_SENT, TrustLevel.AGENT)
+        if note is not None:
+            self._check_hop(note)
 
     def _rest_if_answered(self, task_id):
         """Đã trả lời chủ dự án và không còn việc gì: task chờ họ như sau báo cáo cuối."""
@@ -999,18 +1043,19 @@ class Bus:
             self._check_hop(message)
 
     def _handle_output(self, sender_id, parent, raw):
+        """Trả về True nếu `raw` là một tin và tin đó đã được gửi."""
         try:
             item, overridden = parse_agent_output(raw)
         except SchemaError as exc:
             # Chỉ ghi mã lỗi: detail có thể chứa tên khóa do agent gửi.
             self._alert(exc.code, agent=sender_id, task_id=parent.task_id)
-            return
+            return False
         if overridden:
             self._alert("spoof_attempt", agent=sender_id, task_id=parent.task_id, fields=overridden)
         if isinstance(item, AgentAction):
             self._propose_action(sender_id, parent, item)
-        else:
-            self._route_message(sender_id, parent, item)
+            return False
+        return self._route_message(sender_id, parent, item)
 
     def _propose_action(self, sender_id, parent, item):
         if self._gateway is not None:
@@ -1032,36 +1077,36 @@ class Bus:
         task_id = parent.task_id
         if task_id in self._killed_tasks:
             self._alert("task_killed", agent=sender_id, task_id=task_id)
-            return
+            return False
         if item.type is MessageType.CONTROL:
             self._alert("control_from_agent", agent=sender_id, task_id=task_id)
-            return
+            return False
         if item.to == HUMAN_ID and (sender_id, task_id) in self._owner_talks:
-            self._tell_owner(sender, sender_id, parent, item)
-            return
+            return self._tell_owner(sender, sender_id, parent, item)
         recipient = self._agents.get(item.to)
         if recipient is None:
             self._alert("unknown_recipient", agent=sender_id, task_id=task_id)
-            return
+            return False
         if item.to in self._killed_agents:
             self._alert("recipient_killed", agent=sender_id, task_id=task_id)
-            return
+            return False
         if not can_send(sender.role, recipient.role):
             self._alert("route_forbidden", agent=sender_id, task_id=task_id,
                         from_role=sender.role.value, to_role=recipient.role.value)
-            return
+            return False
         if self._is_full():
             self._alert("queue_full", agent=sender_id, task_id=task_id)
-            return
+            return False
 
         message = self._logged_message(sender, sender_id, parent, item)
         if message is None:
-            return
+            return False
         self._accept(message)
         if message.trust is TrustLevel.UNTRUSTED_DATA:
             self._untrusted_ids.add(message.id)
             self._taint_task(task_id, message.id)
         self._check_hop(message)
+        return True
 
     def _logged_message(self, sender, sender_id, parent, item):
         """Tin của agent, đã ghi log; `None` nếu log không ghi được."""
@@ -1082,12 +1127,13 @@ class Bus:
         """Tin cho chủ dự án chỉ được ghi log và hiện ra: không vào hàng đợi, không gọi agent nào, không đổi quyền hay kết thúc task."""
         message = self._logged_message(sender, sender_id, parent, item)
         if message is None:
-            return
+            return False
         if message.trust is TrustLevel.UNTRUSTED_DATA:
             self._untrusted_ids.add(message.id)
         self._history.append(message)
         self._replies.append((message.task_id, sender_id, message.body))
         self._answered.add(message.task_id)
+        return True
 
     def _taint_task(self, task_id, message_id):
         if task_id in self._tainted_tasks:
@@ -1259,6 +1305,9 @@ class Bus:
             self._release()
 
     def _send_result(self, agent_id, parent, result):
+        if self._collected is not None:
+            self._collected.append(result)
+            return
         untrusted = result.trust == TrustLevel.UNTRUSTED_DATA.value
         trust = TrustLevel.UNTRUSTED_DATA if untrusted else TrustLevel.AGENT
         message = self._send_harness(agent_id, parent, _result_body(result), trust)

@@ -15,8 +15,9 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
-from harness.adapter import MAX_OUTPUTS, REFUSED_REPLIES, AgentAdapter
+from dataclasses import dataclass, replace
+from harness.adapter import CHANGES, MAX_OUTPUTS, REFUSED_REPLIES, AgentAdapter
+from harness.bus import HARNESS_ID
 from harness.policy_engine import ARG_SCHEMAS, OPTIONAL_ARGS
 from harness.roles import Role
 from harness.schema import TrustLevel
@@ -35,6 +36,9 @@ CHARS_PER_TOKEN = 2
 _LIVE_SECONDS = 0.25
 # Thế chỗ câu trả lời bị bỏ trong lịch sử: đúng định dạng, và không chép lại câu trả lời đó.
 _EMPTY_REPLY = '{"outputs": []}'
+# Chữ của tệp hay trang dài hơn mức này thì không gửi lại ở các lượt sau: agent cần thì đọc lại.
+_KEEP_CHARS = 400
+_LEFT_OUT = "(left out to save tokens; read it again if you need it)"
 _MODEL = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 _ITEM_KEYS = ("kind", "to", "type", "body", "action", "args_json")
 _NULLABLE = {"type": ["string", "null"]}
@@ -211,6 +215,18 @@ def build_system_prompt(role, actions, peers=(), reads=(), writes=(), owner=Fals
             "wrong, nothing is changed, and detail.edit of the result says which one: no_match means it is not in the file, many_matches "
             "means it occurs more than once, edits_overlap means it touches another one. The error file_changed means that the file changed just now: read it again.",
         ]
+    saving = []
+    if peers and any(name in CHANGES for name in names):
+        saving.append(
+            "When a reply makes the last changes of your work, put your message about them in that same reply, together with no other kind of "
+            "action. The harness sends the message only if every change works, and then does not call you again for it. If a change does not "
+            "work, the message is not sent and you get the results instead."
+        )
+    if "fs.read" in names or _FETCH in names:
+        saving.append(
+            "Earlier turns are shortened: the long texts of files or pages that you read or wrote are left out. If you need one again, "
+            "read it again, everything you need in one reply; if not, go on without it."
+        )
     return "\n".join([
         f'You are the "{role.value}" agent in a multi-agent coding harness. You only propose; the harness checks, decides and executes.',
         f"Actions you may propose (anything else is refused): {allowed}.",
@@ -224,6 +240,7 @@ def build_system_prompt(role, actions, peers=(), reads=(), writes=(), owner=Fals
         *_describe_zones(names, reads, writes),
         *editing,
         *pages,
+        *saving,
         'Every message you send makes another agent run. If you have nothing new to say or do, reply {"outputs": []}.',
         *ending,
         *talk,
@@ -247,6 +264,45 @@ def render_message(message, context):
         f"END-UNTRUSTED-{token}",
     ])
 
+def dump_json(value):
+    """JSON giữ nguyên chữ có dấu (dạng `\\uXXXX` tốn gấp nhiều lần token). Có nửa ký tự lẻ thì phải escape, kẻo không mã hóa UTF-8 được."""
+    text = json.dumps(value, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(value)
+    return text
+
+def _result_of(message):
+    """Nội dung tin kết quả của harness; rỗng nếu là tin khác hoặc dạng lạ."""
+    if message.from_ != HARNESS_ID:
+        return {}
+    try:
+        body = json.loads(message.body)
+    except (ValueError, RecursionError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+def _short_message(message):
+    """Tin như sẽ nằm trong lịch sử. Chỉ bỏ chữ đọc lại được (`next_offset`: tệp, trang web); đầu ra của lệnh thì giữ."""
+    body = _result_of(message)
+    data = body.get("data")
+    if "next_offset" not in body or not isinstance(data, str) or len(data) <= _KEEP_CHARS:
+        return message
+    return replace(message, body=dump_json({**body, "data": _LEFT_OUT}))
+
+def _short_reply(reply):
+    """Câu trả lời (đã hợp lệ) như sẽ nằm trong lịch sử. Khóa `left_out` không có trong schema: model chép theo thì bị `bad_args`, không ghi gì."""
+    data, shortened = json.loads(reply), False
+    for item in data["outputs"]:
+        if item.get("action") in CHANGES and len(item.get("args_json") or "") > _KEEP_CHARS:
+            item["args_json"] = dump_json({"path": json.loads(item["args_json"]).get("path"), "left_out": True})
+            shortened = True
+    return dump_json(data) if shortened else reply
+
+def _changes_files(outputs):
+    return any(item.get("action") in CHANGES for item in outputs)
+
 class History:
     """Lịch sử hội thoại do harness giữ theo task (không dùng phiên của nhà cung cấp): mỗi lần thêm một cặp."""
     def __init__(self, max_chars):
@@ -255,15 +311,19 @@ class History:
         self._max = max_chars
         self._tasks = {}
 
-    def add(self, task_id, user, assistant):
+    def add(self, task_id, user, assistant, short=None):
+        """`short`: cặp rút gọn, thế chỗ cặp này khi gọi `shorten`; mặc định là chính nó."""
         pairs = self._tasks.setdefault(task_id, [])
-        pairs.append((user, assistant))
-        while len(pairs) > 1 and sum(len(u) + len(a) for u, a in pairs) > self._max:
+        pairs.append(((user, assistant), short or (user, assistant)))
+        while len(pairs) > 1 and sum(len(u) + len(a) for (u, a), _ in pairs) > self._max:
             pairs.pop(0)
+
+    def shorten(self, task_id):
+        self._tasks[task_id] = [(short, short) for _, short in self._tasks.get(task_id, ())]
 
     def messages(self, task_id):
         out = []
-        for user, assistant in self._tasks.get(task_id, ()):
+        for (user, assistant), _ in self._tasks.get(task_id, ()):
             out.append({"role": "user", "content": user})
             out.append({"role": "assistant", "content": assistant})
         return out
@@ -310,6 +370,8 @@ class LlmAdapter(AgentAdapter):
         if not isinstance(allow_ultra, bool):
             raise AdapterError("bad_config", "allow_ultra must be a boolean")
         self._history = History(history_chars)
+        # Các task mà câu trả lời gần nhất của agent có đổi tệp.
+        self._changed = set()
         self._allow_ultra = allow_ultra
         self._model = check_model(model)
         self._effort = None if effort is None else self._validate_effort(effort)
@@ -404,6 +466,9 @@ class LlmAdapter(AgentAdapter):
         system = build_system_prompt(self._role, self._actions, context.peers, *self._zones, owner=getattr(context, "owner", False))
         # Mỗi tin giữ tiêu đề và khung UNTRUSTED (token riêng) của nó.
         user = "\n\n".join(render_message(message, context) for message in messages)
+        short = "\n\n".join(render_message(_short_message(message), context) for message in messages)
+        if not self._still_working(messages, context.task_id):
+            self._history.shorten(context.task_id)
         prompt = self._history.messages(context.task_id) + [{"role": "user", "content": user}]
         prompt_chars = len(system) + sum(len(m["content"]) for m in prompt)
         self._calls += 1
@@ -451,10 +516,19 @@ class LlmAdapter(AgentAdapter):
         if error is not None:
             if error.code in REFUSED_REPLIES:
                 # Giữ tin đã giao: Bus sẽ bảo agent trả lời lại, và nó phải còn thấy việc được giao.
-                self._history.add(context.task_id, user, _EMPTY_REPLY)
+                self._history.add(context.task_id, user, _EMPTY_REPLY, (short, _EMPTY_REPLY))
             raise error
-        self._history.add(context.task_id, user, reply)
+        self._history.add(context.task_id, user, reply, (short, _short_reply(reply)))
+        (self._changed.add if _changes_files(outputs) else self._changed.discard)(context.task_id)
         return outputs
+
+    def _still_working(self, messages, task_id):
+        """Agent đang làm dở nên còn cần chữ của các tệp vừa đọc: mới đọc xong, hoặc có thao tác không chạy được.
+
+        Yêu cầu mới, hay mọi thao tác đổi tệp đều đã chạy, thì không: cần tệp nào agent tự đọc lại."""
+        if any(message.from_ != HARNESS_ID for message in messages):
+            return False
+        return task_id not in self._changed or any(_result_of(message).get("status") != "executed" for message in messages)
 
     def usage(self):
         """`(task, model, số lần gọi, token vào, token ra, có phần ước lượng)`, đã sắp xếp. Cùng cách đếm với trần token của task."""

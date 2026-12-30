@@ -77,7 +77,7 @@ def test_report_does_not_grant_writes(team, actor, path, rule, events):
     scripts = {actor: [[attempt]]}
     if actor == "verifier_1":
         scripts[target] = [[say(actor, body="check")]]
-    agents = read_and_report(team, target, scripts, [attempt] if actor == "doc_1" else [])
+    agents = read_and_report(team, target, scripts, [act("fs.read", path="docs/none.md"), attempt] if actor == "doc_1" else [])
     reply = results(agents[actor])[-1]
     assert (reply["status"], reply["rule"]) == ("denied", rule)
     assert not team.queue.pending()

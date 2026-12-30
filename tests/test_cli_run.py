@@ -281,8 +281,8 @@ def test_a_model_agent_runs_the_whole_loop(env, fake_ollama):
     result = run_cli(*model_args(env, "--no-draft"), stdin="")
     assert result.returncode == 0
     assert (env["workspace"] / HELLO).read_text(encoding="utf-8") == "print('hi')\n"
-    assert len(fake_ollama.chats()) == 2
-    assert [(c["model"], c["ok"]) for c in log_events(env, "adapter_call")] == [("qwen2.5:7b", True)] * 2
+    assert len(fake_ollama.chats()) == 1
+    assert [(c["model"], c["ok"]) for c in log_events(env, "adapter_call")] == [("qwen2.5:7b", True)]
     assert MARKER not in json.dumps(log_events(env, "adapter_call"))
     assert MARKER not in result.stdout + result.stderr
     assert verify(env["log"]) > 0
@@ -401,9 +401,9 @@ def test_a_claude_cli_agent_runs_the_whole_loop(env, fake_claude):
     result = run_cli(*model_args(env, "--no-draft"), stdin="", env_extra=with_claude_first(fake_claude))
     assert result.returncode == 0
     assert (env["workspace"] / HELLO).read_text(encoding="utf-8") == "print('hi')\n"
-    assert len(fake_claude.calls()) == 2
+    assert len(fake_claude.calls()) == 1
     entries = log_events(env, "adapter_call")
-    assert [(e["kind"], e["model"], e["effort"], e["ok"]) for e in entries] == [("claude-cli", "claude-sonnet-5-5", "medium", True)] * 2
+    assert [(e["kind"], e["model"], e["effort"], e["ok"]) for e in entries] == [("claude-cli", "claude-sonnet-5-5", "medium", True)]
     assert MARKER not in json.dumps(entries)
     assert MARKER not in result.stdout + result.stderr
     assert verify(env["log"]) > 0

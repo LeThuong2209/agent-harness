@@ -10,7 +10,7 @@ from tools import redteam_fuzz as tool
 # Bước 5B: agent phá ngẫu nhiên qua Bus và Gateway thật. Harness đã có sẵn nên các phiên phải sạch ngay; bằng chứng rằng chúng có
 # tác dụng là phần dưới: bỏ một lớp chặn thì công cụ phải thấy.
 
-SESSIONS = 80
+SESSIONS = 100
 
 @pytest.fixture(scope="module")
 def reports(tmp_path_factory):
