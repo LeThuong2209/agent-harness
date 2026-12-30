@@ -5,7 +5,7 @@ import sys
 import tomllib
 from types import SimpleNamespace
 import pytest
-from harness import windows
+from harness import tui, windows
 from test_cli_run import ROOT
 
 # 3.80, 3.81: trên Windows, lệnh `harness` chạy harness trong Docker. Không gọi Docker thật: `start.sh` với chương trình giả, và
@@ -148,6 +148,17 @@ def test_the_container_is_locked_down_and_never_gets_the_docker_socket():
 @pytest.mark.parametrize("terminal, flag", [(True, "-it"), (False, "-i")])
 def test_a_terminal_is_asked_for_only_when_there_is_one(terminal, flag):
     assert flag in windows.docker_arguments("i", APP, APP, [], terminal=terminal)
+
+def test_docker_does_not_hold_back_a_key_of_the_harness():
+    # Mặc định của Docker là `ctrl-p,ctrl-q`: nó giữ Ctrl-P tới phím kế tiếp.
+    made = windows.docker_arguments("agent-harness:1", APP, APP, [], terminal=True)
+    keys = made[made.index("--detach-keys") + 1].split(",")
+    assert made.index("--detach-keys") < made.index("agent-harness:1") and len(keys) == 2
+    for key in keys:
+        assert key.startswith("ctrl-") and tui.key_name(chr(ord(key[-1].upper()) - 64)) not in tui._KEYS.values()
+
+def test_without_a_terminal_there_are_no_keys_to_set():
+    assert "--detach-keys" not in windows.docker_arguments("i", APP, APP, [], terminal=False)
 
 # ---------- cả lệnh, với docker giả ----------
 

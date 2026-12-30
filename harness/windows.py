@@ -17,6 +17,8 @@ from pathlib import Path
 _PACKAGE = Path(__file__).resolve().parent
 _IMAGE = "agent-harness"
 _VOLUME = "agent-harness-home"
+# Hai phím để tách khỏi container. Mặc định của Docker là `ctrl-p,ctrl-q`, làm Ctrl-P của giao diện chỉ tới sau phím kế tiếp.
+_DETACH_KEYS = "ctrl-],ctrl-q"
 _NO_PROJECT = ("login", "--help", "-h")
 
 class _Stop(Exception):
@@ -54,7 +56,8 @@ def image_tag(package):
 
 def docker_arguments(image, project, start, args, terminal):
     mounted = [] if project is None else ["-v", f"{project}:{_container_path(project)}", "-w", _container_path(start)]
-    return ["run", "--rm", "-it" if terminal else "-i", "--init", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    tty = ["-it", "--detach-keys", _DETACH_KEYS] if terminal else ["-i"]
+    return ["run", "--rm", *tty, "--init", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--security-opt", f"seccomp={_PACKAGE / 'docker' / 'seccomp.json'}", "-v", f"{_VOLUME}:/home/node", *mounted, image, *args]
 
 def _place(args):
