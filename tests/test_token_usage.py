@@ -99,10 +99,10 @@ def test_two_agents_on_one_model_are_added_in_the_sum():
     lines = cells(typed(Style(False), **adapters))
     assert ["m1", "4", "1,306", "303", "1,609", "89%"] in lines
 
-def test_the_limits_pane_leaves_the_models_to_the_usage_command():
+def test_the_limits_pane_shows_the_models_of_the_first_task_only():
     gateway = FakeGateway()
     made = TuiConsole(Bus(), gateway, FakeLog(), pair(), post=lambda *event: None)
-    assert made._limits() == ["task_2  running", "  1 calls · 7 tokens", "task_1  running", "  3/14 calls · 1,800/50k tokens"]
+    assert made._limits() == ["task_2  running", "  1 calls · 7 tokens", "  m1  7", "task_1  running", "  3/14 calls · 1,800/50k tokens"]
 
 def test_the_limits_pane_says_when_one_agent_only_has_an_estimate():
     adapters = {"coder_1": llm((10, 1)), "lead_1": llm((None, 5), agent_id="lead_1")}

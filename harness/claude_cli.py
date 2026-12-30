@@ -9,7 +9,7 @@ import getpass
 import json
 import os
 import shutil
-from harness.llm import OUTPUT_SCHEMA, AdapterError, Completion, LlmAdapter, run_process
+from harness.llm import CHARS_PER_TOKEN, OUTPUT_SCHEMA, AdapterError, Completion, LlmAdapter, run_process
 
 TRANSCRIPT_NOTE = ('The conversation is given as turns; each turn starts with a "### user" or "### assistant" line. '
                    'Answer only the last "### user" turn.')
@@ -17,6 +17,9 @@ TRANSCRIPT_NOTE = ('The conversation is given as turns; each turn starts with a 
 ANSWER_NOTE = ("Give that JSON object by calling the StructuredOutput tool, exactly once. Never write it as text: text is thrown away "
                "and you would have to answer again.")
 _NOT_FOUND = 404
+# Mỗi mẩu chữ đi trong một dòng JSON khoảng 300 byte, nên cả luồng dài gấp nhiều lần câu trả lời.
+_MAX_STREAM = 16_000_000
+_DELTA_TEXT = {"input_json_delta": "partial_json", "text_delta": "text", "thinking_delta": "thinking"}
 _INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
 def render_transcript(messages):
@@ -25,6 +28,31 @@ def render_transcript(messages):
 
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
+
+class _Meter:
+    """Cộng số token tạm từ các dòng `stream_event`: đầu vào là số thật, đầu ra ước lượng theo ký tự tới khi có số thật."""
+    def __init__(self, report):
+        self._report = report
+        self._taken = 0
+        self._given = 0
+        self._chars = 0
+
+    def line(self, raw):
+        """Dòng lạ thì bỏ qua (`run_process` nuốt lỗi): số tạm có thể thiếu, câu trả lời thì không."""
+        data = json.loads(raw)
+        if data["type"] != "stream_event":
+            return
+        event = data["event"]
+        if event["type"] == "message_start":
+            self._taken += ClaudeCliAdapter._tokens(event["message"]["usage"])[0]
+        elif event["type"] == "content_block_delta":
+            self._chars += len(event["delta"][_DELTA_TEXT[event["delta"]["type"]]])
+        elif event["type"] == "message_delta":
+            self._given += event["usage"]["output_tokens"]
+            self._chars = 0
+        else:
+            return
+        self._report(self._taken, self._given + self._chars // CHARS_PER_TOKEN)
 
 class ClaudeCliAdapter(LlmAdapter):
     def __init__(self, *, executable="claude", effort=None, **kwargs):
@@ -42,7 +70,7 @@ class ClaudeCliAdapter(LlmAdapter):
 
     def _command(self, system, model, effort):
         return [
-            self._executable, "-p", "--output-format", "json", "--tools", "", "--no-session-persistence",
+            self._executable, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--no-session-persistence",
             "--setting-sources", "", "--disable-slash-commands", "--strict-mcp-config",
             "--model", model, "--effort", effort,
             "--system-prompt", "\n".join((system, TRANSCRIPT_NOTE, ANSWER_NOTE)), "--json-schema", json.dumps(OUTPUT_SCHEMA),
@@ -55,19 +83,21 @@ class ClaudeCliAdapter(LlmAdapter):
         except Exception:
             raise AdapterError("unavailable", "cannot determine the user name") from None
         result = run_process(self._command(system, model, effort), input_text=render_transcript(messages),
-                             timeout=timeout, extra_env={"USER": user},
-                             cancel=self.call_cancel)
+                             timeout=timeout, extra_env={"USER": user}, max_output=_MAX_STREAM,
+                             cancel=self.call_cancel, on_line=_Meter(self._progress).line)
         return self._content(result)
 
     @staticmethod
     def _content(result):
         failed_code = "bad_output" if result.returncode == 0 else "unavailable"
         try:
-            data = json.loads(result.stdout)
+            # Không dùng `splitlines`: nó cắt cả ở U+2028, ký tự được phép nằm nguyên trong chuỗi JSON.
+            events = [json.loads(line) for line in result.stdout.split("\n") if line.strip()]
         except (ValueError, RecursionError):
-            raise AdapterError(failed_code, "the program did not print JSON") from None
-        if not isinstance(data, dict):
-            raise AdapterError(failed_code, "the program did not print a JSON object")
+            raise AdapterError(failed_code, "the program did not print JSON lines") from None
+        data = next((event for event in reversed(events) if isinstance(event, dict) and event.get("type") == "result"), None)
+        if data is None:
+            raise AdapterError(failed_code, "the program gave no result")
         failed = (result.returncode != 0 or data.get("is_error") is True or data.get("api_error") is not None
                   or data.get("subtype", "success") != "success")
         if failed:

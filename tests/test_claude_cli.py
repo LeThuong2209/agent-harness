@@ -105,7 +105,7 @@ def test_the_command_line_is_exactly_the_documented_one(make, fake_claude):
     argv = fake_claude.calls()[0]["argv"]
     system = build_system_prompt(Role.CODER, ACTIONS) + "\n" + TRANSCRIPT_NOTE + "\n" + ANSWER_NOTE
     assert argv[:-1] == [
-        "-p", "--output-format", "json", "--tools", "", "--no-session-persistence", "--setting-sources", "",
+        "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--no-session-persistence", "--setting-sources", "",
         "--disable-slash-commands", "--strict-mcp-config", "--model", "claude-sonnet-5-5", "--effort", "medium",
         "--system-prompt", system, "--json-schema",
     ]

@@ -54,6 +54,9 @@ _OLLAMA_OPTIONS = frozenset({"model", "timeout_s", "max_calls", "port"})
 _CLI_OPTIONS = frozenset({"model", "effort", "timeout_s", "max_calls"})
 # Lỗi liên quan tới log: không ghi được log thì không còn gì để tin, nên dừng hẳn.
 _FATAL_CODES = frozenset({"log_failed", "effect_unlogged"})
+# Lệnh trả lời một yêu cầu chờ duyệt, và các mã lỗi có thể nghĩa là yêu cầu đó không còn chờ.
+_ON_REQUEST = frozenset({"approve", "approve-rest", "deny", "deny-pause"})
+_GONE = frozenset({"unknown_request", "expired", "bad_state"})
 # (tên lệnh) -> (kiểu từng tham số, mô tả); kiểu có hậu tố `?` là tham số tùy chọn (đứng cuối);
 # kiểu `text` (đứng cuối, bắt buộc) nhận phần còn lại của dòng
 _COMMANDS = {
@@ -532,7 +535,12 @@ class Console:
         try:
             command = parse_command(line)
         except ConsoleError as exc:
-            self._say(f"error {exc.code}")
+            name, *rest = line.split() or [""]
+            asked = exc.code == "bad_arguments" and _SHORT.get(name, name) in _ON_REQUEST
+            if rest or not asked:
+                self._say(f"error {exc.code}")
+            if asked:
+                self._say_waiting()
             return True
         if command is None:
             return True
@@ -553,10 +561,12 @@ class Console:
             if exc.code in _FATAL_CODES:
                 raise
             self._say(f"error {exc.code}")
+            self._say_gone(command, exc.code)
         except ValueError as exc:
             # BusError mang `code`; ValueError khác là lỗi bất ngờ.
             for text in error_lines(exc):
                 self._say(text)
+            self._say_gone(command, getattr(exc, "code", None))
         except Exception:
             self._say("error internal")
         return True
@@ -648,9 +658,8 @@ class Console:
         for action_id in self._bus.take_new_approvals():
             line = self._request_line(action_id)
             if line is not None:
-                name = sanitize(action_id)
                 self._say(f"approval needed: {line}")
-                self._say(f"next: {self.mark}approve {name} or {self.mark}deny {name}")
+                self._say_choice(action_id)
         for agent_id, task_id, code in self._bus.take_refused_replies():
             agent, task = sanitize(agent_id), sanitize(task_id)
             self._say(f"agent {agent} in task {task}: two replies in a row were refused ({code}) and nothing in them ran; "
@@ -1091,6 +1100,25 @@ class Console:
             self._say(line)
         if shown == 0:
             self._say("no pending requests")
+
+    def _say_choice(self, action_id):
+        name = sanitize(action_id)
+        self._say(f"next: {self.mark}approve {name} or {self.mark}deny {name}")
+
+    def _say_waiting(self):
+        """Các yêu cầu đang chờ, mỗi cái kèm lệnh trả lời. Không bao giờ tự chọn, kể cả khi chỉ có một."""
+        waiting = [(action_id, line) for action_id in self._bus.pending_approvals() if (line := self._request_line(action_id)) is not None]
+        for action_id, line in waiting:
+            self._say(line)
+            self._say_choice(action_id)
+        if not waiting:
+            self._say("nothing is waiting for approval")
+
+    def _say_gone(self, command, code):
+        """`bad_state` cũng có khi agent đang dừng: yêu cầu còn chờ thì không nói là nó đã hết."""
+        if command.name in _ON_REQUEST and code in _GONE and command.args[0] not in self._bus.pending_approvals():
+            self._say(f"{command.args[0]} is not waiting for approval")
+            self._say_waiting()
 
     def _request_line(self, action_id):
         request = self._gateway.request(action_id)

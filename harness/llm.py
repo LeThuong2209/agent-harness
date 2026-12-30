@@ -30,6 +30,9 @@ DEFAULT_TIMEOUT = 300
 DEFAULT_HISTORY_CHARS = 60_000
 DEFAULT_MAX_FAILURES = 3
 DEFAULT_COOLDOWN = 300
+# Số tạm trong lúc model trả lời: khoảng hai ký tự một token (đo ở các lần chạy thật), và báo cho màn hình tối đa bốn lần mỗi giây.
+CHARS_PER_TOKEN = 2
+_LIVE_SECONDS = 0.25
 # Thế chỗ câu trả lời bị bỏ trong lịch sử: đúng định dạng, và không chép lại câu trả lời đó.
 _EMPTY_REPLY = '{"outputs": []}'
 _MODEL = re.compile(r"[A-Za-z0-9._:-]{1,64}")
@@ -312,6 +315,14 @@ class LlmAdapter(AgentAdapter):
         self._turns = None
         self._failures = 0
         self._opened_at = None
+        # `(task, model, token vào, token ra)` tạm của lần gọi đang chạy. `on_live` được gọi, có thể từ luồng đọc đầu ra, khi số đổi.
+        self._live = None
+        self._told_at = None
+        self.on_live = None
+
+    @property
+    def live(self):
+        return self._live
 
     @property
     def model(self):
@@ -384,6 +395,8 @@ class LlmAdapter(AgentAdapter):
         self._call_cancel = _Either(self._cancel, turn) if turn is not None else None
         if turn is not None:
             threading.Thread(target=self._watch_turn, args=(turn, finished), daemon=True).start()
+        self._live, self._told_at = (context.task_id, self._model, 0, 0), None
+        self._progress(prompt_chars // CHARS_PER_TOKEN, 0)
         try:
             reply = self._complete(system, prompt, self._model, self._effort, self._timeout)
             if isinstance(reply, Completion):
@@ -401,6 +414,7 @@ class LlmAdapter(AgentAdapter):
             # Không chép thông báo của lỗi lạ: nó có thể trích nội dung prompt hay câu trả lời.
             error = AdapterError("internal", "unexpected error while calling the model")
         finally:
+            self._live = None
             self._finish_call(finished)
         if turns is not None:
             self._turns = (self._turns or 0) + turns
@@ -430,6 +444,22 @@ class LlmAdapter(AgentAdapter):
     def take_tokens(self):
         spent, self._spent = self._spent, 0
         return spent
+
+    def _progress(self, taken, given):
+        """Số tạm của lần gọi đang chạy. Chỉ để hiển thị: trần, `usage` và log dùng số cuối. Tới muộn, sau khi lần gọi xong, thì bỏ."""
+        live = self._live
+        if live is None:
+            return
+        self._live = (*live[:2], taken, given)
+        now = self._clock()
+        if self.on_live is None or self._told_at is not None and now - self._told_at < _LIVE_SECONDS:
+            return
+        self._told_at = now
+        try:
+            self.on_live()
+        except Exception:
+            # Màn hình lỗi không được làm hỏng lần gọi model.
+            pass
 
     def _finish_call(self, finished):
         with self._turn_lock:
@@ -513,7 +543,7 @@ class _Either(threading.Event):
     def is_set(self):
         return self._first.is_set() or self._second.is_set()
 
-def _drain(proc, data, timeout, max_output, cancel=None):
+def _drain(proc, data, timeout, max_output, cancel=None, on_line=None):
     chunks = []
     state = {"size": 0, "too_large": False}
 
@@ -528,7 +558,19 @@ def _drain(proc, data, timeout, max_output, cancel=None):
             except OSError:
                 pass
 
+    def pass_on(rest):
+        """Đưa các dòng đã đủ cho `on_line`, trả lại phần còn dở."""
+        *lines, rest = rest.split(b"\n")
+        for line in lines:
+            try:
+                on_line(line)
+            except Exception:
+                # `on_line` chỉ để hiển thị tiến độ: lỗi của nó không được làm mất đầu ra.
+                pass
+        return rest
+
     def read():
+        rest = b""
         while True:
             chunk = proc.stdout.read1(65536)
             if not chunk:
@@ -539,6 +581,8 @@ def _drain(proc, data, timeout, max_output, cancel=None):
                 _kill_group(proc)
                 return
             chunks.append(chunk)
+            if on_line is not None:
+                rest = pass_on(rest + chunk)
 
     writer = threading.Thread(target=write, daemon=True)
     reader = threading.Thread(target=read, daemon=True)
@@ -586,10 +630,10 @@ def _check_files(files):
             raise AdapterError("bad_config", "file content must be a string")
     return files
 
-def run_process(argv, *, input_text, timeout, extra_env=None, max_output=MAX_OUTPUT, files=None, cancel=None):
+def run_process(argv, *, input_text, timeout, extra_env=None, max_output=MAX_OUTPUT, files=None, cancel=None, on_line=None):
     """Chạy một lệnh với môi trường tối thiểu trong thư mục tạm riêng; stdout có trần, stderr bị bỏ.
 
-    `cancel` (một `threading.Event`) đã đặt thì không chạy gì, đặt giữa chừng thì diệt cả nhóm tiến trình (`cancelled`). `files` (tên -> nội dung) được tạo sẵn trong thư mục đó với quyền 0600. Hết hạn thì diệt cả nhóm tiến trình. Thư mục tạm luôn bị xóa. Không bao giờ chép argv hay đầu ra vào lỗi.
+    `cancel` (một `threading.Event`) đã đặt thì không chạy gì, đặt giữa chừng thì diệt cả nhóm tiến trình (`cancelled`). `files` (tên -> nội dung) được tạo sẵn trong thư mục đó với quyền 0600. Hết hạn thì diệt cả nhóm tiến trình. Thư mục tạm luôn bị xóa. `on_line` nhận từng dòng (bytes) ngay khi có, từ luồng đọc. Không bao giờ chép argv hay đầu ra vào lỗi.
     """
     if not (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)):
         raise AdapterError("bad_config", "argv must be a non-empty list of strings")
@@ -617,6 +661,6 @@ def run_process(argv, *, input_text, timeout, extra_env=None, max_output=MAX_OUT
                                     stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError:
             raise AdapterError("unavailable", "the program cannot be started") from None
-        return _drain(proc, input_text.encode("utf-8"), timeout, max_output, cancel)
+        return _drain(proc, input_text.encode("utf-8"), timeout, max_output, cancel, on_line)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

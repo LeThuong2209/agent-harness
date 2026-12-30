@@ -206,7 +206,7 @@ def test_the_limits_mark_an_estimate():
     made, events = console()
     made._used = lambda: [("task_1", "m", 1, 1, 5, 5, True), ("task_2", "m", 1, 1, 5, 5, False)]
     made._step()
-    assert named(events, "limits")[0][0] == ["task_2  running", "  1 calls · 5 tokens", "task_1  running", "  7/14 calls · ~32k/50k tokens"]
+    assert named(events, "limits")[0][0] == ["task_2  running", "  1 calls · 5 tokens", "  m  10", "task_1  running", "  7/14 calls · ~32k/50k tokens"]
 
 def test_the_tasks_that_need_the_owner_or_still_work_come_first():
     states = {"task_1": "running", "task_2": "awaiting_merge", "task_3": "paused_time", "task_4": "done", "task_5": "waiting_approval", "task_6": "killed", "task_7": "awaiting_merge"}

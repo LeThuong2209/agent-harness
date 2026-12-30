@@ -778,6 +778,8 @@ class TuiConsole(Console):
         self._own = None
         # Các dòng lúc kết thúc phiên, để in lại ở màn hình thường.
         self.last = []
+        for _, adapter in self._model_adapters():
+            adapter.on_live = self._show_live
 
     def serve(self, lines, idle=1.0):
         # Việc đã giao trong scenario phải hiện trước những gì nó gây ra.
@@ -858,6 +860,10 @@ class TuiConsole(Console):
         self._send("drafts", [sanitize(task_id) for task_id, _ in self._gateway.unapplied()])
         self._send("stops", self._still_stopped())
 
+    def _show_live(self):
+        """Gọi trong lúc luồng lõi đang chờ model, có thể từ luồng đọc đầu ra: chỉ đọc, và chỉ gửi ô Limits."""
+        self._send("limits", self._limits())
+
     def _send(self, name, lines, *more):
         if self._sent.get(name, []) != lines:
             self._sent[name] = lines
@@ -893,16 +899,34 @@ class TuiConsole(Console):
                 "  " + render_args(request.args, _MAX_REQUEST)]
 
     def _limits(self):
-        """Hai dòng mỗi task; task đang chạy đứng đầu, rồi task đang dừng, và mới trước cũ. Chi tiết từng model ở `usage`."""
+        """Hai dòng mỗi task; task đang chạy đứng đầu, rồi task đang dừng, và mới trước cũ. Task đứng đầu và task đang gọi model có thêm
+        một dòng mỗi model. Lần gọi đang chạy được cộng số tạm; chi tiết từng agent ở `usage`."""
         tokens = {task_id: (used, limit) for task_id, used, limit in self._bus.task_tokens()}
-        guessed = {used[0] for used in self._used() if used[-1]}
+        lives = [live for _, adapter in self._model_adapters() if (live := adapter.live) is not None]
+        used_up = [(task_id, model, taken + given, guess) for task_id, model, _, _, taken, given, guess in self._used()]
+        used_up += [(task_id, model, taken + given, True) for task_id, model, taken, given in lives]
+        guessed = {task_id for task_id, _, _, guess in used_up if guess}
+        running = {(task_id, model) for task_id, model, _, _ in lives}
         tasks = [(task_id, self._bus.task_state(task_id), used, limit) for task_id, used, limit in self._bus.task_calls()]
         lines = []
         for task_id, state, used, limit in sorted(reversed(tasks), key=lambda task: _rank(task[1])):
             spent, most = tokens.get(task_id, (0, None))
+            spent += sum(taken + given for name, _, taken, given in lives if name == task_id)
             calls, total = _of(used, limit), ("~" if task_id in guessed else "") + _of(spent, most, _short)
             lines += [f"{sanitize(task_id)}  {state}", f"  {calls} calls · {total} tokens"]
+            if len(lines) == 2 or any(name == task_id for name, _ in running):
+                lines += _by_model([(model, count, guess, (task_id, model) in running) for name, model, count, guess in used_up if name == task_id])
         return lines
+
+def _by_model(items):
+    """Một dòng mỗi model, theo tên; `▲` là model đang trả lời. `items`: `(model, số token, có phần ước lượng, đang chạy)`."""
+    sums = {}
+    for model, count, guess, busy in items:
+        total, guessed, _ = sums.get(model, (0, False, False))
+        sums[model] = total + count, guessed or guess, busy
+    names = {model: sanitize(model) for model in sums}
+    width = max(map(len, names.values()), default=0)
+    return [f"  {names[model].ljust(width)}  {'~' if guess else ''}{_finer(total)}{' ▲' if busy else ''}" for model, (total, guess, busy) in sorted(sums.items())]
 
 def _rank(state):
     if state in ("running", "waiting_approval"):
@@ -915,6 +939,10 @@ def _of(used, limit, show=str):
 def _short(number):
     """Từ 10.000 thì tính theo nghìn, làm tròn xuống: ô này chỉ rộng 30 ở cửa sổ nhỏ nhất."""
     return f"{number:,}" if number < 10_000 else f"{number // 1000:,}k"
+
+def _finer(number):
+    """Như `_short` nhưng thêm một số lẻ, để thấy được số đang chạy."""
+    return f"{number:,}" if number < 10_000 else f"{number // 1000:,}.{number % 1000 // 100}k"
 
 _FILE_WORK = {"fs.read": "read", "fs.write": "write"}
 _TROUBLE = (Status.DENIED, Status.FAILED, Status.PAUSED)

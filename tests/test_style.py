@@ -120,8 +120,8 @@ def test_looking_again_forgets_the_older_version(second):
 def test_approve_still_needs_the_id():
     bus = FakeBus()
     bus.waiting = ["act_001"]
-    assert typed("approve", bus=bus) == ["error bad_arguments"] and typed("a", bus=bus) == ["error bad_arguments"]
-    assert bus.calls == []
+    assert typed("approve", bus=bus) == typed("a", bus=bus) == ["nothing is waiting for approval"]
+    assert {call[0] for call in bus.calls} == {"pending_approvals"}
 
 # ---------- màu ----------
 

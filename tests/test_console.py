@@ -243,6 +243,8 @@ def test_command_calls_the_matching_bus_method_and_reports_ok(line, call, output
 @pytest.mark.parametrize("line, name", [(line, call[0]) for line, call, _ in MAPPING if call[0] != "task_state"])
 def test_a_refused_command_prints_only_the_error_code(line, name):
     bus, out, console = fake_console()
+    # Yêu cầu vẫn còn chờ (agent đang dừng), nên không có thêm dòng nào.
+    bus.waiting = ["gw_1"]
     bus.errors[name] = BusError("bad_state", f"detail {MARKER}")
     assert console.handle(line) is True
     assert out.getvalue() == "error bad_state\n"
@@ -269,8 +271,8 @@ def test_help_lists_every_command():
 @pytest.mark.parametrize("line, code", [
     ("", None),
     ("delete gw_1", "unknown_command"),
-    ("approve", "bad_arguments"),
-    ("approve a b", "bad_arguments"),
+    ("pause", "bad_arguments"),
+    ("pause a b", "bad_arguments"),
     ("approve gw\x1b1", "bad_line"),
     ("approve " + "x" * (MAX_LINE + 1), "line_too_long"),
 ])
@@ -464,10 +466,6 @@ def test_raise_budget_lifts_a_tool_pause(world):
     assert w.bus.task_state("task_1") == "running"
 
 @pytest.mark.parametrize("line, code", [
-    ("approve nope", "unknown_request"),
-    ("approve-rest nope", "unknown_request"),
-    ("deny nope", "unknown_request"),
-    ("deny-pause nope", "unknown_request"),
     ("pause nobody", "unknown_agent"),
     ("resume nobody", "unknown_agent"),
     ("kill nobody", "unknown_agent"),
@@ -484,7 +482,11 @@ def test_refusals_from_the_bus_print_their_code(world, line, code):
 def test_approving_twice_is_refused(waiting):
     w, action_id = waiting
     type_(w, f"approve {action_id}")
-    assert type_(w, f"approve {action_id}") == "error unknown_request\n"
+    assert type_(w, f"approve {action_id}") == f"error unknown_request\n{action_id} is not waiting for approval\nnothing is waiting for approval\n"
+
+@pytest.mark.parametrize("name", ["approve", "approve-rest", "deny", "deny-pause"])
+def test_an_unknown_request_is_refused_by_the_bus(world, name):
+    assert type_(world(), f"{name} nope").splitlines() == ["error unknown_request", "nope is not waiting for approval", "nothing is waiting for approval"]
 
 def test_approving_while_the_agent_is_paused_is_refused_and_keeps_the_request(waiting):
     w, action_id = waiting
@@ -567,8 +569,8 @@ def test_a_refused_command_does_not_stop_the_loop(world):
     w = world()
     assert w.console.serve(IdleQueue(items=["approve nope", "bogus", "pending", EOF])) == 0
     lines = w.out.getvalue().splitlines()
-    assert lines[:3] == ["error unknown_request", "error unknown_command", "no pending requests"]
-    assert len(lines) == 4 and lines[3].startswith("anchor ")
+    assert lines[0] == "error unknown_request" and lines[3:5] == ["error unknown_command", "no pending requests"]
+    assert len(lines) == 6 and lines[5].startswith("anchor ")
 
 def test_a_fatal_error_in_run_stops_with_exit_1_and_names_the_code():
     bus, out, console = fake_console()
@@ -1082,7 +1084,7 @@ def test_killtask_cancels_the_waiting_request_and_keeps_the_file(waiting):
     w, action_id = waiting
     assert type_(w, "killtask task_1") == "ok killtask task_1\n"
     assert type_(w, "pending") == "no pending requests\n"
-    assert type_(w, f"approve {action_id}") == "error unknown_request\n"
+    assert type_(w, f"approve {action_id}").startswith("error unknown_request\n")
     assert (w.root / FILE).exists()
 
 @pytest.mark.parametrize("line", ["killtask task_1", "killtask coder_1"])
