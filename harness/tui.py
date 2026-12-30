@@ -30,6 +30,8 @@ MIN_ROWS, MIN_COLS = 24, 80
 # Hội thoại chỉ giữ chừng này dòng trên màn hình; log vẫn đủ. Ô kết quả không có trần: diff phải đọc được hết.
 MAX_CHAT = 5000
 _MIN_SIDE = 30
+# Không có yêu cầu chờ thì cột phải không rộng hơn mức này: vừa đủ cho các dòng thường gặp của ô Limits.
+_IDLE_SIDE = 36
 _MIN_LIMITS = 3
 # Lệnh gõ trong giao diện này phải bắt đầu bằng dấu này; chữ khác là lời nói với agent. Nó được bỏ đi trước khi gửi, nên lõi nhận đúng lệnh như ở CLI thường.
 MARK = "/"
@@ -600,12 +602,14 @@ class Areas:
 
 def layout(rows, cols, wanted=None, *, waiting=False, reading=False, typed=1):
     """`wanted`: số hàng ô Result cần (0: ô và tiêu đề của nó không hiện); ô chỉ cao chừng đó (tối đa nửa cửa sổ), phần còn lại dành cho Chat.
-    `waiting`: có yêu cầu chờ duyệt; không có thì ô Requests chỉ chiếm một hàng.
+    `waiting`: có yêu cầu chờ duyệt; không có thì ô Requests chỉ chiếm một hàng và cột phải hẹp lại.
     `reading`: đang đọc diff; ô Result được lấy gần hết cửa sổ nếu cần. `typed`: số hàng của ô gõ lệnh."""
     if rows < MIN_ROWS or cols < MIN_COLS:
         return None
     rows -= typed - 1
     right = max(_MIN_SIDE, (cols - 3) * 2 // 5)
+    if not waiting:
+        right = min(right, _IDLE_SIDE)
     bottom = rows - 6 - _MIN_TOP if reading else rows - 5 - (rows - 5) // 2
     if wanted is not None:
         bottom = min(bottom, max(wanted, _MIN_RESULT))

@@ -650,7 +650,7 @@ def test_a_conversation_without_any_command(env, terminal):
                                     "new_task": {"to": "lead_1", "rules": "be brief", "max_calls": 14, "max_tokens": 50000, "max_hop": 20, "time_limit": 900}}), encoding="utf-8")
     path.chmod(0o600)
     window = terminal(env, argv=["work", env["workspace"]])
-    window.wait("to lead_1 · new task", "it goes to lead_1", "@coder_1 why", "type /apply", "no task yet")
+    window.wait("to lead_1 · new task", "it goes to lead_1", "@coder_1 why", "/apply.", "no task yet")
     window.type("/chan")
     window.wait("/changes [<task>]", "Tab fills in")
     window.type("\t")

@@ -412,3 +412,52 @@ def test_the_console_names_the_agents_of_the_project_once(project):
     made._publish()
     made._publish()
     assert named(events, "agents") == [([(agent.agent_id, agent.role.value) for agent in project.scenario.agents],)]
+
+# ---------- G3: cột phải hẹp lại khi không có yêu cầu chờ ----------
+
+@pytest.mark.parametrize("cols, right", [(80, 30), (92, 35), (95, 36), (104, 36), (140, 36), (250, 36)])
+def test_the_right_column_is_narrow_while_nothing_waits(cols, right):
+    areas = layout(40, cols, 0)
+    assert areas.right == right and areas.left + areas.right + 3 == cols
+
+@pytest.mark.parametrize("cols, right", [(80, 30), (104, 40), (140, 54), (250, 98)])
+def test_a_request_gets_the_wide_column(cols, right):
+    areas = layout(40, cols, 0, waiting=True)
+    assert areas.right == right and areas.left + areas.right + 3 == cols
+
+@pytest.mark.parametrize("line", ["  20/20 calls · ~9,999/90k tokens", "  100/100 calls · ~100k/100k tokens", "task_12  waiting for your answer", "task_12  paused: out of messages", "  claude-sonnet-5-6  ~16.2k ▲"])
+def test_the_usual_lines_of_the_limits_fit_in_the_narrow_column(line):
+    made = session((40, 120))
+    made.event("limits", [line])
+    assert has(made, f"│{line}", (40, 120))
+
+def test_the_columns_move_when_a_request_comes_and_when_it_is_answered():
+    made, size = session((40, 140)), (40, 140)
+    def middle():
+        return text_of(made, size)[0].index("┬")
+    narrow = middle()
+    made.event("pending", ["act_001 fs.delete"], 1)
+    wide = middle()
+    made.event("pending", [], 0)
+    assert (narrow, wide, middle()) == (102, 84, 102)
+
+def test_old_lines_being_read_stay_when_the_columns_move():
+    made, size = session((24, 140)), (24, 140)
+    for number in range(100):
+        made.event("chat", f"chat {number} " + "word " * 18)
+    text_of(made, size)
+    for _ in range(3):
+        made.key("pgup")
+    first = text_of(made, size)[1].split()[1]
+    made.event("pending", ["act_001 fs.delete"], 1)
+    assert text_of(made, size)[1].split()[1] == first
+    made.event("pending", [], 0)
+    assert text_of(made, size)[1].split()[1] == first
+
+def test_the_newest_line_stays_in_sight_when_the_columns_move():
+    made, size = session((24, 140)), (24, 140)
+    for number in range(100):
+        made.event("chat", f"chat {number} " + "word " * 18)
+    text_of(made, size)
+    made.event("pending", ["act_001 fs.delete"], 1)
+    assert has(made, "chat 99 ", size)
