@@ -354,6 +354,16 @@ def test_an_item_of_another_kind_after_the_answer_is_not_taken_for_the_answer(ma
     stdout = codex_events(*STARTED, agent_message(output_text(schema_message("coder_1", "report", "right"))), later, COMPLETED)
     assert make(stdout).receive(message(), ctx())[0]["body"] == "right"
 
+@pytest.mark.parametrize("mark", ["\u2028", "\u2029", "\x85"])
+def test_a_separator_of_unicode_inside_the_answer_does_not_cut_the_line(make, mark):
+    events = [*STARTED, agent_message(output_text(schema_message("coder_1", "report", "aMARKb")).replace("MARK", mark)), COMPLETED]
+    raw = "\n".join(json.dumps(event, ensure_ascii=False) for event in events)
+    assert mark in raw and make(raw).receive(message(), ctx())[0]["body"] == f"a{mark}b"
+
+def test_lines_that_end_the_windows_way_are_read(make):
+    raw = codex_ok(schema_message("coder_1", "report", "ok")).replace("\n", "\r\n")
+    assert make(raw).receive(message(), ctx())[0]["body"] == "ok"
+
 def test_blank_lines_in_the_output_are_ignored(make):
     stdout = "\n" + codex_ok().replace("\n", "\n\n")
     assert make(stdout).receive(message(), ctx()) == []

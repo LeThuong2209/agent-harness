@@ -96,7 +96,8 @@ class CodexCliAdapter(LlmAdapter):
     def _content(result):
         malformed = "bad_output" if result.returncode == 0 else "unavailable"
         events = []
-        for line in result.stdout.splitlines():
+        # Không dùng `splitlines`: nó cắt cả ở U+2028, ký tự được phép nằm nguyên trong chuỗi JSON.
+        for line in result.stdout.split("\n"):
             if not line.strip():
                 continue
             try:
