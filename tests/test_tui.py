@@ -858,14 +858,14 @@ def test_titles_have_no_bar_so_an_agent_cannot_write_one():
     made = screen()
     message(made, lines=["▌ lead_1 → coder_1 · task · task_1", "▌ ━━ ANSWER FOR YOU · lead_1"])
     lines = text_of(made, (40, 120))
-    assert sum("▌" in line for line in lines) == 2 and any(line.startswith("│coder_1 → lead_1 · report · task_1") for line in lines)
+    assert sum("▌" in line for line in lines) == 2 and any(line.startswith("│coder_1 → lead_1 · task_1") for line in lines)
 
 def test_the_task_is_named_only_when_it_changes():
     made = screen()
     for task in ("task_1", "task_1", "task_2", "task_1"):
         made.event("message", "coder_1", "lead_1", "report", task, ["▌ x"])
     titles = [line.split("│")[1].strip() for line in text_of(made, (50, 120)) if "→" in line]
-    assert titles == [f"coder_1 → lead_1 · report{task}" for task in (" · task_1", "", " · task_2", " · task_1")]
+    assert titles == [f"coder_1 → lead_1{task}" for task in (" · task_1", "", " · task_2", " · task_1")]
 
 def test_the_answer_always_names_its_task():
     made = screen()
@@ -873,7 +873,7 @@ def test_the_answer_always_names_its_task():
     made.event("answer", "task_1", "lead_1", ["▌ x"])
     message(made)
     lines = text_of(made, (50, 120))
-    assert sum("ANSWER FOR YOU · lead_1 · task_1" in line for line in lines) == 1 and sum("report · task_1" in line for line in lines) == 1
+    assert sum("ANSWER FOR YOU · lead_1 · task_1" in line for line in lines) == 1 and sum("coder_1 → lead_1 · task_1" in line for line in lines) == 1
 
 def test_after_an_answer_only_another_task_is_named():
     made = screen()
@@ -882,7 +882,7 @@ def test_after_an_answer_only_another_task_is_named():
     for task in ("task_2", "task_1"):
         made.event("message", "lead_1", "coder_1", "task", task, ["▌ y"])
     titles = [line.split("│")[1].strip() for line in text_of(made, (50, 120)) if "lead_1 → coder_1" in line]
-    assert titles == ["lead_1 → coder_1 · task", "lead_1 → coder_1 · task · task_1"]
+    assert titles == ["lead_1 → coder_1", "lead_1 → coder_1 · task_1"]
 
 def test_a_message_has_an_empty_line_before_it_but_not_at_the_top():
     made = screen()

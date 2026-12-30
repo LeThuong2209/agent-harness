@@ -205,14 +205,14 @@ def test_the_state_command_keeps_its_code():
     assert "ok state task_1 awaiting_merge" in [text for text, _ in named(events, "result")]
 
 @pytest.mark.parametrize("body, own, notes", [
-    ("blue\n\nFiles\n- a", "blue", ["note: the harness added 3 lines: file names and working rules"]),
-    ("blue\nFiles", "blue", ["note: the harness added 1 line: file names and working rules"]),
+    ("blue\n\nFiles\n- a", "blue", ["+ 3 lines from the harness"]),
+    ("blue\nFiles", "blue", ["+ 1 line from the harness"]),
     ("blue", "blue", []),
-    ("\n".join("abcdefghij") + "\nFiles", "\n".join("abcdefghij"), ["note: 2 more lines were sent with this message", "note: the harness added 1 line: file names and working rules"]),
+    ("\n".join("abcdefghij") + "\nFiles", "\n".join("abcdefghij"), ["note: 2 more lines were sent with this message", "+ 1 line from the harness"]),
 ])
 def test_lines_of_the_harness_are_named_as_such(body, own, notes):
     made, events = console()
     made._own = own
     made._bus.history = (said(body, from_="human", to="lead_1"),)
     made._step()
-    assert [text for text, _ in named(events, "chat") if text.startswith("note:")] == notes
+    assert [text for text, _ in named(events, "chat") if text.startswith(("note:", "+ "))] == notes

@@ -35,7 +35,7 @@ from test_review import reviewed
     ("\n", "enter"), ("\r", "enter"), (curses.KEY_ENTER, "enter"), ("\t", "tab"), ("\x7f", "backspace"), ("\b", "backspace"),
     (curses.KEY_BACKSPACE, "backspace"), (curses.KEY_DC, "delete"), (curses.KEY_LEFT, "left"), (curses.KEY_RIGHT, "right"),
     (curses.KEY_UP, "up"), (curses.KEY_DOWN, "down"), (curses.KEY_HOME, "home"), (curses.KEY_END, "end"), ("\x01", "home"), ("\x05", "end"),
-    (curses.KEY_PPAGE, "pgup"), (curses.KEY_NPAGE, "pgdn"), ("\x02", "pgup"), ("\x06", "pgdn"), ("ế", "ế"), ("a", "a"),
+    (curses.KEY_PPAGE, "pgup"), (curses.KEY_NPAGE, "pgdn"), ("\x02", "pgup"), ("\x06", "pgdn"), ("\x0e", "next"), ("\x10", "prev"), ("ế", "ế"), ("a", "a"),
     (curses.KEY_RESIZE, ""), (curses.KEY_F1, ""), (99999, ""),
 ])
 def test_keys_of_the_terminal_get_a_name(raw, name):
@@ -116,7 +116,7 @@ def test_only_the_words_of_the_owner_are_shown_for_a_new_task():
     made._own = "make it blue"
     made._bus.history = (said("make it blue\n\nFiles of the project\n- a", from_="human", to="lead_1"),)
     made._step()
-    assert named(events, "message")[0][-1] == ["▌ make it blue"] and ("chat", "note: the harness added 3 lines: file names and working rules", None) in events
+    assert named(events, "message")[0][-1] == ["▌ make it blue"] and ("chat", "+ 3 lines from the harness", "note") in events
 
 @pytest.mark.parametrize("from_, count", [("human", 8), ("lead_1", 100)])
 def test_short_requests_and_the_words_of_agents_are_never_cut(from_, count):
@@ -621,7 +621,7 @@ def after_screen(text):
 def test_a_whole_task_from_the_first_message_to_goodbye(env, terminal):
     env["scenario"].write_text(TALK, encoding="utf-8")
     window = terminal(env, size=(60, 110))
-    lines = window.wait("human → lead_1 · task · task_1", "lead_1 → coder_1 · task ", "▌ please-write-it", "· coder_1 wrote workspace/src/new.py", "━━ ANSWER FOR YOU · lead_1 · task_1 ━", "▌ all-done-here", "Chat",
+    lines = window.wait("You → lead_1 · task_1", "lead_1 → coder_1 ", "▌ please-write-it", "· coder_1 wrote workspace/src/new.py", "━━ ANSWER FOR YOU · lead_1 · task_1 ━", "▌ all-done-here", "Chat",
                         "Requests", "Limits", "4 calls", "> ")
     assert {tui.cells(line) for line in lines} == {110} and lines[0][0] + lines[0][-1] + lines[-1][0] + lines[-1][-1] == "┌┐└┘"
     where = [next(i for i, line in enumerate(lines) if word in line) for word in ("start-now", "please-write-it", "coder_1 wrote", "written", "ANSWER")]

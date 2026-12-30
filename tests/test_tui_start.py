@@ -7,8 +7,9 @@ from harness.project import load_project
 from harness.tui import cells, layout
 from test_console import FakeGateway, FakeLog
 from test_project import folder
+from test_review import change, reviewed
 from test_tui import changes, enter, message, screen, text_of
-from test_tui_run import Bus, named
+from test_tui_run import Bus, console, named, said
 
 # G1: lúc mới mở (lời chào, ô Result chỉ hiện khi có gì, phím cuộn đi vào Chat). G2: gợi ý tên lệnh và tên agent.
 
@@ -461,3 +462,288 @@ def test_the_newest_line_stays_in_sight_when_the_columns_move():
     text_of(made, size)
     made.event("pending", ["act_001 fs.delete"], 1)
     assert has(made, "chat 99 ", size)
+
+# ---------- G4: tên dễ hiểu trong Chat ----------
+
+def titles(made, size=(50, 120)):
+    return [line.split("│")[1].strip() for line in text_of(made, size) if "→" in line]
+
+def send(made, from_, to, task="task_1", type_="report"):
+    made.event("message", from_, to, type_, task, ["▌ x"])
+
+def test_agents_are_called_by_their_role_and_the_owner_is_you():
+    made = session()
+    for from_, to in (("human", "lead_1"), ("lead_1", "coder_1"), ("verifier_1", "lead_1"), ("coder_1", "human")):
+        send(made, from_, to)
+    assert titles(made) == ["You → Lead · task_1", "Lead → Coder", "Verifier → Lead", "Coder → You"]
+
+@pytest.mark.parametrize("type_", ["task", "question", "report", "review"])
+def test_the_type_of_a_message_is_not_shown(type_):
+    made = session()
+    send(made, "lead_1", "coder_1", type_=type_)
+    assert titles(made) == ["Lead → Coder · task_1"]
+
+def test_a_role_of_two_words_is_written_as_two_words():
+    made = session()
+    made.event("agents", [("lead_1", "lead"), ("reader_1", "doc_reader")])
+    send(made, "reader_1", "lead_1")
+    assert titles(made) == ["Doc Reader → Lead · task_1"]
+
+def test_two_agents_with_one_role_keep_their_own_names():
+    made = session()
+    made.event("agents", [("lead_1", "lead"), ("coder_1", "coder"), ("coder_2", "coder")])
+    send(made, "coder_1", "lead_1")
+    send(made, "coder_2", "lead_1")
+    assert titles(made) == ["coder_1 → Lead · task_1", "coder_2 → Lead"]
+
+def test_a_name_that_belongs_to_another_agent_is_never_used():
+    made = session()
+    made.event("agents", [("coder", "verifier"), ("writer", "coder")])
+    send(made, "writer", "coder")
+    assert titles(made) == ["writer → Verifier · task_1"]
+
+def test_an_agent_may_be_called_like_its_own_role():
+    made = session()
+    made.event("agents", [("lead", "lead"), ("coder", "coder")])
+    send(made, "lead", "coder")
+    assert titles(made) == ["Lead → Coder · task_1"]
+
+def test_without_a_project_the_agents_keep_their_names():
+    made = screen()
+    send(made, "human", "lead_1")
+    assert titles(made) == ["You → lead_1 · task_1"]
+
+def test_the_answer_and_the_work_use_the_same_names():
+    made = session()
+    made.event("work", "coder_1", "write", "src/a.py")
+    made.event("work", "coder_1", "write", "src/b.py")
+    made.event("answer", "task_1", "lead_1", ["▌ done"])
+    assert has(made, "· Coder wrote 2 files: a.py, b.py", (40, 120)) and has(made, "ANSWER FOR YOU · Lead · task_1", (40, 120))
+
+def test_work_of_two_agents_is_not_joined_because_of_their_names():
+    made = session()
+    made.event("agents", [("coder_1", "coder"), ("coder_2", "coder")])
+    made.event("work", "coder_1", "read", "src/a.py")
+    made.event("work", "coder_2", "read", "src/b.py")
+    assert has(made, "· coder_1 read src/a.py") and has(made, "· coder_2 read src/b.py")
+
+def test_what_is_typed_and_sent_keeps_the_real_name():
+    made = session()
+    assert "to lead_1 · new task" in text_of(made)[-4]
+    type_in(made, "@co")
+    made.key("tab")
+    assert typed(made) == "@coder_1 "
+
+def test_the_names_are_known_before_the_first_message(project):
+    events, gateway, bus = [], FakeGateway({}), Bus()
+    gateway.unapplied = lambda: []
+    bus.history = (said("blue", from_="coder_1", to="lead_1"),)
+    made = tui.TuiConsole(bus, gateway, FakeLog(), post=lambda *event: events.append(event))
+    made.project = project
+    made._publish()
+    names = [event[0] for event in events]
+    assert names.index("agents") < names.index("message")
+
+def test_the_line_about_added_text_is_dim_and_short():
+    made = session()
+    made.event("chat", "+ 13 lines from the harness", "note")
+    row = next(row for row in made.render(24, 80, 100.0)[0] if any("+ 13 lines" in text for text, _ in row))
+    assert next(color for text, color in row if "+ 13 lines" in text) == "\x1b[2m"
+
+# ---------- G5: đọc thay đổi của nhiều tệp ----------
+
+def files_of(made, *files, before=0, size=(24, 80)):
+    """Hiện thay đổi của các tệp `(đường dẫn, số dòng)`."""
+    made.event("command", "changes task_1")
+    for number in range(before):
+        made.event("result", f"warning: {number}")
+    for path, count in files:
+        made.event("result", f"modified path={path}", "file")
+        for number in range(count):
+            made.event("result", f"  | +{path} {number} ", "diff")
+    made.event("done")
+    return text_of(made, size)
+
+def title(made, size=(24, 80)):
+    return next(line for line in text_of(made, size) if "Result" in line).split("[")[-1].split("]")[0]
+
+THREE = (("src/a.py", 30), ("src/b.py", 30), ("src/c.py", 30))
+
+def test_the_title_names_the_file_on_the_screen():
+    made = session()
+    files_of(made, *THREE)
+    assert title(made) == "Result · file 1/3 · 15% · src/a.py"
+
+def test_keys_go_to_the_next_file_and_back():
+    made, seen = session(), []
+    files_of(made, *THREE)
+    for key in ("next", "next", "prev", "prev", "prev"):
+        made.key(key)
+        seen.append((title(made).split(" · ")[1], text_of(made)[6].strip("│ ")))
+    assert seen == [("file 2/3", "modified path=src/b.py"), ("file 3/3", "modified path=src/c.py"), ("file 2/3", "modified path=src/b.py"),
+                    ("file 1/3", "modified path=src/a.py"), ("file 1/3", "modified path=src/a.py")]
+
+def test_the_first_file_comes_with_the_warnings_above_it():
+    made = session()
+    files_of(made, *THREE, before=2)
+    assert title(made).startswith("Result · file 1/3")
+    made.key("next")
+    assert title(made).startswith("Result · file 2/3")
+    made.key("prev")
+    assert has(made, "warning: 0") and title(made).startswith("Result · file 1/3")
+
+def test_scrolling_changes_the_file_in_the_title():
+    made = session()
+    files_of(made, *THREE)
+    for _ in range(3):
+        made.key("pgdn")
+        text_of(made)
+    assert title(made).startswith("Result · file 2/3")
+
+def test_scrolling_after_a_jump_goes_on_from_there():
+    made = session()
+    files_of(made, *THREE)
+    made.key("next")
+    text_of(made)
+    made.key("pgdn")
+    assert has(made, "src/b.py 12 ") and not has(made, "modified path=src/b.py")
+    made.key("next")
+    assert title(made).startswith("Result · file 3/3")
+
+def test_short_files_at_the_end_can_all_be_reached():
+    made, seen = session(), []
+    files_of(made, ("a", 40), ("b", 1), ("c", 1), ("d", 1))
+    for key in ("next", "next", "next", "next", "prev", "prev"):
+        made.key(key)
+        seen.append(title(made).split(" · ")[1])
+    assert seen == ["file 2/4", "file 3/4", "file 4/4", "file 4/4", "file 3/4", "file 2/4"]
+
+def test_at_the_end_the_last_file_is_named():
+    made = session()
+    files_of(made, ("a", 40), ("b", 1), ("c", 1))
+    made.key("end")
+    assert title(made).startswith("Result · file 3/3")
+
+def test_a_jump_that_does_not_show_the_end_is_not_reading():
+    made = session()
+    files_of(made, *THREE)
+    made.key("next")
+    text_of(made)
+    assert enter(made, "apply task_1") is None
+
+def test_a_jump_that_shows_the_last_line_counts_like_the_end_key():
+    made = session()
+    files_of(made, ("a", 40), ("b", 1))
+    made.key("next")
+    text_of(made)
+    assert title(made) == "Result · file 2/2 · read · b" and enter(made, "apply task_1") == "apply task_1"
+
+def test_a_jump_stays_on_its_file_when_the_window_changes():
+    made = session()
+    files_of(made, ("a", 40), ("b" * 100, 60), ("c", 60))
+    made.key("next")
+    made.key("next")
+    for size in ((24, 80), (40, 140), (30, 90)):
+        assert "file 3/3" in "".join(text_of(made, size)) and has(made, "modified path=c", size)
+
+def test_changes_that_fit_need_no_file_in_the_title():
+    made = session()
+    files_of(made, ("a", 1), ("b", 1))
+    made.key("next")
+    assert title(made) == "Result"
+
+def test_the_jump_brings_the_focus_to_the_changes():
+    made = session()
+    files_of(made, *THREE)
+    made.key("tab")
+    made.key("next")
+    assert title(made).startswith("Result · file 2/3") and has(made, "[Result")
+
+@pytest.mark.parametrize("key", ["next", "prev"])
+def test_without_files_the_keys_do_nothing(key):
+    made = session()
+    for number in range(100):
+        made.event("chat", f"chat {number} ")
+    before = text_of(made)
+    assert made.key(key) is None and text_of(made) == before
+    made.event("command", "help")
+    made.event("result", "modified path=x")
+    made.key("tab")
+    before = text_of(made)
+    assert made.key(key) is None and text_of(made) == before
+
+def test_only_the_harness_can_start_a_file():
+    made = session()
+    made.event("command", "changes task_1")
+    made.event("result", "modified path=real", "file")
+    for number in range(50):
+        made.event("result", "  | modified path=fake", "diff")
+    made.event("done")
+    assert "file 1/1" in title(made)
+
+def test_a_path_cannot_hide_or_fake_how_much_was_read():
+    made = session()
+    files_of(made, ("x/" * 60 + "a.py · read", 50))
+    assert title(made).startswith("Result · file 1/1 · 13% · …") and title(made).endswith("a.py · read")
+    assert {cells(line) for line in text_of(made)} == {80}
+
+def test_a_path_with_equal_signs_is_shown_whole():
+    made = session()
+    files_of(made, ("a path=b", 50))
+    assert title(made).endswith(" · a path=b")
+
+@pytest.mark.parametrize("line, name", [("created mode=0644 path=a b.py", "a b.py"), ("modified mode=0644->0755 path=c", "c"), ("deleted path!=d\\x07", "d\\x07")])
+def test_the_path_is_taken_from_every_kind_of_title(line, name):
+    made = session()
+    made.event("command", "changes task_1")
+    made.event("result", line, "file")
+    for number in range(50):
+        made.event("result", "  | +x", "diff")
+    assert title(made).endswith(f" · {name}")
+
+def test_a_new_command_forgets_the_files():
+    made = session()
+    files_of(made, *THREE)
+    made.key("next")
+    made.event("command", "help")
+    for number in range(50):
+        made.event("result", f"row {number}")
+    assert "file" not in title(made)
+
+def test_the_status_line_names_the_keys_when_there_are_several_files():
+    made = session()
+    files_of(made, *THREE)
+    assert has(made, "Ctrl-N next file") and has(made, "Ctrl-P")
+    files_of(made, THREE[0])
+    assert not has(made, "Ctrl-N")
+
+def test_the_keys_leave_the_line_being_typed_alone():
+    made = session()
+    files_of(made, *THREE)
+    type_in(made, "hello")
+    made.key("next")
+    assert typed(made) == "hello"
+
+def test_the_console_marks_the_first_line_of_each_file():
+    made, events = console(review=reviewed(files=[(change(b"x\n", b"y\n"), b"x\n", b"y\n")] * 2))
+    made.handle("changes task_1")
+    assert [event[0] for event in named(events, "result") if event[-1] == "file"] == ["modified path=src/a.py"] * 2
+
+def test_a_file_begins_with_its_own_title():
+    made = session()
+    files_of(made, ("a", 12), ("b", 40))
+    made.key("pgdn")
+    assert text_of(made)[6].strip("│ ") == "modified path=b" and title(made).startswith("Result · file 2/2")
+
+def test_a_smaller_window_still_starts_at_the_file_that_was_chosen():
+    made = session()
+    files_of(made, ("a", 40), ("b", 20), size=(40, 140))
+    made.key("next")
+    text_of(made, (40, 140))
+    assert text_of(made)[6].strip("│ ") == "modified path=b"
+
+def test_the_title_of_a_file_is_bold():
+    made = session()
+    files_of(made, *THREE)
+    row = made.render(24, 80, 100.0)[0][6]
+    assert next(color for text, color in row if "modified path=src/a.py" in text) == "\x1b[1m"

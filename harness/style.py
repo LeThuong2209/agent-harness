@@ -23,7 +23,7 @@ _STARTS = (
     (re.compile(r"report "), _BOLD),
     (re.compile(r"note: |\* "), _DIM),
 )
-_KINDS = {"title": _BOLD, "command": _CYAN, "quote": None, "near": _YELLOW, "over": _RED}
+_KINDS = {"title": _BOLD, "command": _CYAN, "quote": None, "near": _YELLOW, "over": _RED, "note": _DIM, "file": _BOLD}
 # Thanh mức dùng: số ô, và phần trăm từ đó thanh chuyển vàng.
 _CELLS = 20
 _NEAR = 80

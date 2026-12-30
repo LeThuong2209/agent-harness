@@ -1072,7 +1072,7 @@ class Console:
             hidden += partial
             escaped = escaped or any(map(is_escaped, lines))
             for index, line in enumerate(lines):
-                self._say(line, "diff" if index else "title")
+                self._say(line, "diff" if index else "file")
         if escaped:
             self._say("note: lines marked |! hold control characters, shown as \\x.. or \\u....; a real backslash there is doubled")
         for run in review.runs:

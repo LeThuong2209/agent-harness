@@ -101,6 +101,14 @@ def _clip(text, width):
     """Cắt cho vừa `width` ô; `…` cho biết còn chữ."""
     return text if cells(text) <= width else text[:_cut(text, width - 1)] + "…"
 
+def _clip_start(text, width):
+    """Như `_clip`, nhưng giữ phần cuối: tên tệp quan trọng hơn thư mục."""
+    if cells(text) <= width:
+        return text
+    while text and cells(text) > width - 1:
+        text = text[1:]
+    return "…" + text
+
 def wrap(text, width):
     """Cắt một dòng thành nhiều hàng. Bỏ dấu ở đầu các hàng sau (bốn ký tự, hai với lời của agent) rồi nối lại thì được đúng dòng gốc."""
     end = _break(text, width)
@@ -111,6 +119,9 @@ def wrap(text, width):
         rows.append(mark + rest[:end])
         rest = rest[end:]
     return rows
+
+# Phần trước đường dẫn trong dòng tiêu đề của một tệp (`review.render`).
+_FILE_TITLE = re.compile(r"\A\w+ (?:mode=\S+ )?path!?=")
 
 # ---------- ô có cuộn ----------
 
@@ -123,6 +134,9 @@ class Pane:
 
     def clear(self):
         self._lines, self._rows, self._counts = [], [], []
+        # Tệp của phần thay đổi: `(số thứ tự dòng tiêu đề, đường dẫn)`, và hàng của từng tiêu đề. `_jumped`: tệp vừa nhảy tới, tới khi cuộn.
+        self._files, self._file_rows = [], []
+        self._jumped = None
         self._width = None
         self._height = 0
         self._top = 0
@@ -131,6 +145,8 @@ class Pane:
         self.seen_end = False
 
     def add(self, text, kind=None):
+        if kind == "file":
+            self._files.append((len(self._lines), _FILE_TITLE.sub("", text)))
         self.put(text, _YELLOW if kind == "alert" else Style.code(text, kind))
 
     def put(self, text, color):
@@ -159,6 +175,8 @@ class Pane:
         if text.startswith(_RULE):
             rows[-1] += "━" * (self._width - cells(rows[-1]))
         rows = [(row, color) for row in rows]
+        if len(self._file_rows) < len(self._files) and self._files[len(self._file_rows)][0] == len(self._counts):
+            self._file_rows.append(len(self._rows))
         self._rows += rows
         self._counts.append(len(rows))
 
@@ -185,7 +203,7 @@ class Pane:
                 break
             passed += count
             first += 1
-        self._width, self._rows, self._counts = width, [], []
+        self._width, self._rows, self._counts, self._file_rows = width, [], [], []
         for line in self._lines:
             self._wrap(line)
         if self._top:
@@ -200,7 +218,32 @@ class Pane:
     def _last_top(self):
         return max(self._total() - self._height, 0)
 
+    def _file_top(self, index):
+        # Tệp đầu tiên đi cùng các cảnh báo đứng trên nó.
+        return min(self._file_rows[index], self._last_top()) if index else 0
+
+    def _file(self):
+        """Tệp đang đọc: tệp vừa nhảy tới, tệp cuối nếu đang ở cuối, không thì tệp của hàng trên cùng."""
+        if self._jumped is not None:
+            return self._jumped
+        if self._top == self._last_top():
+            return len(self._files) - 1
+        return max(sum(row <= self._top for row in self._file_rows) - 1, 0)
+
+    def jump(self, step):
+        """Sang tệp kế tiếp hoặc tệp trước; hết thì ở nguyên."""
+        self._jumped = min(max(self._file() + step, 0), len(self._files) - 1)
+        self._top = self._file_top(self._jumped)
+
+    def files(self):
+        """`(tệp đang đọc, tính từ 1, số tệp, đường dẫn)`; `None` khi không có tệp nào hoặc mọi hàng đều vừa màn hình."""
+        if not self._files or self._total() <= self._height:
+            return None
+        at = self._file()
+        return at + 1, len(self._files), self._files[at][1]
+
     def scroll(self, delta):
+        self._jumped = None
         self._top = min(max(self._top + delta, 0), self._last_top())
         self._at_end = self._follow and self._top == self._last_top()
 
@@ -210,7 +253,7 @@ class Pane:
             self._rewrap(width)
         self._height = height
         last = self._last_top()
-        self._top = last if self._at_end else min(self._top, last)
+        self._top = last if self._at_end else min(self._top, last) if self._jumped is None else self._file_top(self._jumped)
         if self._lines and height > 0 and self._top == last:
             self.seen_end = True
         return (self._note() + self._rows)[self._top:self._top + height]
@@ -347,6 +390,12 @@ def _offered_commands():
 _COMMAND_OFFERS = _offered_commands()
 # Chỉ có tác dụng trong phiên có dự án.
 _PROJECT_ONLY = tuple(MARK + name for name in (_TALK, "new"))
+
+def _names(agents):
+    """Tên theo role (`Lead`, `Doc Reader`) của từng agent. Role có hai agent, hoặc tên trùng id của agent khác, thì agent giữ id của nó."""
+    labels = {agent: role.replace("_", " ").title() for agent, role in agents}
+    used, owners = Counter(labels.values()), {agent.lower(): agent for agent in labels}
+    return {agent: label for agent, label in labels.items() if used[label] == 1 and owners.get(label.lower(), agent) == agent}
 
 # ---------- hỏi nâng trần token ----------
 
@@ -654,6 +703,7 @@ class Screen:
         self._talk = None
         # `(tên, role)` của các agent trong dự án, để gợi ý sau dấu `@`.
         self._agents = []
+        self._names = {}
         # Chữ đã gõ lúc bấm Tab lần đầu, và gợi ý đang được điền: Tab nữa thì sang gợi ý kế tiếp của cùng chữ đó.
         self._stem = None
         self._picked = 0
@@ -698,6 +748,7 @@ class Screen:
             self._talk = args[0]
         elif name == "agents":
             self._agents = args[0]
+            self._names = _names(args[0])
         elif name in ("stops", "call_stops", "limit_stops", "asks"):
             setattr(self, {"stops": "_stops", "call_stops": "_call_stops", "limit_stops": "_limit_stops", "asks": "_requests"}[name], args[0])
             if self._ask is not None and self._ask.stop not in (*self._requests, *self._call_stops, *self._stops, *self._limit_stops):
@@ -711,14 +762,18 @@ class Screen:
             return _BOLD
         return self._colors.setdefault(agent, _AGENT_COLORS[len(self._colors) % len(_AGENT_COLORS)])
 
+    def _name(self, agent):
+        """Tên để đọc trong Chat; lệnh, thông báo và log vẫn dùng id."""
+        return "You" if agent == HUMAN_ID else self._names.get(agent, agent)
+
     def _message(self, from_, to, type_, task, lines):
         where = "" if task == self._named else f" · {task}"
         self._named = task
-        self._speak(f"{from_} → {to} · {type_}{where}", _BOLD + self._color(from_), from_, lines)
+        self._speak(f"{self._name(from_)} → {self._name(to)}{where}", _BOLD + self._color(from_), from_, lines)
 
     def _answer(self, task, agent, lines):
         self._named = task
-        self._speak(f"{_RULE}ANSWER FOR YOU · {agent} · {task} ", _BANNER + self._color(agent), agent, lines)
+        self._speak(f"{_RULE}ANSWER FOR YOU · {self._name(agent)} · {task} ", _BANNER + self._color(agent), agent, lines)
         self._panes["chat"].put("(the words of the agent, not checked by the harness; /answer shows them again)", _DIM)
 
     def _speak(self, title, color, agent, lines):
@@ -740,7 +795,7 @@ class Screen:
             shown = [name.rsplit("/", 1)[-1] for name in names]
             what = f"{len(names)} files: {', '.join(shown[:_MAX_NAMES])}" + (f", +{len(shown) - _MAX_NAMES}" if len(shown) > _MAX_NAMES else "")
         pane = self._panes["chat"]
-        (pane.replace if joined else pane.put)(f"· {agent} {_WORK[verb]} {what}", _DIM)
+        (pane.replace if joined else pane.put)(f"· {self._name(agent)} {_WORK[verb]} {what}", _DIM)
 
     def _show(self, name, lines):
         # Danh sách không đổi thì để yên, kẻo mất chỗ đang đọc.
@@ -783,6 +838,10 @@ class Screen:
         pane = self._panes[self._focused()]
         if key == "tab":
             self._next_pane()
+        elif key in ("next", "prev"):
+            if self._panes["result"].files() is not None:
+                self._panes["result"].jump(1 if key == "next" else -1)
+                self._focus = "result"
         elif key in ("pgup", "pgdn"):
             pane.scroll((1 if key == "pgdn" else -1) * max(pane._height - 1, 1))
         elif key in ("home", "end") and not self._editor.text:
@@ -926,6 +985,9 @@ class Screen:
         if self._waiting:
             return f"{_count(self._waiting, 'request')} waiting for you · {MARK}pending"
         if self._reading() and self._done and self._changes_of not in self._read:
+            files = self._panes["result"].files()
+            if files is not None and files[1] > 1:
+                return "PgDn or Ctrl-F shows more · Ctrl-N next file · Ctrl-P file before"
             return f"PgDn or Ctrl-F shows more of {self._changes_of}, End goes to its end"
         # Task đang dừng đứng trước task đã xong; `sorted` giữ thứ tự trong mỗi nhóm.
         tasks = sorted((item for item in self._tasks if item[1] != "draft"), key=lambda item: item[1] != "paused")
@@ -1005,9 +1067,15 @@ class Screen:
         return view + [("", None)] * (height - len(view))
 
     def _title(self, name, title, width):
-        text = f"{title} {self._panes[name].position()}".rstrip()
+        files = self._panes[name].files()
+        text = title if files else f"{title} {self._panes[name].position()}".rstrip()
+        if files:
+            text += f" · file {files[0]}/{files[1]}"
         if name == "result" and self._reading() and (percent := self._panes[name].percent()):
             text += " · read" if self._changes_of in self._read else f" · {percent}%"
+        if files:
+            # Đường dẫn do agent đặt nên đứng cuối: nó không giả được phần nói đã xem tới đâu.
+            text += f" · {_clip_start(files[2], width - cells(text) - 6)}"
         focused = name == self._focused()
         return fit("─" + (f"[{text}]" if focused else f" {text} ") + "─" * width, width), _BOLD if focused else None
 
@@ -1145,6 +1213,9 @@ class TuiConsole(Console):
         self._post("result" if self._in_command else "chat", text, kind)
 
     def _publish(self):
+        if self.project is not None:
+            # Trước mọi tin nhắn: tiêu đề của chúng dùng các tên này.
+            self._send("agents", [(sanitize(agent.agent_id), agent.role.value) for agent in self.project.scenario.agents])
         history = self._bus.history
         for message in history[self._told:]:
             # Kết quả của từng việc đã có dòng `* agent ...`; nội dung tệp đọc được thì quá dài để hiện ở đây.
@@ -1154,7 +1225,7 @@ class TuiConsole(Console):
                 if more:
                     self._post("chat", f"note: {_count(more, 'more line')} {'was' if more == 1 else 'were'} sent with this message", None)
                 if added:
-                    self._post("chat", f"note: the harness added {_count(added, 'line')}: file names and working rules", None)
+                    self._post("chat", f"+ {_count(added, 'line')} from the harness", "note")
         self._told = len(history)
         requests = [lines for action_id in self._bus.pending_approvals() if (lines := self._request(action_id))]
         self._send("pending", [line for lines in requests for line in lines], len(requests))
@@ -1166,7 +1237,6 @@ class TuiConsole(Console):
         self._send("limit_stops", self._still_limited())
         self._send("asks", self._asks())
         if self.project is not None:
-            self._send("agents", [(sanitize(agent.agent_id), agent.role.value) for agent in self.project.scenario.agents])
             self._send("talk", [self.project.to, "" if self._talk_over() else sanitize(self.talk)])
 
     def _asks(self):
@@ -1324,7 +1394,7 @@ _KEYS = {
     curses.KEY_BACKSPACE: "backspace", curses.KEY_DC: "delete", curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right",
     curses.KEY_UP: "up", curses.KEY_DOWN: "down", curses.KEY_HOME: "home", curses.KEY_END: "end", "\x01": "home", "\x05": "end",
     # Terminal của macOS giữ PgUp/PgDn cho riêng nó, nên có thêm Ctrl-B và Ctrl-F.
-    curses.KEY_PPAGE: "pgup", curses.KEY_NPAGE: "pgdn", "\x02": "pgup", "\x06": "pgdn", "\x1b": "esc",
+    curses.KEY_PPAGE: "pgup", curses.KEY_NPAGE: "pgdn", "\x02": "pgup", "\x06": "pgdn", "\x1b": "esc", "\x0e": "next", "\x10": "prev",
 }
 
 def key_name(raw):

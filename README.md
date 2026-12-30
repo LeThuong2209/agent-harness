@@ -128,7 +128,7 @@ Inside a session every command starts with `/`; anything else is a message to th
 | *plain words* | Talk to the lead |
 | `@<agent> <text>` | Talk to another agent |
 | `/new [<request>]` | Start a new conversation |
-| `/changes` | Show everything the agents changed in the draft |
+| `/changes` | Show everything the agents changed in the draft; Ctrl-N and Ctrl-P go to the next file and back |
 | `/apply` | Copy the draft you just read into your project |
 | `/discard` | Throw the draft away |
 | `/usage` | How much of its limits each task used, and the tokens per agent and per model |
