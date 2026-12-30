@@ -51,7 +51,7 @@ _RULE = "━━ "
 _BANNER = "\x1b[1;7m"
 # Không có đỏ và vàng: hai màu đó dành cho lỗi và cảnh báo.
 _AGENT_COLORS = ("\x1b[36m", "\x1b[35m", "\x1b[34m", "\x1b[32m")
-_WORK = {"read": "read", "write": "wrote"}
+_WORK = {"read": "read", "write": "wrote", "edit": "edited"}
 _MAX_NAMES = 3
 # Ô gõ cao tối đa chừng này hàng; tin của chủ dự án hiện lại tối đa chừng này dòng.
 _MAX_TYPED = 6
@@ -1094,7 +1094,7 @@ def _finer(number):
     """Như `_short` nhưng thêm một số lẻ, để thấy được số đang chạy."""
     return f"{number:,}" if number < 10_000 else f"{number // 1000:,}.{number % 1000 // 100}k"
 
-_FILE_WORK = {"fs.read": "read", "fs.write": "write"}
+_FILE_WORK = {"fs.read": "read", "fs.write": "write", "fs.edit": "edit"}
 _TROUBLE = (Status.DENIED, Status.FAILED, Status.PAUSED)
 
 class ScreenActivity(Activity):

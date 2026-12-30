@@ -22,7 +22,7 @@ roles:
     max_tool_calls: 100
 
   coder:
-    actions: [msg.send, task.report, fs.read, fs.write, shell.run, fs.delete, pkg.install, git.commit]
+    actions: [msg.send, task.report, fs.read, fs.write, fs.edit, shell.run, fs.delete, pkg.install, git.commit]
     fs_read: ["workspace/**"]
     fs_write: ["workspace/src/**", "workspace/tests/**"]
     shell_allow:

@@ -277,7 +277,7 @@ def pytest_command(tests):
     return {"program": "pytest", "rest": ["-q", "-x", "-v", *tests]}
 
 def _policy(write, read, hidden, command):
-    coder = {"actions": ["msg.send", "fs.read", "fs.write", "fs.delete"], "fs_read": [*write, *read], "fs_write": [*write],
+    coder = {"actions": ["msg.send", "fs.read", "fs.write", "fs.edit", "fs.delete"], "fs_read": [*write, *read], "fs_write": [*write],
              "needs_approval": ["fs.delete"], "max_tool_calls": 200}
     lead = {"actions": ["msg.send", "task.report", "fs.read"], "fs_read": [*write, *read], "max_tool_calls": 100}
     roles = {"coder": coder, "lead": lead}

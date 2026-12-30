@@ -1,20 +1,24 @@
-"""`harness update-rules`: thay lời hướng dẫn agent trong `harness.yaml` bằng bản của harness đang cài.
+"""`harness update-rules`: thay lời hướng dẫn agent trong `harness.yaml` bằng bản của harness đang cài, và thêm quyền `fs.edit` vào policy.
 
-Chỉ thay khi lời đang có đúng nguyên văn một bản mà harness từng sinh ra (`init.KNOWN_RULES`). Lời do chủ dự án viết hay sửa thì để nguyên.
+Lời hướng dẫn: chỉ thay khi lời đang có đúng nguyên văn một bản mà harness từng sinh ra (`init.KNOWN_RULES`). Lời do chủ dự án viết hay sửa thì để nguyên.
+Policy: chỉ thêm cho role đã được đọc và ghi, và chỉ khi tệp nằm ngay trong dự án (tệp ở nơi khác có thể dùng chung). Mỗi việc hỏi riêng.
 """
 
 import dataclasses
 import difflib
 import hashlib
+import os
 import re
 from harness import init, setup_tests
-from harness.console import load_yaml, read_config
-from harness.policy import load_policy
+from harness.console import ScenarioError, load_yaml, read_config
+from harness.policy import PolicyError, load_policy
 from harness.project import FILE, load_project, shares_policy
 from harness.roles import Role
 
 _MAX_BYTES = 1_000_000
 _NOTE = "note: the instructions for the agents in harness.yaml are from an older version; harness update-rules shows and installs the new ones"
+
+_EDIT_NOTE = "note: agents rewrite a whole file for every small change; harness update-rules offers to let them change only part of a file"
 
 def _known(rules):
     return hashlib.sha256(rules.encode("utf-8")).hexdigest() in init.KNOWN_RULES
@@ -27,12 +31,23 @@ def _current(project):
         return init._RULES
     return init.test_rules(setup_tests.test_language(project.folder, policy))
 
+def _policy_data(project):
+    return load_yaml(read_config(project.policy, "policy", init.POLICY_FILE, _MAX_BYTES, shares_policy(project)), "policy", init.POLICY_FILE)
+
+def _without_edit(project):
+    """Tên các role được đọc và ghi tệp mà chưa có `fs.edit`; rỗng nếu tệp policy không phải của riêng dự án này."""
+    if project.policy.is_symlink() or os.path.realpath(project.policy.parent) != os.path.realpath(project.folder):
+        return []
+    roles = load_policy(project.policy, shared=shares_policy(project)).roles
+    return sorted(name.value for name, role in roles.items() if {"fs.read", "fs.write"} <= role.actions and "fs.edit" not in role.actions)
+
 def for_session(project, options):
-    """Như `setup_tests.for_session`, thêm lời nhắc khi lời hướng dẫn là bản cũ."""
+    """Như `setup_tests.for_session`, thêm lời nhắc khi lời hướng dẫn là bản cũ hoặc policy chưa có `fs.edit`."""
     session = setup_tests.for_session(project, options)
-    if _known(project.rules) and project.rules != _current(project).strip():
-        return dataclasses.replace(session, notes=(*session.notes, _NOTE))
-    return session
+    notes = [_NOTE] if _known(project.rules) and project.rules != _current(project).strip() else []
+    if _without_edit(project):
+        notes.append(_EDIT_NOTE)
+    return dataclasses.replace(session, notes=(*session.notes, *notes)) if notes else session
 
 def _sentences(text):
     return [part for line in text.strip().splitlines() for part in re.split(r"(?<=[.]) ", line)]
@@ -40,20 +55,45 @@ def _sentences(text):
 def _changes(old, new):
     return [f"{line[0]} {line[1:]}" for line in list(difflib.unified_diff(_sentences(old), _sentences(new), lineterm="", n=0))[2:] if line[0] in "+-"]
 
-def _write(folder, text, allowed):
-    path = folder / FILE
+def _write(folder, path, text, allowed):
     raw = path.read_bytes()
     setup_tests.keep(folder, path, raw)
     setup_tests.replace_file(path, text)
     try:
-        load_project(folder, allowed)
+        project = load_project(folder, allowed)
+        load_policy(project.policy, shared=shares_policy(project))
     except BaseException:
         setup_tests.replace_file(path, raw.decode("utf-8"))
         raise
 
 def run(folder, ask, allowed=None):
-    """Trả về mã thoát. `allowed`: câu trả lời của chủ dự án cho ổ đĩa không giữ quyền tệp."""
+    """Trả về mã thoát: 1 nếu chủ dự án từ chối ít nhất một việc. `allowed`: câu trả lời của họ cho ổ đĩa không giữ quyền tệp."""
     project = load_project(folder, allowed)
+    try:
+        # Làm cả hai, kể cả khi việc đầu bị từ chối.
+        return max([_update_rules(project, ask), _add_edit(project, ask)])
+    except PolicyError as exc:
+        raise ScenarioError(exc.code, exc.detail) from None
+
+def _add_edit(project, ask):
+    roles = _without_edit(project)
+    if not roles:
+        return 0
+    print(f"A new permission, in {init.POLICY_FILE}: change part of a file instead of writing all of it again.",
+          "It works only on files that the role may already read and write.", *(f"+ {name}: fs.edit" for name in roles), "", sep="\n")
+    print("Nothing else in the file changes. The old file is kept in .harness/backup; comments you added are only there.", flush=True)
+    if not ask("Add this permission now? [y/N] "):
+        print("the permission was not added; the agents go on as before")
+        return 1
+    data = _policy_data(project)
+    for name in roles:
+        actions = data["roles"][name]["actions"]
+        actions.insert(actions.index("fs.write") + 1, "fs.edit")
+    _write(project.folder, project.policy, init._dump(init.POLICY_NOTE, data), project.allowed)
+    print("the permission was added")
+    return 0
+
+def _update_rules(project, ask):
     new = _current(project)
     if project.rules == new.strip():
         print("the instructions for the agents are already the newest ones")
@@ -67,8 +107,8 @@ def run(folder, ask, allowed=None):
     if not ask("Replace the instructions now? [y/N] "):
         print("nothing was changed")
         return 1
-    data = load_yaml(read_config(folder / FILE, "project", FILE, _MAX_BYTES, allowed is not None), "project", FILE)
+    data = load_yaml(read_config(project.folder / FILE, "project", FILE, _MAX_BYTES, project.allowed is not None), "project", FILE)
     data["new_task"]["rules"] = new
-    _write(folder, init._dump(init.PROJECT_NOTE, data), allowed)
+    _write(project.folder, project.folder / FILE, init._dump(init.PROJECT_NOTE, data), project.allowed)
     print("the instructions were replaced; tasks started from now on use them")
     return 0

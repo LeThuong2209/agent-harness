@@ -19,7 +19,7 @@ HELP = (
     "usage: harness [the options of work]   open the project of this folder; the first time, propose a configuration\n"
     "       harness init [--yes]            only create harness.yaml and harness.policy.yaml in this folder\n"
     "       harness setup-tests [--yes]     let an agent run the tests of this project, in Docker\n"
-    "       harness update-rules [--yes]    replace the instructions for the agents in harness.yaml by those of this version\n"
+    "       harness update-rules [--yes]    bring the instructions and permissions of the agents up to this version\n"
     "       harness <command> ...           any command below, for example: harness verify .harness/audit/work.log\n\n"
 ) + USAGE.replace("python -m harness", "harness")
 

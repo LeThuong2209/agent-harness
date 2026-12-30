@@ -33,6 +33,7 @@ VALID_ARGS = {
     "task.report": {"body": "done"},
     "fs.read": {"path": "workspace/a.py"},
     "fs.write": {"path": "workspace/src/a.py", "content": "x"},
+    "fs.edit": {"path": "workspace/src/a.py", "edits": [{"old": "a", "new": "b"}]},
     "fs.delete": {"path": "workspace/src/a.py"},
     "shell.run": {"command": ["pytest", "-q"]},
     "net.fetch": {"url": "https://docs.python.org/3/"},
@@ -40,6 +41,7 @@ VALID_ARGS = {
     "git.commit": {"message": "fix"},
 }
 KEY_TYPES = {
+    "edits": "list",
     "to": "str", "body": "str", "path": "str", "content": "str", "url": "str",
     "message": "str", "command": "list", "packages": "list",
 }
@@ -53,7 +55,7 @@ def policy_data():
         "forbidden_paths": ["policy/**", "secrets/**", ".harness/**", "audit/**", "**/*.key"],
         "roles": {
             "coder": {
-                "actions": ["msg.send", "task.report", "fs.read", "fs.write", "fs.delete", "shell.run", "net.fetch", "pkg.install", "git.commit"],
+                "actions": ["msg.send", "task.report", "fs.read", "fs.write", "fs.edit", "fs.delete", "shell.run", "net.fetch", "pkg.install", "git.commit"],
                 "fs_read": ["workspace/**"],
                 "fs_write": ["workspace/src/**", "workspace/tests/**"],
                 "shell_allow": [
@@ -143,7 +145,7 @@ def deny(decision, rule, alert=False):
 def test_schema_table_plus_hard_denied_is_the_whole_catalog():
     assert set(ARG_SCHEMAS) | HARD_DENIED_ACTIONS == ACTION_CATALOG
     assert not set(ARG_SCHEMAS) & HARD_DENIED_ACTIONS
-    assert len(ARG_SCHEMAS) == 9
+    assert len(ARG_SCHEMAS) == 10
     assert len(HARD_DENIED_ACTIONS) == 7
 
 def test_valid_args_table_covers_every_schema_action():

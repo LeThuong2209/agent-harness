@@ -152,6 +152,8 @@ def _parse_role(value, path):
         _fail(f"{path}.fs_read", "requires the `fs.read` action")
     if fs_write and not ({"fs.write", "fs.delete"} & actions):
         _fail(f"{path}.fs_write", "requires the `fs.write` or `fs.delete` action")
+    if "fs.edit" in actions and not {"fs.read", "fs.write"} <= actions:
+        _fail(f"{path}.actions", "`fs.edit` requires the `fs.read` and `fs.write` actions")
     if shell_allow and "shell.run" not in actions:
         _fail(f"{path}.shell_allow", "requires the `shell.run` action")
     if net_domains and "net.fetch" not in actions:

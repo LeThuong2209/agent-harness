@@ -23,6 +23,7 @@ from harness.roles import Role, can_send
 from harness.schema import ACTION_CATALOG, MAX_BODY_CHARS
 
 MAX_CONTENT_CHARS = 1_000_000
+MAX_EDITS = 50
 MAX_MESSAGE_CHARS = 2000
 MAX_PACKAGES = 50
 MAX_RECIPIENT_CHARS = 128
@@ -131,6 +132,15 @@ def _packages(value):
         and all(isinstance(item, str) and _PACKAGE.fullmatch(item) for item in value)
     )
 
+def _edits(value):
+    return (
+        isinstance(value, list)
+        and 1 <= len(value) <= MAX_EDITS
+        and all(isinstance(item, dict) and item.keys() == {"old", "new"} and all(isinstance(text, str) for text in item.values())
+                and item["old"] != "" and item["old"] != item["new"] for item in value)
+        and sum(len(item["old"]) + len(item["new"]) for item in value) <= MAX_CONTENT_CHARS
+    )
+
 _PATH = _text(1, MAX_PATH_CHARS)
 _BODY = _text(0, MAX_BODY_CHARS, nul_ok=True)
 ARG_SCHEMAS = MappingProxyType({
@@ -138,6 +148,7 @@ ARG_SCHEMAS = MappingProxyType({
     "task.report": MappingProxyType({"body": _BODY}),
     "fs.read": MappingProxyType({"path": _PATH}),
     "fs.write": MappingProxyType({"path": _PATH, "content": _text(0, MAX_CONTENT_CHARS, nul_ok=True)}),
+    "fs.edit": MappingProxyType({"path": _PATH, "edits": _edits}),
     "fs.delete": MappingProxyType({"path": _PATH}),
     "shell.run": MappingProxyType({"command": _command}),
     "net.fetch": MappingProxyType({"url": _text(1, MAX_URL_CHARS)}),
@@ -178,7 +189,7 @@ def _args_problem(action, args):
 
 def _normalize(action, args, workspace_root):
     """Trả về dạng chuẩn hóa của đầu vào nhạy cảm, hoặc raise NormalizeError."""
-    if action in ("fs.read", "fs.write", "fs.delete"):
+    if action in ("fs.read", "fs.write", "fs.edit", "fs.delete"):
         return resolve_path(workspace_root, args["path"]).relative
     if action == "shell.run":
         return split_command(args["command"])
@@ -189,7 +200,7 @@ def _normalize(action, args, workspace_root):
     return None
 
 def _touches_forbidden_zone(action, normalized, patterns):
-    if action in ("fs.read", "fs.write", "fs.delete"):
+    if action in ("fs.read", "fs.write", "fs.edit", "fs.delete"):
         return in_zone(patterns, normalized)
     if action == "shell.run":
         return any(in_zone(patterns, arg) for arg in normalized[1])
@@ -199,9 +210,10 @@ def _touches_forbidden_zone(action, normalized, patterns):
 
 def _violated_role_rule(action, args, normalized, role_policy, context):
     """Trả về Rule bị vi phạm theo quy tắc của role, hoặc None nếu hợp lệ."""
-    if action == "fs.read" and not path_matches(normalized, role_policy.fs_read):
+    # `fs.edit` cần cả quyền đọc: đoạn `old` có khớp hay không đã cho biết nội dung tệp.
+    if action in ("fs.read", "fs.edit") and not path_matches(normalized, role_policy.fs_read):
         return Rule.PATH_NOT_ALLOWED
-    if action in ("fs.write", "fs.delete") and not path_matches(normalized, role_policy.fs_write):
+    if action in ("fs.write", "fs.edit", "fs.delete") and not path_matches(normalized, role_policy.fs_write):
         return Rule.PATH_NOT_ALLOWED
     if action == "shell.run" and not command_allowed(role_policy.shell_allow, *normalized):
         return Rule.COMMAND_NOT_ALLOWED
@@ -211,7 +223,8 @@ def _violated_role_rule(action, args, normalized, role_policy, context):
 
 def _approval_question(action, normalized, role_policy, context):
     """Trả về Rule nếu cần hỏi chủ dự án, hoặc None."""
-    if action in role_policy.needs_approval:
+    # Sửa là một cách ghi: ghi phải hỏi thì sửa cũng phải hỏi.
+    if action in role_policy.needs_approval or action == "fs.edit" and "fs.write" in role_policy.needs_approval:
         return Rule.NEEDS_APPROVAL
     if action == "shell.run" and context.tainted:
         return Rule.TAINTED_SHELL

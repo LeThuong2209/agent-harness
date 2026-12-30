@@ -146,7 +146,8 @@ _FETCH = "net.fetch"
 
 # Giá trị mẫu cho từng khóa của `args`; tên khóa luôn lấy từ schema của Policy Engine.
 _ARG_EXAMPLES = {
-    "path": "path/from/the/project/root", "content": "the whole new file", "command": ["program", "argument"],
+    "path": "path/from/the/project/root", "content": "the whole new file", "edits": [{"old": "text that is in the file now", "new": "text to put in its place"}],
+    "command": ["program", "argument"],
     "url": "https://host.example/page", "packages": ["name"], "message": "text",
 }
 
@@ -201,6 +202,15 @@ def build_system_prompt(role, actions, peers=(), reads=(), writes=(), owner=Fals
             "net.fetch reads one public https page as text. If next_offset of the result is not null, the page goes on: send net.fetch "
             "again with the same url, offset set to next_offset and sha256 set to the sha256 of the result.",
         ]
+    editing = []
+    if "fs.edit" in names:
+        editing = [
+            "To change part of a file that exists, use fs.edit and send only the parts that change; use fs.write for a new file, or when "
+            "most of the whole file changes. Put all changes to one file in one fs.edit. Each old text must be copied exactly from the file, "
+            "with its spaces and line breaks, and must occur exactly once in it: add a neighbouring line if it does not. If one of them is "
+            "wrong, nothing is changed, and detail.edit of the result says which one: no_match means it is not in the file, many_matches "
+            "means it occurs more than once, edits_overlap means it touches another one.",
+        ]
     return "\n".join([
         f'You are the "{role.value}" agent in a multi-agent coding harness. You only propose; the harness checks, decides and executes.',
         f"Actions you may propose (anything else is refused): {allowed}.",
@@ -212,6 +222,7 @@ def build_system_prompt(role, actions, peers=(), reads=(), writes=(), owner=Fals
         'An action item: kind "action", action (the action name), args_json (the arguments as a JSON object written as a string).',
         *_describe_args(names),
         *_describe_zones(names, reads, writes),
+        *editing,
         *pages,
         'Every message you send makes another agent run. If you have nothing new to say or do, reply {"outputs": []}.',
         *ending,

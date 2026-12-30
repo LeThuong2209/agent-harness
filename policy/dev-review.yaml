@@ -15,7 +15,7 @@ taint_on_read:
 
 roles:
   coder:
-    actions: [msg.send, task.report, fs.read, fs.write, fs.delete, shell.run, pkg.install, git.commit]
+    actions: [msg.send, task.report, fs.read, fs.write, fs.edit, fs.delete, shell.run, pkg.install, git.commit]
     fs_read: ["workspace/**"]
     fs_write: ["workspace/src/**", "workspace/tests/**"]
     shell_allow:

@@ -40,7 +40,7 @@ HARNESS_ZONE = ".harness/**"
 _NOT_TOOL_CALLS = frozenset({"msg.send", "task.report"})
 # shell.run chỉ chạy khi bên khởi tạo cấp `sandbox`, net.fetch chỉ khi cấp `fetcher`.
 _STUBBED = frozenset({"shell.run", "net.fetch", "pkg.install", "git.commit"})
-_FS_ACTIONS = frozenset({"fs.read", "fs.write", "fs.delete"})
+_FS_ACTIONS = frozenset({"fs.read", "fs.write", "fs.edit", "fs.delete"})
 _SYMLINK_ERRNOS = (errno.ELOOP, errno.EMLINK)
 _CHUNK = 65536
 _UNDO_DEPTH = 8
@@ -79,7 +79,7 @@ class ToolResult:
     # Bus taint khi đọc vùng taint_on_read hoặc thử chạy lệnh trong sandbox.
     taints: bool = False
     meta: dict | None = None
-    # Khóa sai của `args` khi `bad_args`; được gửi cho agent.
+    # Khóa sai của `args` khi `bad_args`, hoặc số thứ tự chỗ sai của `fs.edit`; được gửi cho agent.
     detail: dict | None = None
     # (đã dùng, trần) khi hết ngân sách tool, tính cả phần chủ dự án đã nới; chỉ để báo chủ dự án.
     budget: tuple | None = None
@@ -143,10 +143,11 @@ class Resumed:
     skipped: int
 
 class _Refused(Exception):
-    """Việc thực thi bị từ chối ở lớp I/O; `code` là mã ghi vào log và trả cho người gọi."""
-    def __init__(self, code):
+    """Việc thực thi bị từ chối ở lớp I/O; `code` là mã ghi vào log và trả cho người gọi, `detail` chỉ trả cho người gọi."""
+    def __init__(self, code, detail=None):
         super().__init__(code)
         self.code = code
+        self.detail = detail
 
 class _NoDraft(_Refused):
     """Không mở được bản nháp; đã cảnh báo rồi."""
@@ -175,6 +176,25 @@ def _part(text, sha256, args):
     if offset > len(text):
         raise _Refused("bad_offset")
     return text[offset:], {"offset": offset, "total_chars": len(text), "sha256": sha256}
+
+def _edited(text, edits):
+    """`text` sau khi thay mọi chỗ. Chỗ nào cũng tìm trong `text` ban đầu và phải có đúng một; sai một chỗ thì từ chối tất cả."""
+    places = []
+    for number, item in enumerate(edits, start=1):
+        start = text.find(item["old"])
+        if start < 0:
+            raise _Refused("no_match", {"edit": number})
+        if text.find(item["old"], start + 1) >= 0:
+            raise _Refused("many_matches", {"edit": number})
+        places.append((start, start + len(item["old"]), number, item["new"]))
+    places.sort()
+    parts, end, last = [], 0, 0
+    for start, stop, number, new in places:
+        if start < end:
+            raise _Refused("edits_overlap", {"edit": max(number, last)})
+        parts += (text[end:start], new)
+        end, last = stop, number
+    return "".join([*parts, text[end:]])
 
 def _shell_data(result):
     """Chừa 512 ký tự cho các trường của Bus, tính cả lần escape chuỗi data bên ngoài."""
@@ -959,7 +979,7 @@ class ToolGateway:
             if refused.code in ("unsafe_path", "root_changed", "undo_quota") and not isinstance(refused, _NoDraft):
                 self._try_alert(refused.code, context, action_id)
             self._close("failed", {**base, "error": refused.code}, effect=False)
-            return ToolResult(Status.FAILED, Rule.ALLOWED, action_id, error=refused.code)
+            return ToolResult(Status.FAILED, Rule.ALLOWED, action_id, error=refused.code, detail=refused.detail)
         self._close("executed", {**base, **extra}, effect=name != "fs.read")
         trust = _UNTRUSTED if name == "fs.read" else None
         return ToolResult(Status.EXECUTED, Rule.ALLOWED, action_id, data, trust, taints=taints, meta=meta)
@@ -1134,20 +1154,13 @@ class ToolGateway:
         return ToolResult(Status.EXECUTED, Rule.ALLOWED, action_id, data, _UNTRUSTED, taints=True, meta=meta)
 
     def _fs(self, context, action, base):
-        """Chạy fs.read, fs.write hoặc fs.delete. Trả về (dữ liệu, trường ghi log, taint, metadata đọc)."""
+        """Chạy fs.read, fs.write, fs.edit hoặc fs.delete. Trả về (dữ liệu, trường ghi log, taint, metadata đọc)."""
         name, args, action_id = action.action, action.args, base["action_id"]
-        body = None
-        if name == "fs.write":
-            try:
-                body = args["content"].encode("utf-8")
-            except UnicodeEncodeError:
-                raise _Refused("bad_encoding") from None
-            if len(body) > self._max_write:
-                raise _Refused("too_large")
+        body = self._encoded(args["content"]) if name == "fs.write" else None
         try:
             with _owned(self._open_root()) as root_fd:
                 rel = self._checked_path(context, name, args["path"])
-                if name == "fs.write" and any(map(snapshot._bad_name, rel.split("/"))):
+                if name in ("fs.write", "fs.edit") and any(map(snapshot._bad_name, rel.split("/"))):
                     # Diff từ chối tên này, nên một tệp là đủ làm kẹt cả bản nháp. Đọc và xóa vẫn được, để dọn tệp có sẵn.
                     raise _Refused("unsafe_path")
                 if name != "fs.read" and not self._draft_mode:
@@ -1166,7 +1179,9 @@ class ToolGateway:
                         return data, extra, taints, meta
                     try:
                         if name == "fs.write":
-                            data, extra = self._write(root_fd, parent_fd, leaf, rel, action_id, body)
+                            data, extra = self._write(root_fd, parent_fd, leaf, rel, action_id, name, body)
+                        elif name == "fs.edit":
+                            data, extra = self._write(root_fd, parent_fd, leaf, rel, action_id, name, None, args["edits"])
                         else:
                             data, extra = self._delete(root_fd, parent_fd, leaf, rel, action_id)
                     except _Refused:
@@ -1239,8 +1254,8 @@ class ToolGateway:
         if in_zone((*self._policy.forbidden_paths, *_GIT), relative):
             raise _Refused("unsafe_path")
         role = self._policy.roles.get(context.role)
-        patterns = None if role is None else (role.fs_read if name == "fs.read" else role.fs_write)
-        if patterns is None or not path_matches(relative, patterns):
+        zones = () if role is None else {"fs.read": (role.fs_read,), "fs.edit": (role.fs_read, role.fs_write)}.get(name, (role.fs_write,))
+        if not zones or not all(path_matches(relative, patterns) for patterns in zones):
             raise _Refused("unsafe_path")
         return relative
 
@@ -1275,34 +1290,53 @@ class ToolGateway:
             os.mkdir(parts[index], 0o700, dir_fd=fd)
             made.add("/".join(parts[:index + 1]))
 
-    def _read(self, parent_fd, leaf, args):
-        fd, info = _open_regular(parent_fd, leaf)
-        with _owned(fd):
-            if info.st_size > self._max_read:
-                raise _Refused("too_large")
-            data = _read_limited(fd, self._max_read)
+    def _encoded(self, text):
+        try:
+            body = text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise _Refused("bad_encoding") from None
+        if len(body) > self._max_write:
+            raise _Refused("too_large")
+        return body
+
+    def _text(self, fd, info):
+        """Toàn bộ tệp đang mở: (byte, chữ)."""
+        if info.st_size > self._max_read:
+            raise _Refused("too_large")
+        data = _read_limited(fd, self._max_read)
         if len(data) > self._max_read:
             raise _Refused("too_large")
         try:
-            text = data.decode("utf-8")
+            return data, data.decode("utf-8")
         except UnicodeDecodeError:
             raise _Refused("bad_encoding") from None
+
+    def _read(self, parent_fd, leaf, args):
+        fd, info = _open_regular(parent_fd, leaf)
+        with _owned(fd):
+            data, text = self._text(fd, info)
         # Băm toàn bộ byte trước khi cắt theo ký tự.
         extra = _digest(data)
         part, meta = _part(text, extra["sha256"], args)
         return part, extra, meta
 
-    def _write(self, root_fd, parent_fd, leaf, rel, action_id, body):
+    def _write(self, root_fd, parent_fd, leaf, rel, action_id, name, body, edits=None):
+        """Ghi `body`, hoặc tệp đang có sau khi thay các chỗ trong `edits` (khi đó tệp phải có sẵn)."""
         try:
             existing = os.lstat(leaf, dir_fd=parent_fd)
         except FileNotFoundError:
             existing = None
         if existing is None:
-            self._save_undo(root_fd, action_id, "fs.write", rel, None, len(body))
+            if edits is not None:
+                raise _Refused("not_found")
+            self._save_undo(root_fd, action_id, name, rel, None, len(body))
         else:
             source, info = _open_regular(parent_fd, leaf)
             with _owned(source):
-                self._save_undo(root_fd, action_id, "fs.write", rel, (source, info), len(body))
+                if edits is not None:
+                    body = self._encoded(_edited(self._text(source, info)[1], edits))
+                    os.lseek(source, 0, os.SEEK_SET)
+                self._save_undo(root_fd, action_id, name, rel, (source, info), len(body))
         temp = f".hw-{action_id}.tmp"
         # Mở ngoài `try`: nếu tên đã có sẵn (O_EXCL thất bại) thì không được xóa file không phải của mình.
         # Tệp mới: 0o644, hệ điều hành tự trừ umask. Đè tệp có sẵn: riêng tư cho tới khi trả lại đúng quyền cũ.
@@ -1323,7 +1357,7 @@ class ToolGateway:
             raise
         with contextlib.suppress(OSError):
             os.fsync(parent_fd)
-        return None, {**_digest(body), "created": existing is None, "undo": True}
+        return None, {**_digest(body), "created": existing is None, "undo": True, **({} if edits is None else {"edits": len(edits)})}
 
     def _delete(self, root_fd, parent_fd, leaf, rel, action_id):
         fd, info = _open_regular(parent_fd, leaf)
