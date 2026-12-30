@@ -107,10 +107,11 @@ def _meta_valid(result):
         return False
     return isinstance(result.data, str) and offset + len(result.data) == total
 
-def _result_body(result):
+def _result_body(result, path=None):
     """JSON cố định, tối đa MAX_BODY_CHARS ký tự (tính cả phần escape); cắt phần đầu của `data` nếu quá dài.
 
     Kết quả `fs.read` có `meta`: thêm `offset`, `total_chars`, `sha256` và `next_offset` (phần thực sự giao được; `None` khi hết tệp).
+    `path`: tệp mà agent không tự xin đọc, nên phải nói là tệp nào.
     """
     body = {
         "action_id": result.action_id, "data": result.data, "error": result.error,
@@ -120,6 +121,8 @@ def _result_body(result):
     }
     if result.detail is not None:
         body["detail"] = result.detail
+    if path is not None:
+        body["path"] = path
     start = None
     if result.meta is not None:
         start = result.meta["offset"]
@@ -412,43 +415,63 @@ class Bus:
             steps += 1
             messages = [message, *self._take_results(message)]
             try:
-                # Phần thay đổi không quay lại hàng đợi khi lỗi: lần giao sau tự lấy bản mới.
-                self._deliver([*messages, *self._changes_for(message)])
+                # Phần đi kèm không quay lại hàng đợi khi lỗi: lần giao sau tự lấy bản mới.
+                self._deliver([*messages, *self._extras_for(message)])
             except GatewayError:
                 # Chỉ lỗi log của Gateway lọt tới đây: giữ tin lại đầu hàng đợi, không để mất.
                 self._queue.extendleft(reversed(messages))
                 raise
         return steps
 
-    def _changes_for(self, message):
-        """Tin mang thay đổi của bản nháp, đi cùng việc mà agent khác giao cho Verifier; rỗng nếu không có gì hoặc agent không nhận gom."""
+    def _extras_for(self, message):
+        """Tin harness đi cùng việc mà agent khác giao: diff cho Verifier, tệp được nêu tên cho Coder; rỗng nếu không có gì hoặc agent không nhận gom."""
         entry = self._agents[message.to]
-        show, limit = getattr(self._gateway, "diff_for", None), getattr(entry.adapter, "batch_chars", 0)
-        if entry.role is not Role.VERIFIER or message.from_ in (HUMAN_ID, HARNESS_ID) or not callable(show) or not _is_int(limit) or limit < 1:
+        limit = getattr(entry.adapter, "batch_chars", 0)
+        collect = {Role.VERIFIER: self._changes_of, Role.CODER: self._files_of}.get(entry.role)
+        if collect is None or message.from_ in (HUMAN_ID, HARNESS_ID) or not _is_int(limit) or limit < 1:
             return []
         fields = {"agent": message.to, "task_id": message.task_id}
         try:
-            shown = show(entry.role, message.task_id)
+            bodies, taints = collect(message)
         except Exception as exc:
             if isinstance(exc, GatewayError) and exc.code in _FATAL_GATEWAY_CODES:
                 raise
             self._alert("gateway_error", **fields, error_type=type(exc).__name__)
             return []
-        body = "" if shown is None else _changes_body(shown)
-        if not body or len(message.body) + len(body) > limit:
+        if not bodies or len(message.body) + sum(map(len, bodies)) > limit:
             return []
-        extra = Message(id=self._next_id(), from_=HARNESS_ID, to=message.to, type=MessageType.RESULT, trust=TrustLevel.UNTRUSTED_DATA,
-                        body=body, refs=(), task_id=message.task_id, hop=message.hop)
-        try:
-            self._log.append("message", self._harness_message_data(extra))
-        except _UNLOGGABLE:
-            self._alert("unloggable_output", **fields)
-            return []
-        self._history.append(extra)
-        if shown.taints:
-            self._untrusted_ids.add(extra.id)
-            self._taint_task(message.task_id, extra.id)
-        return [extra]
+        extras = []
+        for body in bodies:
+            extra = Message(id=self._next_id(), from_=HARNESS_ID, to=message.to, type=MessageType.RESULT, trust=TrustLevel.UNTRUSTED_DATA,
+                            body=body, refs=(), task_id=message.task_id, hop=message.hop)
+            try:
+                self._log.append("message", self._harness_message_data(extra))
+            except _UNLOGGABLE:
+                self._alert("unloggable_output", **fields)
+                return []
+            self._history.append(extra)
+            extras.append(extra)
+        if taints:
+            self._untrusted_ids.update(extra.id for extra in extras)
+            self._taint_task(message.task_id, extras[0].id)
+        return extras
+
+    def _changes_of(self, message):
+        """(nội dung các tin, có taint không) mang thay đổi của bản nháp."""
+        show = getattr(self._gateway, "diff_for", None)
+        shown = show(self._agents[message.to].role, message.task_id) if callable(show) else None
+        return ([], False) if shown is None else ([_changes_body(shown)], shown.taints)
+
+    def _files_of(self, message):
+        """(nội dung các tin, có taint không) mang các tệp mà `message` nêu tên; tệp nào không vừa một tin thì không gửi tệp nào."""
+        read = getattr(self._gateway, "named_files", None)
+        found = read(self._engine_context(message.to, message.task_id), message.body) if callable(read) else ()
+        if not all(isinstance(result, ToolResult) and result.meta is not None and _meta_valid(result) for _, result in found):
+            raise GatewayError("bad_result", "the gateway returned something that is not the result of a reading")
+        bodies = [_result_body(result, path) for path, result in found]
+        if any(json.loads(body)["truncated"] for body in bodies):
+            return [], False
+        return bodies, any(result.taints is True for _, result in found)
 
     def _take_results(self, first):
         """Lấy khỏi hàng đợi các tin kết quả đi chung được với `first`: cùng agent, cùng task, vừa trần của adapter.

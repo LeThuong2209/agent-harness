@@ -228,6 +228,11 @@ def build_system_prompt(role, actions, peers=(), reads=(), writes=(), owner=Fals
             "read it again, everything you need in one reply; if not, go on without it."
         )
     checking = []
+    if role is Role.CODER and "fs.read" in names:
+        checking = [
+            'A task may come with messages from "harness" that have a path: these are files that the task names, whole and as they are now, '
+            "already read for you. Do not read them again, also when you are asked to; go straight on to the work, and read another file only if you need it.",
+        ]
     if role is Role.VERIFIER and "fs.read" in names:
         checking = [
             'A message from "harness" with status "changes" comes with a task when files were changed: it is the unified diff between the files of '

@@ -31,6 +31,11 @@ MAX_READ_BYTES = 1_048_576
 MAX_WRITE_BYTES = 1_048_576
 # Diff dài hơn mức này thì Verifier chỉ nhận danh sách tệp.
 MAX_DIFF_CHARS = 12_000
+# Tệp được nêu tên trong việc giao cho Coder: dài hơn (một tệp, hoặc cộng lại) thì Coder tự đọc.
+MAX_NAMED_FILE_BYTES = 16_000
+MAX_NAMED_BYTES = 30_000
+_MAX_NAMES = 50
+_NAME = re.compile(r"""[^\s`"'“”‘’«»()\[\]{}<>,;:|*]+""")
 # Snapshot chỉ đi sâu 64 cấp: đường dẫn sâu hơn trong bản nháp làm hỏng `changes` của cả task.
 MAX_NEW_FOLDER_DEPTH = 20
 MAX_UNDO_RUN_BYTES = 50 * 1024 * 1024
@@ -179,6 +184,10 @@ def _safe_id(value):
 
 def _digest(data):
     return {"length": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+def _is_plain(path):
+    """Đường dẫn tương đối đã gọn: không có `..`, `.`, `//` hay `/` ở đầu và cuối."""
+    return os.path.normpath(path) == path and not path.startswith(("/", ".."))
 
 def _part(text, sha256, args):
     """Phần từ ký tự `offset` và metadata đọc. Nguồn bị rút ngắn phải báo changed trước bad_offset."""
@@ -553,6 +562,44 @@ class ToolGateway:
                       full and any(path_matches(change.path, self._policy.taint_on_read, case_sensitive=False) for change in seen))
         self._append("changes_sent", {"task_id": task_id, "role": role.value, "draft": draft.id, "diff": diff.hash, "files": len(seen), "hidden": shown.hidden, "full": full})
         return shown
+
+    def named_files(self, context, text):
+        """((đường dẫn, kết quả `fs.read`), ...) của các tệp mà `text` nêu tên, đọc thay agent của `context` và đúng quyền của nó.
+
+        Hết hoặc không: một tệp quá dài, không đọc được hay làm task bị taint thì trả về rỗng, để agent tự đọc tất cả trong một
+        lần gọi. Tên không phải tệp nó được đọc thì bỏ qua, không ghi log: nêu tên chưa phải là đề xuất đọc."""
+        self._require_context(context)
+        if self._queue.is_task_killed(context.task_id):
+            return ()
+        draft, used = self._drafts.get(context.task_id), self._effective((context.role, context.task_id))
+        words = (word.rstrip(".!?").removeprefix("./") for word in _NAME.findall(text))
+        chosen, total = [], 0
+        for path in list(dict.fromkeys(word for word in words if ("/" in word or "." in word) and _is_plain(word)))[:_MAX_NAMES]:
+            action, action_id = AgentAction("fs.read", {"path": path}), _new_id()
+            decision, _ = self._decide(context, action, action_id, used, approved=False)
+            if decision is None or decision.verdict is not Verdict.ALLOW:
+                continue
+            try:
+                info = os.lstat((self._root if draft is None else draft.root) / path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            total += info.st_size
+            if info.st_size > MAX_NAMED_FILE_BYTES or total > MAX_NAMED_BYTES or path_matches(path, self._policy.taint_on_read, case_sensitive=False):
+                return ()
+            chosen.append((path, action, decision, action_id))
+        if not chosen:
+            return ()
+        # Các lần đọc ngay sau dòng này là do harness làm thay; không tính vào số lời gọi tool của agent.
+        self._append("files_attached", {"agent_id": context.agent_id, "task_id": context.task_id, "files": len(chosen)})
+        found = []
+        for path, action, decision, action_id in chosen:
+            result = self._conclude(context, action, decision, action_id, None, None)
+            if result.status is not Status.EXECUTED:
+                return ()
+            found.append((path, result))
+        return tuple(found)
 
     def changes(self, task_id):
         """Mọi thay đổi của bản nháp. Chỉ bản vừa trả về mới áp dụng được."""
