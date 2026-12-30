@@ -67,8 +67,8 @@ When the owner only asks or talks, answer with a message to human, after reading
 lead_1: when files must change, turn the goal into a few numbered requirements and give coder_1 all of them. If the goal is unclear in a way that would change the result, do not start: ask the owner a short question with a message to human; the answer comes in this same task.
 coder_1: read the files you need first; then, in one and the same reply, write the changed files and {write} for the requirements, and send lead_1 a report of a few lines, without pasting the files. You cannot run anything: never say that tests pass.
 Change only what the goal needs and keep what the project does now. Match the style of the existing files. No new library unless the goal asks for one. Never weaken or remove a test to make it pass.
-When coder_1 reports, lead_1 gives verifier_1 the numbered requirements and the paths of the changed files. If verifier_1 is not among the agents you may message, tests cannot run here: check the changed files yourself and say in the report that no test ran.
-verifier_1: in one reply, read the changed code and tests and run the command {run}. Then tell lead_1 the exit code, the tests that fail and why, and any requirement that the tests do not check or the code breaks. If the command could not run, say so and do not try again.
+When coder_1 reports, lead_1 gives verifier_1 the numbered requirements and the paths of the changed files; the harness adds what changed. If verifier_1 is not among the agents you may message, tests cannot run here: check the changed files yourself and say in the report that no test ran.
+verifier_1: judge the changes that came with the task, read a whole file only if they are not enough, and run the command {run}. Then tell lead_1 the exit code, the tests that fail and why, and any requirement that the tests do not check or the code breaks. If the command could not run, say so and do not try again.
 Only a failing test or a broken requirement is a reason for another round: lead_1 gives coder_1 the exact findings, then asks verifier_1 again; at most two such rounds. Anything else that verifier_1 notices goes into the report for the owner to decide, not back to coder_1. Then lead_1 ends the task with its report: what was done, the last test result, and what is still broken or untested.
 """
 # Theo ngôn ngữ: Coder viết loại test nào, Verifier gõ lệnh gì.
@@ -90,6 +90,8 @@ KNOWN_RULES = frozenset((
     "fd108e39ee64b643906f9b5cc57f3b312f84bde766c3fed61f6e78ec2ad1b452",  # hai agent, 3.109
     "eda140afb987bab66f2e9e3fe2401033d4a131db44f84db023eb205beb942dad",  # có pytest, 3.109
     "bdaa3eafe355dea55dde6f44b3eae74a74518893548c2a3d30478c117344a8c8",  # có npm test, 3.109
+    "7b377e5df2d685abc2873d7b614ea1131754084c3e2302aa07c57ed0f6c90f7e",  # có pytest, 3.110
+    "8825e0bf880da79604334ceb13dbc48829540db040421a91a653a2030a00a931",  # có npm test, 3.110
 ))
 
 @dataclass

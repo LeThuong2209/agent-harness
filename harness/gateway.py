@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from harness import checkpoint, snapshot
+from harness import checkpoint, review, snapshot
 from harness.approvals import ApprovalError, TicketStatus, args_hash
 from harness.auditlog import AuditLogError
 from harness.draft import DraftError, create_draft, hold_run, is_busy, list_old, open_old, open_work, remove_draft, remove_old
@@ -29,6 +29,8 @@ from harness.schema import ACTION_CATALOG, MAX_BODY_CHARS, AgentAction
 
 MAX_READ_BYTES = 1_048_576
 MAX_WRITE_BYTES = 1_048_576
+# Diff dài hơn mức này thì Verifier chỉ nhận danh sách tệp.
+MAX_DIFF_CHARS = 12_000
 # Snapshot chỉ đi sâu 64 cấp: đường dẫn sâu hơn trong bản nháp làm hỏng `changes` của cả task.
 MAX_NEW_FOLDER_DEPTH = 20
 MAX_UNDO_RUN_BYTES = 50 * 1024 * 1024
@@ -83,6 +85,14 @@ class ToolResult:
     detail: dict | None = None
     # (đã dùng, trần) khi hết ngân sách tool, tính cả phần chủ dự án đã nới; chỉ để báo chủ dự án.
     budget: tuple | None = None
+
+@dataclass(frozen=True)
+class Shown:
+    """Thay đổi của một bản nháp cho một role: diff (None nếu quá dài), tiêu đề từng tệp, số tệp role không được đọc, có taint không."""
+    text: str | None
+    titles: tuple
+    hidden: int
+    taints: bool
 
 @dataclass(frozen=True)
 class Run:
@@ -519,6 +529,31 @@ class ToolGateway:
             draft = self._require_draft(task_id)
             return tuple(run for run in self._matching_runs(draft, self._diff(draft)) if run.role is Role.VERIFIER)
 
+    def _contents(self, draft, work_fd, changes):
+        """(thay đổi, nội dung cũ, nội dung mới) của từng tệp."""
+        return tuple((change,
+                      None if change.old_sha256 is None else snapshot.read_snapshot_file(draft.store, draft.base_id, change.path),
+                      None if change.new_sha256 is None else self._read_new(work_fd, change)) for change in changes)
+
+    def diff_for(self, role, task_id):
+        """`Shown` cho agent của `role`, đúng những tệp nó tự đọc được mà không cần hỏi; None nếu không có gì. Không tính là chủ dự án đã xem."""
+        draft, rules = self._drafts.get(task_id), self._policy.roles.get(role)
+        if draft is None or rules is None or "fs.read" in rules.needs_approval:
+            return None
+        with self._owner() as root_fd, _owned(open_work(root_fd, draft)) as work_fd:
+            diff = self._diff(draft)
+            seen = [change for change in diff.changes
+                    if path_matches(change.path, rules.fs_read) and not in_zone(self._policy.forbidden_paths, change.path)]
+            if not seen:
+                return None
+            titles, parts = zip(*(review.for_agent(*file) for file in self._contents(draft, work_fd, seen)))
+        text = "\n".join(parts)
+        full = len(text) <= MAX_DIFF_CHARS
+        shown = Shown(text if full else None, titles, len(diff.changes) - len(seen),
+                      full and any(path_matches(change.path, self._policy.taint_on_read, case_sensitive=False) for change in seen))
+        self._append("changes_sent", {"task_id": task_id, "role": role.value, "draft": draft.id, "diff": diff.hash, "files": len(seen), "hidden": shown.hidden, "full": full})
+        return shown
+
     def changes(self, task_id):
         """Mọi thay đổi của bản nháp. Chỉ bản vừa trả về mới áp dụng được."""
         with self._owner() as root_fd:
@@ -526,9 +561,7 @@ class ToolGateway:
             self._reviewed.pop(task_id, None)
             with _owned(open_work(root_fd, draft)) as work_fd:
                 diff = self._diff(draft)
-                files = tuple((change,
-                               None if change.old_sha256 is None else snapshot.read_snapshot_file(draft.store, draft.base_id, change.path),
-                               None if change.new_sha256 is None else self._read_new(work_fd, change)) for change in diff.changes)
+                files = self._contents(draft, work_fd, diff.changes)
                 runs = self._matching_runs(draft, diff)
                 folders = self._new_folders(root_fd, draft, diff)
             os.close(open_work(root_fd, draft))

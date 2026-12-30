@@ -71,6 +71,18 @@ class BusError(ValueError):
 def _dump(body):
     return json.dumps(body, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
+def _changes_body(shown):
+    """Thay đổi của bản nháp cho Verifier (`gateway.Shown`), vừa trần của một tin; diff không vừa thì chỉ liệt kê tệp."""
+    body = {"status": "changes", "data": shown.text, "not_shown": shown.hidden}
+    if shown.text is not None and len(_dump(body)) <= MAX_BODY_CHARS:
+        return _dump(body)
+    files = list(shown.titles)
+    while True:
+        text = _dump({**body, "data": None, "files": files, "files_left_out": len(shown.titles) - len(files)})
+        if len(text) <= MAX_BODY_CHARS:
+            return text
+        files = files[:len(files) // 2]
+
 def _finishes(outputs):
     """Câu trả lời chỉ gồm thao tác đổi tệp và tin nhắn, có đủ cả hai: agent coi như xong việc nếu mọi thao tác đều chạy được."""
     kinds = [raw.get("kind") if isinstance(raw, dict) else None for raw in outputs]
@@ -400,12 +412,43 @@ class Bus:
             steps += 1
             messages = [message, *self._take_results(message)]
             try:
-                self._deliver(messages)
+                # Phần thay đổi không quay lại hàng đợi khi lỗi: lần giao sau tự lấy bản mới.
+                self._deliver([*messages, *self._changes_for(message)])
             except GatewayError:
                 # Chỉ lỗi log của Gateway lọt tới đây: giữ tin lại đầu hàng đợi, không để mất.
                 self._queue.extendleft(reversed(messages))
                 raise
         return steps
+
+    def _changes_for(self, message):
+        """Tin mang thay đổi của bản nháp, đi cùng việc mà agent khác giao cho Verifier; rỗng nếu không có gì hoặc agent không nhận gom."""
+        entry = self._agents[message.to]
+        show, limit = getattr(self._gateway, "diff_for", None), getattr(entry.adapter, "batch_chars", 0)
+        if entry.role is not Role.VERIFIER or message.from_ in (HUMAN_ID, HARNESS_ID) or not callable(show) or not _is_int(limit) or limit < 1:
+            return []
+        fields = {"agent": message.to, "task_id": message.task_id}
+        try:
+            shown = show(entry.role, message.task_id)
+        except Exception as exc:
+            if isinstance(exc, GatewayError) and exc.code in _FATAL_GATEWAY_CODES:
+                raise
+            self._alert("gateway_error", **fields, error_type=type(exc).__name__)
+            return []
+        body = "" if shown is None else _changes_body(shown)
+        if not body or len(message.body) + len(body) > limit:
+            return []
+        extra = Message(id=self._next_id(), from_=HARNESS_ID, to=message.to, type=MessageType.RESULT, trust=TrustLevel.UNTRUSTED_DATA,
+                        body=body, refs=(), task_id=message.task_id, hop=message.hop)
+        try:
+            self._log.append("message", self._harness_message_data(extra))
+        except _UNLOGGABLE:
+            self._alert("unloggable_output", **fields)
+            return []
+        self._history.append(extra)
+        if shown.taints:
+            self._untrusted_ids.add(extra.id)
+            self._taint_task(message.task_id, extra.id)
+        return [extra]
 
     def _take_results(self, first):
         """Lấy khỏi hàng đợi các tin kết quả đi chung được với `first`: cùng agent, cùng task, vừa trần của adapter.

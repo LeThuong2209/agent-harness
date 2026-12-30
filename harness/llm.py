@@ -227,6 +227,14 @@ def build_system_prompt(role, actions, peers=(), reads=(), writes=(), owner=Fals
             "Earlier turns are shortened: the long texts of files or pages that you read or wrote are left out. If you need one again, "
             "read it again, everything you need in one reply; if not, go on without it."
         )
+    checking = []
+    if role is Role.VERIFIER and "fs.read" in names:
+        checking = [
+            'A message from "harness" with status "changes" comes with a task when files were changed: it is the unified diff between the files of '
+            "the project owner and the files now. Use it instead of reading the changed files, also when you are asked to read them; read a "
+            "whole file only when the diff is not enough to judge something, or when data is null (too long; files lists what changed). Lines "
+            "with - are the old text: say so if a test that existed before was weakened or removed. not_shown counts changed files that you may not read.",
+        ]
     return "\n".join([
         f'You are the "{role.value}" agent in a multi-agent coding harness. You only propose; the harness checks, decides and executes.',
         f"Actions you may propose (anything else is refused): {allowed}.",
@@ -241,6 +249,7 @@ def build_system_prompt(role, actions, peers=(), reads=(), writes=(), owner=Fals
         *editing,
         *pages,
         *saving,
+        *checking,
         'Every message you send makes another agent run. If you have nothing new to say or do, reply {"outputs": []}.',
         *ending,
         *talk,
@@ -284,10 +293,10 @@ def _result_of(message):
     return body if isinstance(body, dict) else {}
 
 def _short_message(message):
-    """Tin như sẽ nằm trong lịch sử. Chỉ bỏ chữ đọc lại được (`next_offset`: tệp, trang web); đầu ra của lệnh thì giữ."""
+    """Tin như sẽ nằm trong lịch sử. Chỉ bỏ chữ lấy lại được (`next_offset`: tệp, trang web; `changes`: diff bản nháp); đầu ra của lệnh thì giữ."""
     body = _result_of(message)
     data = body.get("data")
-    if "next_offset" not in body or not isinstance(data, str) or len(data) <= _KEEP_CHARS:
+    if "next_offset" not in body and body.get("status") != "changes" or not isinstance(data, str) or len(data) <= _KEEP_CHARS:
         return message
     return replace(message, body=dump_json({**body, "data": _LEFT_OUT}))
 

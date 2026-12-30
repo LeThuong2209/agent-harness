@@ -60,13 +60,24 @@ def is_escaped(line):
 def _hidden(change, reason):
     return f"{_PREFIX}{reason}, not shown (old sha256 {change.old_sha256 or '-'}, new sha256 {change.new_sha256 or '-'})"
 
+def _too_long(before, after):
+    return max(len(before), len(after)) > MAX_FILE_LINES or any(len(line) > MAX_LINE_CHARS for line in (*before, *after))
+
+def for_agent(change, old, new):
+    """(tiêu đề, diff) của một tệp cho agent. Dòng nội dung nào cũng có ` `, `+`, `-` hay `@` ở đầu, nên không giả được tiêu đề."""
+    title = _title(change)
+    before, after = _lines(old), _lines(new)
+    if before is None or after is None or _too_long(before, after):
+        return title, f"{title} (not shown here: too long or not text)"
+    return title, "\n".join([title, *list(difflib.unified_diff(before, after, lineterm=""))[2:]])
+
 def render(change, old, new):
     """(các dòng để in, có phần bị giấu không) của một tệp."""
     title = _title(change)
     before, after = _lines(old), _lines(new)
     if before is None or after is None:
         return [title, _hidden(change, f"not text, {len(old or b'')} -> {len(new or b'')} bytes")], True
-    if max(len(before), len(after)) > MAX_FILE_LINES or any(len(line) > MAX_LINE_CHARS for line in (*before, *after)):
+    if _too_long(before, after):
         return [title, _hidden(change, f"too long, {len(before)} -> {len(after)} lines")], True
     # Hai dòng đầu của unified_diff là tên tệp, đã có trong tiêu đề.
     body = list(difflib.unified_diff(before, after, lineterm=""))[2:]
