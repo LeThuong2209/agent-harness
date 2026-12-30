@@ -343,7 +343,7 @@ def _test_places(coder):
     folders = [item[:-3] for item in writes if item.endswith("/**") and "*" not in item[:-3] and is_test(f"{item[:-3]}/_")]
     return [part for name in folders for part in (name, f"{name}/**")] + [item for item in writes if item.endswith(".py") and "*" not in item and is_test(item)]
 
-def _language(folder, policy):
+def test_language(folder, policy):
     """Ngôn ngữ của test. Lệnh mà policy đã cho phép thắng, rồi tới các tệp ở gốc, rồi tới mã của dự án."""
     allowed = {rule.program for name, role in policy.roles.items() if name is Role.VERIFIER for rule in role.shell_allow}
     if allowed:
@@ -395,14 +395,14 @@ def _upgrade(folder, project, language):
 def _target(project):
     return os.path.join(os.path.realpath(project.policy.parent), CONFIG_NAME)
 
-def _keep(folder, path, raw):
+def keep(folder, path, raw):
     """Giữ bản cũ trong `.harness/backup`, nơi agent không với tới."""
     kept = folder / ".harness" / "backup"
     with contextlib.suppress(FileExistsError):
         os.mkdir(kept, 0o700)
     init.write_new(kept / f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}.{path.name}", raw.decode("utf-8"))
 
-def _replace(path, text):
+def replace_file(path, text):
     temp = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
     made = init.write_new(temp, text)
     try:
@@ -416,10 +416,10 @@ def _write(folder, project, texts):
     old = {path: path.read_bytes() if path.exists() else None for path in texts}
     for path, raw in old.items():
         if raw is not None:
-            _keep(folder, path, raw)
+            keep(folder, path, raw)
     try:
         for path, text in texts.items():
-            _replace(path, text)
+            replace_file(path, text)
         policy = load_policy(project.policy)
         check_exposure(policy, load_project(folder))
         load_sandbox(project.policy, folder, policy.forbidden_paths)
@@ -428,7 +428,7 @@ def _write(folder, project, texts):
             if raw is None:
                 path.unlink(missing_ok=True)
             else:
-                _replace(path, raw.decode("utf-8"))
+                replace_file(path, raw.decode("utf-8"))
         raise
 
 # ---------- lúc mở dự án ----------
@@ -487,7 +487,7 @@ def run(folder, ask):
         target = Path(_target(project))
         if not _out_of_reach(str(target), str(folder), policy.forbidden_paths):
             raise ScenarioError("project_exposed", "the policy must list sandbox.yaml in forbidden_paths")
-        language = _language(folder, policy)
+        language = test_language(folder, policy)
         recipe, mark = _RECIPES[language](folder), fingerprint(folder, language)
         change = _upgrade(folder, project, language)
         docker, host = _find_docker()

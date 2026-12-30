@@ -75,6 +75,15 @@ TEST_WORDS = {
     "node": {"write": "tests in files named like cart.test.js, with the test tool that package.json uses (node:test and node:assert if it names none),", "run": '["npm", "test"], exactly so'},
 }
 
+# SHA-256 của mọi lời hướng dẫn mà harness từng ghi vào `harness.yaml`. Đổi lời thì thêm mã mới và giữ mã cũ: `harness update-rules`
+# nhờ đó phân biệt bản cũ của harness với lời do chủ dự án viết.
+KNOWN_RULES = frozenset((
+    "857f6ea3d611deec516dd2f6444b04cd02869cf043486986053200d875c4bba4",  # hai agent
+    "3e2f6215224cd5fe0ef6ccb6ebe87267134f93cb82d1532cadb255a204ecef84",  # có pytest, bản 3.90
+    "354452c590410bcb012f30c19cdef013c8b66c1f4913a5b01528e181e452ce76",  # có pytest
+    "984d73c4d04c10ef5c0d6c8181c77e21535dcfb5754f54c2cb55e733ddf4503b",  # có npm test
+))
+
 @dataclass
 class _Folder:
     """Những gì thấy trong một thư mục ở gốc dự án."""

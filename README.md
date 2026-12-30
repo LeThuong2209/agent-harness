@@ -123,7 +123,9 @@ From your shell:
 
 ## Configuration
 
-Setup creates two files in your project. They are yours: agents can neither read nor write them, and the harness changes them only when you agree to it in `harness setup-tests`.
+Setup creates two files in your project. They are yours: agents can neither read nor write them, and the harness changes them only when you agree to it in `harness setup-tests` or `harness update-rules`.
+
+A new version of the harness may bring better instructions for the agents. A project that still has older ones says so when you open it; `harness update-rules` shows what changes and replaces only the instructions, after you agree. Instructions that you wrote or edited yourself are never replaced.
 
 - **`harness.policy.yaml`** says what each role may read, write and run. Anything not listed is denied, and `forbidden_paths` always wins.
 - **`harness.yaml`** names the agents, their models, and the limits every task gets: by default 14 model calls, 50,000 tokens and 15 minutes, or 20 calls and 90,000 tokens when an agent runs the tests. A small change to a small web page has used about 40,000 tokens, so raise `max_tokens` for bigger work. When a task runs out of tokens, a window asks whether to add 10,000, another amount, or leave it paused.
