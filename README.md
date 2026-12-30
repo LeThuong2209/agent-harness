@@ -1,18 +1,32 @@
+<p align="center">
+  <img src="docs/images/banner.svg" alt="Agents Talk Too Much. Agents propose. You decide." width="100%">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.13-3776ab" alt="Python 3.13">
+  <img src="https://img.shields.io/badge/macOS_%7C_Linux-supported-2ea043" alt="macOS and Linux: supported">
+  <img src="https://img.shields.io/badge/Windows-not_yet_tried_on_a_real_PC-d29922" alt="Windows: not yet tried on a real PC">
+</p>
+
 # Agents Talk Too Much
 
-**So I gave them a harness.**
+Put Claude Code and Codex in the same room and they will happily discuss, plan, review each other and rewrite your project. **So I gave them a harness.** They can still do all of that, except the last part: nothing reaches your files until you type `/apply`.
 
-Put Claude Code and Codex in the same room and they will happily discuss, plan, review each other and rewrite your project. This tool lets them do all of that, except the last part. Agents only *propose*. The harness checks every proposal, runs what the rules allow in a draft copy, and nothing reaches your files until you type `/apply`.
+<p align="center">
+  <img src="docs/images/demo.gif" alt="A session: you ask for a fix, the lead hands it to the coder, you ask the coder a question, read the changes and apply them." width="900">
+</p>
+<p align="center"><sub>The real interface; the answers of the agents are scripted for this recording.</sub></p>
 
+- **Just talk.** Say what you want in any language. The lead splits up the work, and `@coder_1` reaches the coder directly.
+- **Drafts first.** Agents work on a copy. You read the diff, then apply exactly what you read, or roll it back later.
+- **Denied unless allowed.** Every read, write and command goes through one gateway, with limits on calls, tokens and time.
+
+```bash
+uv tool install git+https://github.com/LeThuong2209/agent-harness
+cd ~/your-project && harness
 ```
-you     Add a Clear button to the form
-lead    splits the work into numbered requirements        (Codex)
-coder   reads the files, writes the change in a draft     (Claude Code)
-lead    reads the result, asks for a fix if one is needed
-you     Why not reuse the old button?                    (just ask, the lead answers)
-you     /changes task_1     read the diff
-you     /apply task_1       now it is in your project
-```
+
+It uses the Claude Code and Codex you already have, with your own accounts and no API key. [What you need first](#install) · [Quick start](#quick-start) · [Commands](#commands) · [How it keeps you in charge](#how-it-keeps-you-in-charge)
 
 ## Install
 
@@ -42,8 +56,10 @@ If your shell cannot find `harness`, run `uv tool update-shell` and open a new t
 | Update | `uv tool upgrade agent-harness` |
 | Remove | `uv tool uninstall agent-harness` |
 
-### What is different on Windows
+<details>
+<summary><b>What is different on Windows (not yet tried on a real computer)</b></summary>
 
+> [!WARNING]
 > **Not yet tried on a real Windows computer.** Everything inside the container has been tested, and the Windows command only with simulated paths. Please report what breaks.
 
 You type the same commands, but the harness runs inside a Docker container that sees only your project.
@@ -55,9 +71,14 @@ You type the same commands, but the harness runs inside a Docker container that 
 - Do not set `PYTHONPATH` to a project folder: code in it could then run outside the container when you start the harness.
 - Uninstalling leaves the image and your sign-ins in Docker. In Docker Desktop, delete the `agent-harness` image and the `agent-harness-home` volume.
 
-### A note for Linux
+</details>
+
+<details>
+<summary><b>A note for Linux</b></summary>
 
 Codex isolates itself with user namespaces, which some distributions block. If Codex cannot start, check that `bwrap --ro-bind / / true` works (package `bubblewrap`), or use Claude Code alone.
+
+</details>
 
 ## Quick start
 
@@ -81,7 +102,8 @@ Not visible to agents:
 Create these two files? [y/N]
 ```
 
-**Read that list before you answer `y`.** Secrets are recognised by file name only (`.env`, `*.pem`, `credentials*` and similar). A password inside an ordinary source file looks like ordinary source code.
+> [!IMPORTANT]
+> **Read that list before you answer `y`.** Secrets are recognised by file name only (`.env`, `*.pem`, `credentials*` and similar). A password inside an ordinary source file looks like ordinary source code.
 
 Then tell the agents what you want, in any language:
 
@@ -104,21 +126,32 @@ Inside a session every command starts with `/`; anything else is a message to th
 
 | Command | What it does |
 | --- | --- |
+| *plain words* | Talk to the lead |
+| `@<agent> <text>` | Talk to another agent |
 | `/new [<request>]` | Start a new conversation |
-| `/say <agent> <task> <text>` | Add something to a running task |
 | `/changes` | Show everything the agents changed in the draft |
 | `/apply` | Copy the draft you just read into your project |
 | `/discard` | Throw the draft away |
+| `/usage` | How much of its limits each task used, and the tokens per agent and per model |
+| `/help`, `/quit` | Everything else, and the way out |
+
+<details>
+<summary><b>More commands inside a session</b></summary>
+
+| Command | What it does |
+| --- | --- |
+| `/say <agent> <task> <text>` | Add something to a running task |
 | `/checkpoints`, `/rollback <checkpoint>` | List what was applied, and undo it |
 | `/pending`, `/approve <id>`, `/deny <id>` | Answer an agent that asks for permission |
 | `/pause <agent>`, `/resume <agent>`, `/kill <agent>` | Stop one agent, for now or for good |
-| `/usage` | How much of its limits each task used, and the tokens per agent and per model |
 | `/raise-tokens <task> [<n>]`, `/raise-calls <task> <n>` | Let a task that hit its limit go on; a window also asks you when it happens |
-| `/help`, `/quit` | Everything else, and the way out |
+
+</details>
 
 `/changes`, `/apply` and `/discard` work on the only draft of the session. With several drafts, add the task: `/apply task_2`.
 
-From your shell:
+<details>
+<summary><b>Commands from your shell</b></summary>
 
 | Command | What it does |
 | --- | --- |
@@ -128,6 +161,8 @@ From your shell:
 | `harness --resume <task>` | Pick up a draft you left without applying |
 | `harness --no-tui` | Plain text instead of the split screen |
 | `harness verify .harness/audit/work.log` | Check that the log was not altered |
+
+</details>
 
 ## Configuration
 
@@ -150,6 +185,9 @@ harness setup-tests
 
 It lists the packages your project asks for, asks you, and builds a Docker image with them. After that, every task goes like this: the coder writes code and tests, the verifier runs the tests, and what fails goes back to the coder, at most twice. `/changes` tells you whether the tests passed on exactly the version you are looking at.
 
+<details>
+<summary><b>What it runs, how it stays safe, and what does not work</b></summary>
+
 | | Python | JavaScript and TypeScript |
 | --- | --- | --- |
 | Packages from | `requirements*.txt`, `pyproject.toml` | `package.json`, with the versions of `package-lock.json` if you have one |
@@ -164,13 +202,20 @@ It lists the packages your project asks for, asks you, and builds a Docker image
 
 What does not work: packages that must be compiled during installation, packages from anywhere but PyPI and npm, npm workspaces, tests that need a browser such as Playwright, the network or a database, folders with spaces in their path, and Windows.
 
+</details>
+
 ## How it keeps you in charge
 
-```
-agent ── proposes ──▶ bus ──▶ gateway ──▶ policy ──▶ allow │ deny │ ask you
-                                 │
-                                 ├──▶ draft copy ── /changes, /apply ──▶ your project
-                                 └──▶ audit log
+```mermaid
+flowchart LR
+    A["Agents"] -- propose --> G["Gateway"]
+    G --> P{"Policy"}
+    P -- allowed --> D["Draft copy"]
+    P -- not sure --> Y(["You"])
+    P -- denied --> X["Refused"]
+    Y -- allow once --> D
+    D -- "/changes, then /apply" --> F["Your project"]
+    G -. every decision .-> L[("Audit log")]
 ```
 
 - **One door.** The agents' own file and shell tools are switched off. Every read, write and command goes through the gateway.
@@ -183,7 +228,9 @@ agent ── proposes ──▶ bus ──▶ gateway ──▶ policy ──▶
 
 ## Good to know
 
-- **Your files go to the model providers.** Whatever agents may read is sent to Anthropic or OpenAI through your own account and counts towards your own limits. The harness has no server and collects nothing.
+> [!IMPORTANT]
+> **Your files go to the model providers.** Whatever agents may read is sent to Anthropic or OpenAI through your own account and counts towards your own limits. The harness has no server and collects nothing.
+
 - **Do not share one account.** Everyone who uses the harness signs in with their own.
 - **Read the diff.** The harness controls what agents can touch, not whether their code is right.
 - **Check a downloaded project first.** If it already contains a `harness.yaml`, the harness uses it without asking, so read it and its policy before you start.
