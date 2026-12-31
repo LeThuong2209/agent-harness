@@ -127,6 +127,23 @@ def test_too_much_together_leaves_all_the_reading_to_the_coder(world, events):
     bus.run()
     assert [len(batch) for batch in coder.batches] == [1] and events("decided") == []
 
+@pytest.mark.parametrize("first, second, sent", [
+    ("x" * MAX_NAMED_FILE_BYTES, "x" * (MAX_NAMED_BYTES - MAX_NAMED_FILE_BYTES), 2),
+    ("x" * MAX_NAMED_FILE_BYTES, "x" * (MAX_NAMED_BYTES - MAX_NAMED_FILE_BYTES + 1), 0),
+    ("x" * (MAX_NAMED_FILE_BYTES + 1), "x", 0), ("é" * (MAX_NAMED_FILE_BYTES // 2 + 1), "x", 0),
+])
+def test_a_file_that_grows_after_the_look_at_its_size_is_measured_again(world, first, second, sent):
+    bus, gateway, coder, root = world()
+    append = gateway._append
+    def grow(event, data):
+        if event == "files_attached":
+            (root / "src/a.py").write_text(first, encoding="utf-8")
+            (root / "src/b.py").write_text(second, encoding="utf-8")
+        return append(event, data)
+    gateway._append = grow
+    bus.run()
+    assert len(coder.batches[0]) == 1 + sent
+
 def test_a_file_that_would_be_cut_leaves_all_the_reading_to_the_coder(world):
     bus, _, coder, root = world()
     (root / "src/b.py").write_text("\x01" * (MAX_NAMED_FILE_BYTES - 1), encoding="utf-8")

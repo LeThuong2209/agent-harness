@@ -545,9 +545,9 @@ class ToolGateway:
                       None if change.new_sha256 is None else self._read_new(work_fd, change)) for change in changes)
 
     def diff_for(self, role, task_id):
-        """`Shown` cho agent của `role`, đúng những tệp nó tự đọc được mà không cần hỏi; None nếu không có gì. Không tính là chủ dự án đã xem."""
+        """`Shown` cho agent của `role`, đúng những tệp nó tự đọc được mà không cần hỏi; None nếu không có gì hoặc nó đã hết lời gọi tool. Không tính là chủ dự án đã xem."""
         draft, rules = self._drafts.get(task_id), self._policy.roles.get(role)
-        if draft is None or rules is None or "fs.read" in rules.needs_approval:
+        if draft is None or rules is None or "fs.read" in rules.needs_approval or self._effective((role, task_id)) >= rules.max_tool_calls:
             return None
         with self._owner() as root_fd, _owned(open_work(root_fd, draft)) as work_fd:
             diff = self._diff(draft)
@@ -593,10 +593,15 @@ class ToolGateway:
             return ()
         # Các lần đọc ngay sau dòng này là do harness làm thay; không tính vào số lời gọi tool của agent.
         self._append("files_attached", {"agent_id": context.agent_id, "task_id": context.task_id, "files": len(chosen)})
-        found = []
+        found, total = [], 0
         for path, action, decision, action_id in chosen:
             result = self._conclude(context, action, decision, action_id, None, None)
             if result.status is not Status.EXECUTED:
+                return ()
+            # Tệp có thể đã lớn lên từ lúc xem cỡ: tính lại theo số byte đọc được.
+            size = len(result.data.encode("utf-8"))
+            total += size
+            if size > MAX_NAMED_FILE_BYTES or total > MAX_NAMED_BYTES:
                 return ()
             found.append((path, result))
         return tuple(found)

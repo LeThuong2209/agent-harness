@@ -171,6 +171,19 @@ def test_an_agent_that_cannot_take_two_messages_gets_only_its_task(world, events
     bus.run()
     assert [len(batch) for batch in checker.batches] == [1] and (limit > 0 or events("changes_sent") == [])
 
+def test_a_verifier_without_tool_calls_left_gets_nothing_until_the_owner_gives_more(world, events):
+    reads = [act("fs.read", path="src/a.py")] * 2
+    bus, gateway, checker, lead = world(rules=policy({**VERIFIER, "max_tool_calls": 2}), verifier=[reads])
+    bus.run()
+    lead.turns = [[CHECK], [CHECK]]
+    bus.post_human("lead_1", "again", "task_1")
+    bus.run()
+    assert [len(batch) for batch in checker.batches] == [2, 2, 1] and len(events("changes_sent")) == 1
+    gateway.raise_budget(Role.VERIFIER, "task_1", 1, "human")
+    bus.post_human("lead_1", "again", "task_1")
+    bus.run()
+    assert len(checker.batches[-1]) == 2 and len(events("changes_sent")) == 2
+
 def test_without_changes_there_is_nothing_to_send(world):
     bus, _, checker, _ = world([act("fs.read", path="src/a.py")])
     bus.run()
@@ -199,6 +212,14 @@ def test_a_mere_list_of_names_does_not_taint(world):
     bus, _, checker, _ = world([act("fs.write", path="docs/new.md", content="long line\n" * 1500)])
     bus.run()
     assert shown(checker)["data"] is None and checker.contexts[0].tainted is False
+
+def test_changes_that_only_became_too_long_in_the_message_do_not_taint(world, events):
+    text = ('"' * 50 + "\n") * 200
+    assert len(text) < MAX_DIFF_CHARS
+    bus, _, checker, _ = world([act("fs.write", path="docs/new.md", content=text)])
+    bus.run()
+    assert events("changes_sent")[0]["data"]["full"] is True and shown(checker)["data"] is None
+    assert checker.contexts[0].tainted is False and events("alert") == []
 
 def test_it_does_not_count_as_a_look_of_the_owner(world):
     bus, gateway, _, _ = world()

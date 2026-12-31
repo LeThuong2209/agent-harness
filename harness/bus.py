@@ -57,6 +57,9 @@ _REFUSED_NOTE = (f"Nothing in your last reply was done. Reply again: one JSON ob
                  "Send the rest in a later turn.")
 _NOT_SENT = json.dumps({"status": "not_sent", "note": "The messages in your last reply were not sent: a change in it did not work, is not finished, "
                         "or no agent could receive them. Send your report again when the work is done."}, sort_keys=True, separators=(",", ":"))
+# Đi cùng `messages`: số thứ tự, từ 1, của các tin chưa gửi trong số các tin của câu trả lời.
+_SOME_NOT_SENT = ("Of the messages in your last reply, only those with these numbers (the first message is 1) were not sent: a change did not work, is not "
+                  "finished, or no agent could receive them. The other messages arrived: do not send them again.")
 _RECORDED_NOTE = "Recorded only: not delivered. Messages between agents go through kind: message."
 
 def _is_int(value):
@@ -460,7 +463,10 @@ class Bus:
         """(nội dung các tin, có taint không) mang thay đổi của bản nháp."""
         show = getattr(self._gateway, "diff_for", None)
         shown = show(self._agents[message.to].role, message.task_id) if callable(show) else None
-        return ([], False) if shown is None else ([_changes_body(shown)], shown.taints)
+        if shown is None:
+            return [], False
+        body = _changes_body(shown)
+        return [body], shown.taints and json.loads(body)["data"] is not None
 
     def _files_of(self, message):
         """(nội dung các tin, có taint không) mang các tệp mà `message` nêu tên; tệp nào không vừa một tin thì không gửi tệp nào."""
@@ -1060,7 +1066,8 @@ class Bus:
         self._rest_if_answered(task_id)
 
     def _finish_work(self, agent_id, parent, outputs, turn):
-        """Đổi tệp trước, gửi tin sau. Mọi thao tác chạy được và có tin tới nơi thì không gọi lại agent; không thì nó nhận các kết quả.
+        """Đổi tệp trước, gửi tin sau. Mọi thao tác chạy được và mọi tin tới nơi thì không gọi lại agent; không thì nó nhận các kết quả
+        và biết tin nào chưa gửi.
 
         Tin cho agent khác bị giữ lại khi có thao tác chưa chạy được; tin cho chủ dự án thì không: họ có thể cần nó để duyệt."""
         task_id = parent.task_id
@@ -1078,15 +1085,17 @@ class Bus:
             self._taint_if_needed(result, task_id)
         over = self._turn_over(task_id, turn)
         worked = not over and [result.status for result in results] == [Status.EXECUTED] * len(changes)
-        sent = sum(self._handle_output(agent_id, parent, raw) for raw in messages if worked or not over and raw.get("to") == HUMAN_ID)
-        if worked and sent:
+        lost = [number for number, raw in enumerate(messages, 1)
+                if not ((worked or not over and raw.get("to") == HUMAN_ID) and self._handle_output(agent_id, parent, raw))]
+        if worked and not lost:
             return
         for result in results:
             self._send_result(agent_id, parent, result)
-        if sent == len(messages):
+        if not lost:
             return
-        self._alert("message_not_sent", agent=agent_id, task_id=task_id, count=len(messages) - sent)
-        note = self._send_harness(agent_id, parent, _NOT_SENT, TrustLevel.AGENT)
+        self._alert("message_not_sent", agent=agent_id, task_id=task_id, count=len(lost))
+        body = _NOT_SENT if len(lost) == len(messages) else _dump({"status": "not_sent", "messages": lost, "note": _SOME_NOT_SENT})
+        note = self._send_harness(agent_id, parent, body, TrustLevel.AGENT)
         if note is not None:
             self._check_hop(note)
 

@@ -121,6 +121,40 @@ def test_every_message_of_the_reply_is_sent(world):
     bus.run()
     assert [message.body for batch in lead.batches for message in batch] == ["done", "second"] and len(coder.batches) == 1
 
+LOST = say("nobody", body="lost")
+
+@pytest.mark.parametrize("reply, places", [
+    ([EDIT, REPORT, LOST], [2]), ([EDIT, LOST, REPORT], [1]), ([say("lead_1", type="control"), EDIT, REPORT, LOST], [1, 3]),
+])
+def test_the_agent_is_told_which_messages_did_not_arrive(world, events, reply, places):
+    bus, coder, lead, _ = world([reply])
+    bus.run()
+    assert [message.body for batch in lead.batches for message in batch] == ["done"] and len(coder.batches) == 2
+    result, note = bodies(coder.batches[1])
+    assert result["status"] == "executed" and (note["status"], note["messages"]) == ("not_sent", places) and "do not send them again" in note["note"]
+    assert [e["data"]["count"] for e in events("alert") if e["data"]["reason"] == "message_not_sent"] == [len(places)]
+
+def test_the_note_names_no_places_when_nothing_was_sent(world):
+    bus, coder, _, _ = world([[EDIT, LOST, LOST]])
+    bus.run()
+    assert sorted(bodies(coder.batches[1])[1]) == ["note", "status"]
+
+def test_the_agent_is_told_that_the_owner_got_a_message_when_its_report_was_kept_back(world):
+    bus, coder, _, _ = world([[EDIT, say("human", body="why"), REPORT]], [failed()])
+    bus.run()
+    assert bodies(coder.batches[1])[1]["messages"] == [2]
+
+def test_an_answer_to_the_owner_does_not_hide_a_lost_message(world):
+    bus, coder, lead, _ = world([[EDIT, say("human", type="report", body="changed"), LOST], [REPORT]])
+    bus.run()
+    assert bus.take_replies() == [("task_1", "coder_1", "changed")] and len(coder.batches) == 2 and len(lead.batches) == 1
+    assert bus.task_state("task_1") == "awaiting_merge"
+
+def test_the_note_and_the_log_do_not_repeat_a_lost_message(world, log_path):
+    bus, coder, _, _ = world([[EDIT, REPORT, say("nobody_MARKER", body="MARKER")]])
+    bus.run()
+    assert "MARKER" not in coder.batches[1][1].body and "MARKER" not in log_path.read_text(encoding="utf-8")
+
 def test_the_owner_gets_an_answer_that_came_with_changes(world):
     bus, coder, _, _ = world([[EDIT, say("human", type="report", body="changed")]])
     bus.run()
