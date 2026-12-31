@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/python-3.13-3776ab" alt="Python 3.13">
   <img src="https://img.shields.io/badge/macOS_%7C_Linux-supported-2ea043" alt="macOS and Linux: supported">
-  <img src="https://img.shields.io/badge/Windows-not_yet_tried_on_a_real_PC-d29922" alt="Windows: not yet tried on a real PC">
+  <img src="https://img.shields.io/badge/Windows-through_Docker-2ea043" alt="Windows: through Docker">
 </p>
 
 # Agents Talk Too Much
@@ -57,9 +57,7 @@ If your shell cannot find `harness`, run `uv tool update-shell` and open a new t
 | Remove | `uv tool uninstall agent-harness` |
 
 <details>
-<summary><b>What is different on Windows (not yet tried on a real computer)</b></summary>
-
-> **Not yet tried on a real Windows computer.** Everything inside the container has been tested, and the Windows command only with simulated paths. Please report what breaks.
+<summary><b>What is different on Windows</b></summary>
 
 You type the same commands, but the harness runs inside a Docker container that sees only your project.
 
