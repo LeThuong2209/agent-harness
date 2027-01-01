@@ -91,6 +91,7 @@ _COMMANDS = {
     "state": (("id",), "state <task>: show the state of the task"),
     "model": (("id", "model?", "effort?"), "model <agent> [<model> [<effort>]]: show or change the model of the agent (from its next call)"),
     "models": ((), "models: list the models each agent can use"),
+    "effort": (("id?", "id?"), "effort [<agent> [<level>]]: show or change how hard an agent thinks (from its next call)"),
     "usage": ((), "usage: calls per agent and per task, tokens per task and per model"),
     "chat": (("text",), "chat <text>: talk to the lead, in the current task or a new one; start with @<agent> to talk to another agent (only in a `work` session)"),
     "new": (("text?",), "new [<request>]: start a task in plain words; without a request, the next thing you write starts it (only in a `work` session)"),
@@ -110,7 +111,7 @@ _GROUPS = (
     ("Tasks", ("chat", "new", "task", "say", "answer", "state", "usage")),
     ("Stop and go on", ("pause", "resume", "kill", "killtask")),
     ("Raise a limit", ("raise-calls", "raise-tokens", "resume-task", "extend", "raise-budget")),
-    ("Model", ("model", "models")),
+    ("Model", ("effort", "model", "models")),
     ("Other", ("help", "quit")),
 )
 
@@ -911,6 +912,8 @@ class Console:
                 self._show_answer(*self._answer)
         elif name == "model":
             self._model(args)
+        elif name == "effort":
+            self._effort(args)
         elif name == "models":
             self._models()
         elif name == "usage":
@@ -1112,6 +1115,36 @@ class Console:
             _record_model(self._log, args[0], adapter)
         state = adapter.describe()
         self._say(f"ok model {args[0]} kind={state['kind']} model={sanitize(adapter.model)} effort={adapter.effort or '-'}")
+
+    def _effort(self, args):
+        """Mức suy luận của từng agent; đổi thì giữ nguyên model và chỉ có hiệu lực trong phiên này."""
+        levels = f"levels: {', '.join(EFFORTS)}"
+        if not args:
+            found = self._model_adapters()
+        else:
+            adapter, problem = _model_adapter(self._adapters, args[0])
+            if problem is not None:
+                raise ConsoleError(problem, "the agent has no model setting")
+            found = [(args[0], adapter)]
+        if not found:
+            self._say("no model adapters")
+            return
+        if len(args) < 2:
+            for agent_id, adapter in found:
+                self._say(f"{sanitize(agent_id)} effort={adapter.effort or '-'} model={sanitize(adapter.model)}")
+            self._say(f"{levels}; to change one: {self.mark}effort <agent> <level>")
+            return
+        before = adapter.effort
+        try:
+            adapter.set_model(adapter.model, args[1])
+        except AdapterError as exc:
+            self._say(f"error {exc.code}")
+            self._say("this agent has no effort setting" if before is None else levels)
+            return
+        _record_model(self._log, args[0], adapter)
+        self._say(f"ok effort {args[0]} {before or '-'} -> {adapter.effort}, from its next call")
+        if self.project is not None:
+            self._say(f"note: for this session only; to keep it, set effort: {adapter.effort} in the options of {args[0]} in harness.yaml")
 
     def _model_adapters(self):
         return [(agent_id, adapter) for agent_id, adapter in sorted(self._adapters.items()) if isinstance(adapter, LlmAdapter)]

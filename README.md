@@ -137,6 +137,7 @@ Inside a session every command starts with `/`; anything else is a message to th
 
 | Command | What it does |
 | --- | --- |
+| `/effort`, `/effort <agent> <level>` | Show how hard each agent thinks, or change it for this session: `low`, `medium`, `high`, `xhigh`, `max` |
 | `/say <agent> <task> <text>` | Add something to a running task |
 | `/checkpoints`, `/rollback <checkpoint>` | List what was applied, and undo it |
 | `/pending`, `/approve <id>`, `/deny <id>` | Answer an agent that asks for permission |

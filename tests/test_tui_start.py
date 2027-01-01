@@ -31,7 +31,7 @@ def has(made, word, size=(24, 80)):
 def offers(made, size=(24, 80)):
     """Các hàng của danh sách gợi ý, từ trên xuống."""
     lines = text_of(made, size)
-    start = next((i for i, line in enumerate(lines) if line.startswith(("├─ commands", "├─ agents"))), None)
+    start = next((i for i, line in enumerate(lines) if line.startswith(("├─ commands", "├─ agents", "├─ levels"))), None)
     if start is None:
         return []
     end = next(i for i, line in enumerate(lines) if i > start and line.startswith("├"))

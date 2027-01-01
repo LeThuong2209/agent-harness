@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from harness.bus import HARNESS_ID, HUMAN_ID, MAX_TASK_CALLS, MAX_TASK_SECONDS, MAX_TASK_TOKENS
 from harness.console import DEFAULT_TOKENS, MAX_GOAL, ON_DRAFT, SHORT, Console, ConsoleError, command_names, line_limit, parse_command, render_args, test_words
 from harness.gateway import Status
+from harness.llm import EFFORTS
 from harness.review import quoted
 from harness.roles import Role
 from harness.style import Activity, Style
@@ -391,6 +392,20 @@ def _offered_commands():
 _COMMAND_OFFERS = _offered_commands()
 # Chỉ có tác dụng trong phiên có dự án.
 _PROJECT_ONLY = tuple(MARK + name for name in (_TALK, "new"))
+
+_EFFORT = f"{MARK}effort "
+
+def _effort_offers(typed, agents):
+    """Sau `/effort `: tên agent, rồi các mức."""
+    chosen = [f"{_EFFORT}{name} " for name, _ in agents if typed.startswith(f"{_EFFORT}{name} ")]
+    if chosen:
+        return [(chosen[0] + level, chosen[0] + level, "") for level in EFFORTS]
+    return [(f"{_EFFORT}{name} ", _EFFORT + name, f"{role}: {', '.join(EFFORTS)}") for name, role in agents]
+
+def _offer_title(offer):
+    if offer.startswith(_EFFORT):
+        return "agents" if offer.endswith(" ") else "levels"
+    return "commands" if offer.startswith(MARK) else "agents"
 
 # Cách gọi chủ dự án trong Chat.
 _OWNER = "You"
@@ -873,9 +888,11 @@ class Screen:
         self._focus = order[(order.index(at) + 1) % len(order)]
 
     def _offers(self):
-        """Các gợi ý `(chữ được điền, cách gõ, ý nghĩa)` cho tên lệnh hoặc tên agent đang gõ ở đầu dòng. Chỉ để điền chữ: Enter luôn gửi đúng chữ trong ô gõ."""
+        """Các gợi ý `(chữ được điền, cách gõ, ý nghĩa)` cho tên lệnh, tên agent đang gõ ở đầu dòng, hay phần sau `/effort`. Chỉ để điền chữ: Enter luôn gửi đúng chữ trong ô gõ."""
         typed = self._editor.text if self._stem is None else self._stem
-        if typed.startswith(MARK):
+        if typed.startswith(_EFFORT):
+            offers = _effort_offers(typed, self._agents)
+        elif typed.startswith(MARK):
             offers = [offer for offer in _COMMAND_OFFERS if self._talk is not None or offer[0].rstrip() not in _PROJECT_ONLY]
         elif typed.startswith("@"):
             offers = [(f"@{name} ", f"@{name}", role) for name, role in self._agents]
@@ -926,7 +943,7 @@ class Screen:
         """Vẽ danh sách gợi ý đè lên các hàng cuối của `grid`, ngay trên ô gõ."""
         first = max(self._picked - _MAX_OFFERS + 1, 0) if self._stem is not None else 0
         shown = offers[first:first + _MAX_OFFERS]
-        what = "commands" if offers[0][0].startswith(MARK) else "agents"
+        what = _offer_title(offers[0][0])
         many = f" {first + 1}-{first + len(shown)} of {len(offers)} ─" if len(offers) > len(shown) else ""
         rows = [[("├" + fit(f"─ {what} ─{many}" + "─" * cols, cols - 2) + "┤", None)]]
         left = max(cells(usage) for _, usage, _ in shown)
