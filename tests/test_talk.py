@@ -553,8 +553,8 @@ def test_the_core_sends_the_whole_request(seen):
     request = type("Request", (), {"action": "fs.delete", "agent_id": "coder_1", "task_id": "task_1", "args": {"path": "a\nb" + "x" * 900}, "args_hash": "f" * 64})
     made._gateway.requests, made._bus.waiting = {"act_001": request}, ["act_001"]
     made._publish()
-    (((name, agent, action, task, args),),), = named(events, "asks")
-    assert (name, agent, action, task) == ("act_001", "coder_1", "fs.delete", "task_1") and "\n" not in args and "x" * 900 in args
+    (((name, agent, action, task, args, reading),),), = named(events, "asks")
+    assert reading is False and (name, agent, action, task) == ("act_001", "coder_1", "fs.delete", "task_1") and "\n" not in args and "x" * 900 in args
 
 def test_two_kinds_of_questions_at_once_start_with_the_request():
     window = Window()

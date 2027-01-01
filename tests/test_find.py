@@ -176,6 +176,23 @@ def test_who_may_ask_a_reader_is_told_when_it_is_worth_it(role):
 def test_the_reader_is_not_told_to_ask_itself():
     assert "looks things up" not in build_system_prompt(Role.DOC_READER, ("net.fetch",), (("doc_2", Role.DOC_READER),))
 
+# 3.115: chạy thật, Lead tự trả lời từ trí nhớ mà nói là theo tài liệu chính thức.
+
+@pytest.mark.parametrize("role", [Role.LEAD, Role.CODER])
+def test_a_request_of_the_owner_to_look_something_up_always_goes_to_the_reader(role):
+    asking = build_system_prompt(role, ("fs.read",), (("docs", Role.DOC_READER),))
+    assert "When the project owner wants something looked up or checked in documentation, ask docs, even if you know the answer." in asking
+    assert asking.index("even if you know the answer") < asking.index("Otherwise ask only when a fact")
+
+@pytest.mark.parametrize("role", [Role.LEAD, Role.CODER])
+def test_nothing_is_said_to_come_from_documentation_that_nobody_read(role):
+    asking = build_system_prompt(role, ("fs.read",), (("docs", Role.DOC_READER),))
+    assert "Never say that something comes from documentation, or name a page as its source, unless docs reported it in this task" in asking
+
+@pytest.mark.parametrize("role, peers", [(Role.LEAD, PEERS), (Role.VERIFIER, (("docs", Role.DOC_READER),)), (Role.DOC_READER, (("docs", Role.DOC_READER),))])
+def test_others_are_not_told_about_sources(role, peers):
+    assert "name a page as its source" not in build_system_prompt(role, ("fs.read",), peers)
+
 # ---------- duyệt ----------
 
 def test_the_owner_sees_the_whole_url_and_all_words_before_approving():

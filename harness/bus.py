@@ -285,6 +285,8 @@ class Bus:
         self._hop_limits = {}
         self._pause_reasons = {}
         self._waiting = {}
+        # (agent, task) -> chủ dự án đang hỏi agent đó câu thứ mấy: tăng khi họ nhắn, và khi agent đã trả lời họ.
+        self._questions = {}
         self._new_approvals = []
         self._paused_agents = set()
         self._all_paused = False
@@ -397,6 +399,7 @@ class Bus:
         self._tasks.add(task_id)
         self._accept(message)
         self._owner_talks.add((item.to, task_id))
+        self._next_question(item.to, task_id)
         self._answered.discard(task_id)
         if self._ended.pop(task_id, None) is not None:
             self._log.append("control", {"command": "reopen_task", "task_id": task_id})
@@ -826,14 +829,14 @@ class Bus:
     def deny(self, action_id, by):
         entry = self._waiting_entry(action_id)
         self._gateway.deny(action_id, by)
-        self._close_request(action_id, entry, "denied")
+        self._close_denied(action_id, entry)
 
     def deny_and_pause(self, action_id, by):
         entry = self._waiting_entry(action_id)
         self._gateway.deny_and_pause(action_id, by)
         if entry.agent_id not in self._paused_agents:
             self.pause(entry.agent_id)
-        self._close_request(action_id, entry, "denied")
+        self._close_denied(action_id, entry)
 
     def take_reports(self):
         """Báo cáo cuối chưa lấy: `(task_id, agent_id, body, số tin bị bỏ)`, theo thứ tự nhận. Mỗi báo cáo chỉ trả một lần."""
@@ -1221,7 +1224,11 @@ class Bus:
         self._history.append(message)
         self._replies.append((message.task_id, sender_id, message.body))
         self._answered.add(message.task_id)
+        self._next_question(sender_id, message.task_id)
         return True
+
+    def _next_question(self, agent_id, task_id):
+        self._questions[(agent_id, task_id)] = self._questions.get((agent_id, task_id), 0) + 1
 
     def _taint_task(self, task_id, message_id):
         if task_id in self._tainted_tasks:
@@ -1252,6 +1259,7 @@ class Bus:
             agent_id=agent_id, role=self._agents[agent_id].role, task_id=task_id,
             tainted=task_id in self._tainted_tasks, status=status,
             agents={aid: entry.role for aid, entry in self._agents.items() if aid not in self._killed_agents},
+            question=self._questions.get((agent_id, task_id), 0),
         )
 
     def _submit_action(self, sender_id, parent, item):
@@ -1362,17 +1370,29 @@ class Bus:
                 self._report_cancelled(entry.agent_id, entry.task_id, turn)
                 raise BusError("bad_state", "a cancel is pending for this turn")
             (self._gateway.approve_rest if rest else self._gateway.approve)(action_id, by)
-            result = self._gateway.resume(action_id, self._engine_context(entry.agent_id, entry.task_id), entry.action,
-                                          **self._cancel_kwargs())
+            # Câu trả lời cho Lead đọc tệp duyệt luôn các tệp khác mà nó đang xin cho cùng câu hỏi.
+            ready = [(action_id, entry), *self._also(action_id, entry, RequestState.APPROVED)]
+            done = [(name, item, self._gateway.resume(name, self._engine_context(item.agent_id, item.task_id), item.action, **self._cancel_kwargs()))
+                    for name, item in ready]
         finally:
             self._turn = None
             self._close_turn(entry.task_id, turn)
-        if not isinstance(result, ToolResult) or not _meta_valid(result):
-            raise BusError("bad_result", "the gateway did not return a tool result")
-        del self._waiting[action_id]
-        self._settle(entry.agent_id, entry.parent, entry.action, result)
+        for name, item, result in done:
+            if not isinstance(result, ToolResult) or not _meta_valid(result):
+                raise BusError("bad_result", "the gateway did not return a tool result")
+            del self._waiting[name]
+            self._settle(item.agent_id, item.parent, item.action, result)
         self._release()
-        return result
+        return done[0][2]
+
+    def _also(self, action_id, entry, state):
+        """Các yêu cầu khác của cùng agent, cùng task mà hàng đợi vừa cho cùng câu trả lời."""
+        return [(name, item) for name, item in sorted(self._waiting.items())
+                if name != action_id and (item.agent_id, item.task_id) == (entry.agent_id, entry.task_id) and self._request_state(name) is state]
+
+    def _close_denied(self, action_id, entry):
+        for name, item in [(action_id, entry), *self._also(action_id, entry, RequestState.DENIED)]:
+            self._close_request(name, item, "denied")
 
     def _close_request(self, action_id, entry, error):
         del self._waiting[action_id]

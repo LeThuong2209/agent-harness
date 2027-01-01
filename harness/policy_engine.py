@@ -112,6 +112,8 @@ class EngineContext:
     status: AgentStatus = AgentStatus.ACTIVE
     tool_calls_used: int = 0
     agents: dict = field(default_factory=dict)
+    # Chủ dự án đang hỏi agent này câu thứ mấy trong task: câu trả lời xin đọc tệp chỉ dùng cho đúng câu đó (3.116).
+    question: int = 0
 
 # ---------- schema của args ----------
 

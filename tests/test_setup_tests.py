@@ -314,16 +314,18 @@ def test_what_the_owner_wrote_is_kept(folder, docker, monkeypatch):
     assert "shell.run" in coder.actions and [rule.program for rule in coder.shell_allow] == ["ruff"]
 
 def test_a_project_that_has_a_tester_keeps_its_configuration(app, docker, capsys):
-    before = [(app / name).read_bytes() for name in ("harness.yaml", "harness.policy.yaml")]
-    assert setup() == 0 and [(app / name).read_bytes() for name in ("harness.yaml", "harness.policy.yaml")] == before
-    assert not (app / ".harness" / "backup").exists()
+    # Lần đầu chỉ thêm một dòng vào policy: Lead xin phép trước khi đọc tệp (`test_ask_to_read.py`).
+    before = (app / "harness.yaml").read_bytes()
+    assert setup() == 0 and (app / "harness.yaml").read_bytes() == before and backups(app) == ["harness.policy.yaml"]
+    policy = (app / "harness.policy.yaml").read_bytes()
+    assert setup() == 0 and (app / "harness.yaml").read_bytes() == before and (app / "harness.policy.yaml").read_bytes() == policy
 
 def test_building_again_replaces_the_image_and_keeps_the_old_file(app, docker):
     setup()
     old = (app / "sandbox.yaml").read_bytes()
     docker.set(image="sha256:" + "b" * 64)
     assert setup() == 0 and yaml.safe_load((app / "sandbox.yaml").read_text())["image"] == "sha256:" + "b" * 64
-    assert [path.read_bytes() for path in (app / ".harness" / "backup").iterdir()] == [old]
+    assert [path.read_bytes() for path in (app / ".harness" / "backup").iterdir() if path.name.endswith("sandbox.yaml")] == [old]
 
 def test_a_policy_without_a_place_for_tests_is_refused(folder, docker, monkeypatch, capsys):
     older(folder)

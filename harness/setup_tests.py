@@ -329,6 +329,8 @@ def _build(docker, recipe, folder):
 
 # ---------- cấu hình ----------
 
+READ_NOTE = "the lead asks you before it reads files; one answer covers all it reads until it answers you"
+
 @dataclass(frozen=True)
 class Upgrade:
     """Nội dung mới của `harness.yaml` và policy; None là giữ nguyên. `notes`: những gì đổi, để chủ dự án đọc."""
@@ -374,6 +376,14 @@ def _add_agent(data, language):
         new[name] = max(new[name], value)
     new["rules"] = init.test_rules(language) if new["rules"].strip() == init._RULES.strip() else new["rules"].rstrip() + "\n" + _EXTRA_RULES.strip().format(**init.TEST_WORDS[language]) + "\n"
 
+def ask_to_read(policy):
+    """Lead phải xin phép trước khi đọc tệp (3.116). Trả về có đổi gì không."""
+    lead = policy["roles"].get("lead")
+    if lead is None or "fs.read" not in lead["actions"] or "fs.read" in lead.get("needs_approval", []):
+        return False
+    lead["needs_approval"] = [*lead.get("needs_approval", []), "fs.read"]
+    return True
+
 def _upgrade(folder, project, language):
     """Thêm agent chạy test vào dự án cấu hình từ trước. Chỉ thêm phần thiếu, giữ những gì chủ dự án đã viết."""
     data, policy = load_yaml(read_config(folder / FILE, "project", FILE, _MAX_BYTES), "project", FILE), load_yaml(read_config(project.policy, "policy", "the policy", _MAX_BYTES), "policy", "the policy")
@@ -388,9 +398,13 @@ def _upgrade(folder, project, language):
         new = data["new_task"]
         notes += ["a new agent verifier_1 runs the tests, with the model of the lead", "the rules for new tasks tell the agents how to use it",
                   f"limits of each task: {new['max_calls']} calls, {new['max_tokens']} tokens"]
-    return Upgrade(data if no_agent else None, policy if no_role else None, tuple(notes))
+    # Chỉ ở lần bật test đầu tiên: chạy lại lệnh khi thư viện đổi thì giữ lựa chọn của chủ dự án.
+    asks = not os.path.lexists(sandbox_file(project)) and ask_to_read(policy)
+    if asks:
+        notes.append(READ_NOTE)
+    return Upgrade(data if no_agent else None, policy if no_role or asks else None, tuple(notes))
 
-def _target(project):
+def sandbox_file(project):
     return os.path.join(os.path.realpath(project.policy.parent), CONFIG_NAME)
 
 def keep(folder, path, raw):
@@ -463,7 +477,7 @@ class Session:
     notes: tuple = ()
 
 def _packages_changed(project):
-    data = _parse(_read_config(_target(project)))
+    data = _parse(_read_config(sandbox_file(project)))
     kept = data.get("dependencies")
     try:
         return kept is not None and kept != fingerprint(project.folder, "node" if "npm" in data["programs"] else "python")
@@ -479,7 +493,7 @@ def for_session(project, options):
         return Session()
     # Chỉ quy trình do harness viết mới nói phải làm gì khi thiếu agent này; đội hình riêng của chủ dự án thì để nguyên.
     without = ("verifier_1",) if _NO_TESTER in project.rules else ()
-    if not os.path.lexists(_target(project)):
+    if not os.path.lexists(sandbox_file(project)):
         return Session(without=without, notes=("note: tests are off; harness setup-tests lets an agent run them, in Docker",))
     try:
         load_sandbox(project.policy, project.folder, policy.forbidden_paths).check_backend()
@@ -506,7 +520,7 @@ def run(folder, ask):
     try:
         seen = read_files([folder / FILE])
         project = load_project(folder)
-        target = Path(_target(project))
+        target = Path(sandbox_file(project))
         seen.update(read_files([project.policy, target]))
         policy = load_policy(project.policy)
         if not _out_of_reach(str(target), str(folder), policy.forbidden_paths):

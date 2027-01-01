@@ -11,6 +11,7 @@ from harness.auditlog import AuditLogError
 from harness.normalize import NormalizeError, parse_fetch_url, resolve_path
 from harness.policy import HARD_DENIED_ACTIONS
 from harness.policy_engine import Rule, Verdict
+from harness.roles import Role
 from harness.schema import ACTION_CATALOG
 
 # Chỉ các rule mà Policy Engine trả kèm ASK_HUMAN mới được vào hàng đợi.
@@ -58,6 +59,8 @@ class Request:
     expires_at: float
     approved_by: str | None = None
     auto_by_grant: bool = False
+    # Câu trả lời dùng cho mọi lần đọc tệp của câu đang hỏi, không chỉ yêu cầu này.
+    for_question: bool = False
 
 class _Record:
     def __init__(self, action_id, context, action, args, digest, rule, now, expires_at):
@@ -74,6 +77,17 @@ class _Record:
         self.expires_at = expires_at
         self.approved_by = None
         self.auto_by_grant = False
+        # Lead xin đọc tệp: (agent, task, câu hỏi thứ mấy); yêu cầu khác thì None.
+        reading = action == "fs.read" and context.role is Role.LEAD
+        self.question = (context.agent_id, context.task_id, context.question) if reading else None
+
+class _Answer:
+    """Câu trả lời của chủ dự án cho việc Lead đọc tệp trong một câu hỏi."""
+    def __init__(self, record, allowed, by, expires_at):
+        self.action_id = record.action_id
+        self.allowed = allowed
+        self.by = by
+        self.expires_at = expires_at
 
 class _Grant:
     def __init__(self, expires_at, max_uses):
@@ -130,6 +144,7 @@ class ApprovalQueue:
         self._records = {}
         self._next = 0
         self._grants = {}
+        self._answers = {}
         self._cooldowns = {}
         self._killed = set()
         self._killed_tasks = set()
@@ -145,13 +160,17 @@ class ApprovalQueue:
             record.state = RequestState.APPROVED
             record.approved_by = by
             record.expires_at = now + self._approval_ttl
+            if record.question is not None:
+                answer = self._answers[record.question] = _Answer(record, True, by, now + self._grant_ttl)
+                for other in self._same_question(record):
+                    self._allow_by(answer, other, now)
 
     def deny(self, action_id, by):
         with self._lock:
             now = self._clock()
             record = self._open_request(action_id, by, now)
             self._record("denied", record, by=by, pause=False)
-            self._finish_denied(record, now)
+            self._finish_denied(record, by, now)
 
     def deny_and_pause(self, action_id, by):
         """Từ chối và trả agent_id để harness tạm dừng agent đó (queue không tự gọi Bus)."""
@@ -159,7 +178,7 @@ class ApprovalQueue:
             now = self._clock()
             record = self._open_request(action_id, by, now)
             self._record("denied", record, by=by, pause=True)
-            self._finish_denied(record, now)
+            self._finish_denied(record, by, now)
             return record.agent_id
 
     def approve_rest(self, action_id, by):
@@ -210,15 +229,20 @@ class ApprovalQueue:
                 return self._refuse("agent_limit", "approval_agent_limit", agent, task)
             if len(open_records) >= self._max_pending:
                 return self._refuse("queue_full", "approval_queue_full", agent, task)
-            grant_key = self._matching_grant(context, name, args)
             action_id = f"act_{self._next + 1:03d}"
-            expires = now + (self._approval_ttl if grant_key else self._ttl)
-            record = _Record(action_id, context, name, copy.deepcopy(args), digest, decision.rule.value, now, expires)
-            if grant_key:
+            record = _Record(action_id, context, name, copy.deepcopy(args), digest, decision.rule.value, now, now + self._ttl)
+            answer = self._answers.get(record.question)
+            if answer is not None and not answer.allowed:
+                return Ticket(TicketStatus.REFUSED, None, "denied")
+            grant_key = self._matching_grant(context, name, args)
+            if answer is not None:
+                self._allow_by(answer, record, now)
+            elif grant_key:
                 grant = self._grants[grant_key]
                 self._record("auto_approved", record, scope_hash=_text_hash(grant_key[3]), uses=grant.uses + 1)
                 record.state = RequestState.APPROVED
                 record.auto_by_grant = True
+                record.expires_at = now + self._approval_ttl
                 grant.uses += 1
             else:
                 self._record("submitted", record, rule=record.rule)
@@ -323,9 +347,26 @@ class ApprovalQueue:
             raise ApprovalError("bad_state", "the request is not pending")
         return record
 
-    def _finish_denied(self, record, now):
+    def _same_question(self, record):
+        """Các yêu cầu đọc tệp khác còn chờ của cùng câu hỏi."""
+        return [other for other in self._records.values() if other.state is RequestState.PENDING and other.question == record.question]
+
+    def _allow_by(self, answer, record, now):
+        self._record("auto_approved", record, by=answer.by, same_question_as=answer.action_id)
+        record.state = RequestState.APPROVED
+        record.approved_by = answer.by
+        record.expires_at = now + self._approval_ttl
+
+    def _finish_denied(self, record, by, now):
         record.state = RequestState.DENIED
-        self._start_cooldown(record, now)
+        if record.question is None:
+            self._start_cooldown(record, now)
+            return
+        # Không dùng thời gian chờ: hết câu này thì câu sau được xin lại ngay, còn trong câu này thì không hỏi nữa.
+        self._answers[record.question] = _Answer(record, False, by, now + self._grant_ttl)
+        for other in self._same_question(record):
+            other.state = RequestState.DENIED
+            self._try_log("approval", _event("denied", other, by=by, pause=False, same_question_as=record.action_id))
 
     def _start_cooldown(self, record, since):
         # cooldown = 0 nghĩa là tắt: mục này bị _sweep xóa ngay ở lần gọi kế tiếp.
@@ -336,12 +377,18 @@ class ApprovalQueue:
             if record.state in _OPEN and now >= record.expires_at:
                 record.state = RequestState.EXPIRED
                 # Cooldown tính từ lúc hết hạn thật, không phải lúc có người gọi quét dọn.
-                self._start_cooldown(record, record.expires_at)
+                if record.question is None:
+                    self._start_cooldown(record, record.expires_at)
+                elif record.question not in self._answers:
+                    # Không ai trả lời thì coi như không cho, tới hết câu hỏi.
+                    self._answers[record.question] = _Answer(record, False, None, record.expires_at + self._grant_ttl)
                 self._try_log("approval", _event("expired", record))
         for key in [k for k, until in self._cooldowns.items() if now >= until]:
             del self._cooldowns[key]
         for key in [k for k, grant in self._grants.items() if now >= grant.expires_at]:
             del self._grants[key]
+        for key in [k for k, answer in self._answers.items() if now >= answer.expires_at]:
+            del self._answers[key]
 
     def _scope(self, action, args):
         """Phạm vi mà một grant có thể bao phủ, hoặc None nếu yêu cầu không đủ hẹp.
@@ -412,4 +459,5 @@ def _snapshot(record):
         action=record.action, args=copy.deepcopy(record.args), args_hash=record.args_hash,
         rule=record.rule, state=record.state, created_at=record.created_at,
         expires_at=record.expires_at, approved_by=record.approved_by, auto_by_grant=record.auto_by_grant,
+        for_question=record.question is not None,
     )

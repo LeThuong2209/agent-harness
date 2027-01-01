@@ -1,4 +1,4 @@
-"""`harness update-rules`: thay lời hướng dẫn agent trong `harness.yaml` bằng bản của harness đang cài, và thêm quyền `fs.edit` vào policy.
+"""`harness update-rules`: thay lời hướng dẫn agent trong `harness.yaml` bằng bản của harness đang cài, thêm quyền `fs.edit` vào policy, và cho Lead xin phép trước khi đọc tệp.
 
 Lời hướng dẫn: chỉ thay khi lời đang có đúng nguyên văn một bản mà harness từng sinh ra (`init.KNOWN_RULES`). Lời do chủ dự án viết hay sửa thì để nguyên.
 Policy: chỉ thêm cho role đã được đọc và ghi, và chỉ khi tệp nằm ngay trong dự án (tệp ở nơi khác có thể dùng chung). Mỗi việc hỏi riêng.
@@ -30,9 +30,12 @@ def _current(project):
         return init._RULES
     return init.test_rules(setup_tests.test_language(project.folder, policy))
 
+def _own_policy(project):
+    return not project.policy.is_symlink() and os.path.realpath(project.policy.parent) == os.path.realpath(project.folder)
+
 def _without_edit(project):
     """Tên các role được đọc và ghi tệp mà chưa có `fs.edit`; rỗng nếu tệp policy không phải của riêng dự án này."""
-    if project.policy.is_symlink() or os.path.realpath(project.policy.parent) != os.path.realpath(project.folder):
+    if not _own_policy(project):
         return []
     roles = load_policy(project.policy, shared=shares_policy(project)).roles
     return sorted(name.value for name, role in roles.items() if {"fs.read", "fs.write"} <= role.actions and "fs.edit" not in role.actions)
@@ -69,8 +72,8 @@ def run(folder, ask, allowed=None):
     seen = setup_tests.read_files([folder / FILE])[folder / FILE]
     project = load_project(folder, allowed)
     try:
-        # Làm cả hai, kể cả khi việc đầu bị từ chối.
-        return max([_update_rules(project, ask, seen), _add_edit(project, ask)])
+        # Làm cả ba, kể cả khi việc trước bị từ chối.
+        return max([_update_rules(project, ask, seen), _add_edit(project, ask), _add_asking(project, ask)])
     except PolicyError as exc:
         raise ScenarioError(exc.code, exc.detail) from None
 
@@ -91,6 +94,24 @@ def _add_edit(project, ask):
         actions.insert(actions.index("fs.write") + 1, "fs.edit")
     _write(project.folder, project.policy, init._dump(init.POLICY_NOTE, data), project.allowed, seen)
     print("the permission was added")
+    return 0
+
+def _add_asking(project, ask):
+    """Dự án đã bật test thì Verifier kiểm thay đổi, nên Lead chỉ còn đọc tệp để trả lời chủ dự án: hỏi họ trước."""
+    tested = os.path.lexists(setup_tests.sandbox_file(project)) and any(agent.role is Role.VERIFIER for agent in project.scenario.agents)
+    if not tested or not _own_policy(project):
+        return 0
+    seen = setup_tests.read_files([project.policy])[project.policy]
+    data = load_yaml(seen, "policy", init.POLICY_FILE)
+    if not setup_tests.ask_to_read(data):
+        return 0
+    print(f"A new question, set in {init.POLICY_FILE}: {setup_tests.READ_NOTE}.", "If you refuse, it asks the coder instead, which costs more tokens.", "", sep="\n")
+    print("Nothing else in the file changes. The old file is kept in .harness/backup; comments you added are only there.", flush=True)
+    if not ask("Let the lead ask first? [y/N] "):
+        print("nothing was changed; the lead reads files without asking")
+        return 1
+    _write(project.folder, project.policy, init._dump(init.POLICY_NOTE, data), project.allowed, seen)
+    print("from now on the lead asks you before it reads files")
     return 0
 
 def _update_rules(project, ask, seen):

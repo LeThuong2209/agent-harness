@@ -408,8 +408,8 @@ def load_scenario(path):
 
 _CLI_ADAPTERS = {"claude-cli": ClaudeCliAdapter, "codex-cli": CodexCliAdapter}
 
-def build_adapter(spec, log=None, actions=(), zones=((), ())):
-    """Dựng adapter cho một agent của scenario. `actions` và `zones` (đọc, ghi) là quyền của role theo policy (để dặn model)."""
+def build_adapter(spec, log=None, actions=(), zones=((), ()), asks=()):
+    """Dựng adapter cho một agent của scenario. `actions`, `zones` (đọc, ghi) và `asks` (việc phải xin phép) là của role theo policy (để dặn model)."""
     if spec.kind == "mock":
         return MockAgent(spec.script)
     if spec.kind == "ollama":
@@ -417,14 +417,14 @@ def build_adapter(spec, log=None, actions=(), zones=((), ())):
         return OllamaAdapter(
             agent_id=spec.agent_id, role=spec.role, model=options["model"], actions=tuple(sorted(actions)), log=log,
             port=options.get("port", DEFAULT_PORT), timeout=options.get("timeout_s", DEFAULT_TIMEOUT),
-            max_calls=options.get("max_calls", DEFAULT_MAX_CALLS), zones=zones,
+            max_calls=options.get("max_calls", DEFAULT_MAX_CALLS), zones=zones, asks=asks,
         )
     if spec.kind in _CLI_ADAPTERS:
         options = spec.options
         return _CLI_ADAPTERS[spec.kind](
             agent_id=spec.agent_id, role=spec.role, model=options["model"], effort=options["effort"],
             actions=tuple(sorted(actions)), log=log, timeout=options.get("timeout_s", DEFAULT_TIMEOUT),
-            max_calls=options.get("max_calls", DEFAULT_MAX_CALLS), zones=zones,
+            max_calls=options.get("max_calls", DEFAULT_MAX_CALLS), zones=zones, asks=asks,
         )
     raise ScenarioError("scenario_invalid", "unsupported agent kind")
 
@@ -1261,7 +1261,9 @@ class Console:
 
     def _say_choice(self, action_id):
         name = sanitize(action_id)
-        self._say(f"next: {self.mark}approve {name} or {self.mark}deny {name}")
+        request = self._gateway.request(action_id)
+        scope = "; the answer covers every file it reads until it answers you" if getattr(request, "for_question", False) else ""
+        self._say(f"next: {self.mark}approve {name} or {self.mark}deny {name}{scope}")
 
     def _say_waiting(self):
         """Các yêu cầu đang chờ, mỗi cái kèm lệnh trả lời. Không bao giờ tự chọn, kể cả khi chỉ có một."""

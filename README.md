@@ -214,6 +214,7 @@ It lists the packages your project asks for, asks you, and builds a Docker image
 - The coder cannot run anything, and the verifier cannot change a file. Neither can change which packages or which command are used.
 - Tests run on a read-only copy, in a container without network, never directly on your computer. The network is used only while the image is built, and no install script of a package is run.
 - The first test run of a task starts on its own; each later one asks you, because the output of a test may try to steer an agent.
+- From then on the lead asks you before it reads files to answer a question about your code. Your answer covers everything it reads for that question, and nothing after it. Refusing costs more tokens than allowing, because the lead then asks the coder; `@coder_1` asks the coder directly.
 - Run the command again when your packages change; the harness reminds you. If Docker is off, the session goes on without tests and says so.
 - A project set up by an older version is updated after you agree, and your old files are kept in `.harness/backup`.
 - A project with both languages runs its Python tests if it has a Python configuration file at the top.

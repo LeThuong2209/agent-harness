@@ -451,16 +451,18 @@ class Question:
         return self._press(key, now)
 
 class Permission(Question):
-    """Câu hỏi khi một agent xin phép. `stop`: (action_id, agent, hành động, task, tham số đã làm sạch).
+    """Câu hỏi khi một agent xin phép. `stop`: (action_id, agent, hành động, task, tham số đã làm sạch, câu trả lời có dùng tới hết câu đang hỏi không).
 
     Enter ngay lúc mở là để sau: cho phép luôn cần ít nhất hai phím. Chỉ cho phép được ở đây khi thấy trọn yêu cầu."""
     def __init__(self, stop):
         self.stop = stop
-        self._id, agent, action, task, args = stop
-        self._who = wrap(f"{agent} wants to run {action} in {task}", _ASK_WIDTH - 4)
+        self._id, agent, action, task, args, *more = stop
+        reading = any(more)
+        self._who = wrap(f"{agent} wants to read files in {task}" if reading else f"{agent} wants to run {action} in {task}", _ASK_WIDTH - 4)
         self._args = wrap(f"{_BAR} {args}", _ASK_WIDTH - 4)
         self._whole = len(self._args) <= _MAX_ASKED
-        self._options = [*([("approve", "Allow once")] if self._whole else []), ("deny", "Deny"), (0, "Later (the request keeps waiting)")]
+        self._options = [*([("approve", "Allow reading until it answers you" if reading else "Allow once")] if self._whole else []),
+                         ("deny", "Do not allow" if reading else "Deny"), (0, "Later (the request keeps waiting)")]
         self._choice = len(self._options) - 1
 
     def _press(self, key, now):
@@ -1274,9 +1276,21 @@ class TuiConsole(Console):
             self._send("talk", [self.project.to, "" if self._talk_over() else sanitize(self.talk)])
 
     def _asks(self):
+        """Mỗi yêu cầu một cửa sổ; các tệp Lead xin đọc cho cùng câu hỏi thì chung một cửa sổ, vì chung một câu trả lời."""
         found = [(action_id, self._gateway.request(action_id)) for action_id in self._bus.pending_approvals()]
-        return [(sanitize(action_id), sanitize(request.agent_id), sanitize(request.action), sanitize(request.task_id), render_args(request.args, _MAX_REQUEST))
-                for action_id, request in found if request is not None]
+        asks, reading = [], {}
+        for action_id, request in found:
+            if request is None:
+                continue
+            together = getattr(request, "for_question", False)
+            if together:
+                paths = reading.setdefault((request.agent_id, request.task_id), [])
+                paths.append(request.args["path"])
+                if len(paths) > 1:
+                    continue
+            asks.append((action_id, request, paths if together else request.args, together))
+        return [(sanitize(action_id), sanitize(request.agent_id), sanitize(request.action), sanitize(request.task_id), render_args(args, _MAX_REQUEST), together)
+                for action_id, request, args, together in asks]
 
     def _show_live(self):
         """Gọi trong lúc luồng lõi đang chờ model, có thể từ luồng đọc đầu ra: chỉ đọc, và chỉ gửi ô Limits."""
