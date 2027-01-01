@@ -21,21 +21,25 @@ from harness.auditlog import AuditLogError
 from harness.draft import DraftError, create_draft, hold_run, is_busy, list_old, open_old, open_work, remove_draft, remove_old
 from harness.fetch import FetchError
 from harness.normalize import NormalizeError, command_allowed, in_zone, parse_fetch_url, path_matches, resolve_path, split_command, system_resolver
+from harness.outline import file_excerpts, has_outline, names_in
 from harness.pages import MAX_PAGE, excerpts
 from harness.policy import Policy
 from harness.policy_engine import REASONS, EngineContext, Rule, Verdict, decide
 from harness.roles import Role
 from harness.sandbox import SandboxError
 from harness.schema import ACTION_CATALOG, MAX_BODY_CHARS, AgentAction
+from harness.search import listing, look
 
 MAX_READ_BYTES = 1_048_576
 MAX_WRITE_BYTES = 1_048_576
 # Diff dài hơn mức này thì Verifier chỉ nhận danh sách tệp.
 MAX_DIFF_CHARS = 12_000
-# Tệp được nêu tên trong việc giao cho Coder: dài hơn (một tệp, hoặc cộng lại) thì Coder tự đọc.
+# Tệp được nêu tên trong việc giao cho Coder: phần gửi đi dài hơn (một tệp, hoặc cộng lại) thì Coder tự đọc.
 MAX_NAMED_FILE_BYTES = 16_000
 MAX_NAMED_BYTES = 30_000
 _MAX_NAMES = 50
+# Số tên hàm, lớp trong lời giao việc được dùng để chọn đoạn.
+_MAX_TERMS = 8
 _NAME = re.compile(r"""[^\s`"'“”‘’«»()\[\]{}<>,;:|*]+""")
 # Snapshot chỉ đi sâu 64 cấp: đường dẫn sâu hơn trong bản nháp làm hỏng `changes` của cả task.
 MAX_NEW_FOLDER_DEPTH = 20
@@ -48,7 +52,9 @@ HARNESS_ZONE = ".harness/**"
 _NOT_TOOL_CALLS = frozenset({"msg.send", "task.report"})
 # shell.run chỉ chạy khi bên khởi tạo cấp `sandbox`, net.fetch chỉ khi cấp `fetcher`.
 _STUBBED = frozenset({"shell.run", "net.fetch", "pkg.install", "git.commit"})
-_FS_ACTIONS = frozenset({"fs.read", "fs.write", "fs.edit", "fs.delete"})
+_FS_ACTIONS = frozenset({"fs.read", "fs.search", "fs.write", "fs.edit", "fs.delete"})
+# Chỉ xem, không đổi gì.
+_LOOKS = frozenset({"fs.read", "fs.search"})
 _SYMLINK_ERRNOS = (errno.ELOOP, errno.EMLINK)
 _CHUNK = 65536
 _UNDO_DEPTH = 8
@@ -58,6 +64,8 @@ _GIT = ("**/.git", "**/.git/**")
 _MAX_RUNS = 20
 # Số mục tối đa được xem khi liệt kê tên tệp.
 _MAX_WALK = 20_000
+# Một lần `fs.search` đọc tối đa chừng này byte.
+_MAX_SEARCH_BYTES = 20 * 1024 * 1024
 _GENERATED = frozenset({"node_modules", "__pycache__", "venv"})
 _TASK_NUMBER = re.compile(r"task_([1-9][0-9]{0,8})")
 
@@ -190,6 +198,10 @@ def _is_plain(path):
     """Đường dẫn tương đối đã gọn: không có `..`, `.`, `//` hay `/` ở đầu và cuối."""
     return os.path.normpath(path) == path and not path.startswith(("/", ".."))
 
+def _plain_name(path):
+    """Tên đưa cho agent được: không giả làm dòng khác hay chỉ dẫn."""
+    return len(path) <= 200 and path.isprintable() and not set(path) & {'"', "\\"}
+
 def _part(text, sha256, args):
     """Phần từ ký tự `offset` và metadata đọc. Nguồn bị rút ngắn phải báo changed trước bad_offset."""
     if "sha256" in args and args["sha256"] != sha256:
@@ -198,6 +210,24 @@ def _part(text, sha256, args):
     if offset > len(text):
         raise _Refused("bad_offset")
     return text[offset:], {"offset": offset, "total_chars": len(text), "sha256": sha256}
+
+def _worth(found, text):
+    """Các đoạn có ngắn hơn hẳn cả tệp không; không thì gửi cả tệp để khỏi phải đọc thêm lần nữa."""
+    return len(found) <= len(text) * 3 // 4
+
+def _named_part(path, result, names):
+    """Kết quả đọc một tệp, rút còn các đoạn có `names`; `None` nếu quá dài mà không rút được."""
+    text = result.data
+    meta = {"total_chars": len(text), "sha256": result.meta["sha256"], "excerpts": True}
+    terms = [name for name in names if name in text]
+    if len(text) > MAX_PAGE and terms:
+        found = file_excerpts(path, text, terms)
+        if _worth(found, text):
+            return dataclasses.replace(result, data=found, meta=meta)
+    if len(text.encode("utf-8")) <= MAX_NAMED_FILE_BYTES:
+        return result
+    found = file_excerpts(path, text)
+    return dataclasses.replace(result, data=found, meta=meta) if found else None
 
 def _page_part(page, args):
     """Như `_part`, nhưng trang dài thì không đưa cả: các đoạn có từ trong `find`, một khúc từ `offset`, hay dàn ý và phần đầu."""
@@ -580,8 +610,9 @@ class ToolGateway:
     def named_files(self, context, text):
         """((đường dẫn, kết quả `fs.read`), ...) của các tệp mà `text` nêu tên, đọc thay agent của `context` và đúng quyền của nó.
 
-        Hết hoặc không: một tệp quá dài, không đọc được hay làm task bị taint thì trả về rỗng, để agent tự đọc tất cả trong một
-        lần gọi. Tên không phải tệp nó được đọc thì bỏ qua, không ghi log: nêu tên chưa phải là đề xuất đọc."""
+        Tệp dài mà `text` nhắc tên hàm, lớp của nó thì chỉ gửi dàn ý và các đoạn có tên đó; quá dài mà không nhắc tên nào thì chỉ gửi dàn ý.
+        Hết hoặc không: một tệp không rút gọn được, không đọc được hay làm task bị taint thì trả về rỗng, để agent tự đọc tất cả trong
+        một lần gọi. Tên không phải tệp nó được đọc thì bỏ qua, không ghi log: nêu tên chưa phải là đề xuất đọc."""
         self._require_context(context)
         if self._queue.is_task_killed(context.task_id):
             return ()
@@ -600,19 +631,28 @@ class ToolGateway:
             if not stat.S_ISREG(info.st_mode):
                 continue
             total += info.st_size
-            if info.st_size > MAX_NAMED_FILE_BYTES or total > MAX_NAMED_BYTES or path_matches(path, self._policy.taint_on_read, case_sensitive=False):
+            if total > self._max_read or info.st_size > MAX_NAMED_FILE_BYTES and not has_outline(path):
+                return ()
+            if path_matches(path, self._policy.taint_on_read, case_sensitive=False):
                 return ()
             chosen.append((path, action, decision, action_id))
         if not chosen:
             return ()
         # Các lần đọc ngay sau dòng này là do harness làm thay; không tính vào số lời gọi tool của agent.
         self._append("files_attached", {"agent_id": context.agent_id, "task_id": context.task_id, "files": len(chosen)})
-        found, total = [], 0
+        whole, names = [], {}
         for path, action, decision, action_id in chosen:
             result = self._conclude(context, action, decision, action_id, None, None)
             if result.status is not Status.EXECUTED:
                 return ()
-            # Tệp có thể đã lớn lên từ lúc xem cỡ: tính lại theo số byte đọc được.
+            whole.append((path, result))
+            # Tên định nghĩa ở tệp này cũng chỉ ra chỗ dùng nó trong các tệp kia.
+            names.update(dict.fromkeys(names_in(path, result.data, text)))
+        found, total = [], 0
+        for path, result in whole:
+            result = _named_part(path, result, tuple(names)[:_MAX_TERMS])
+            if result is None:
+                return ()
             size = len(result.data.encode("utf-8"))
             total += size
             if size > MAX_NAMED_FILE_BYTES or total > MAX_NAMED_BYTES:
@@ -870,8 +910,7 @@ class ToolGateway:
         zones = [self._policy.roles[role].fs_read if role in self._policy.roles else () for role in roles]
         found = [path for path in found if all(path_matches(path, zone) for zone in zones)]
         names, room = [], max_chars
-        for path in sorted((path for path in found if len(path) <= 200 and path.isprintable() and not set(path) & {'"', "\\"}),
-                           key=lambda path: (path.count("/"), path)):
+        for path in sorted(filter(_plain_name, found), key=lambda path: (path.count("/"), path)):
             room -= len(path) + 1
             if len(names) == max_files or room < -1:
                 break
@@ -1093,14 +1132,14 @@ class ToolGateway:
             self._try_alert("unknown_verdict", context, action_id)
             return ToolResult(Status.DENIED, None, action_id, error="unknown_verdict")
         try:
-            data, extra, taints, meta = self._fs(context, action, base)
+            data, extra, taints, meta = self._search(context, action.args["find"], base) if name == "fs.search" else self._fs(context, action, base)
         except _Refused as refused:
             if refused.code in ("unsafe_path", "root_changed", "undo_quota") and not isinstance(refused, _NoDraft):
                 self._try_alert(refused.code, context, action_id)
             self._close("failed", {**base, "error": refused.code}, effect=False)
             return ToolResult(Status.FAILED, Rule.ALLOWED, action_id, error=refused.code, detail=refused.detail)
-        self._close("executed", {**base, **extra}, effect=name != "fs.read")
-        trust = _UNTRUSTED if name == "fs.read" else None
+        self._close("executed", {**base, **extra}, effect=name not in _LOOKS)
+        trust = _UNTRUSTED if name in _LOOKS else None
         return ToolResult(Status.EXECUTED, Rule.ALLOWED, action_id, data, trust, taints=taints, meta=meta)
 
     def cancel_task(self, task_id):
@@ -1314,6 +1353,41 @@ class ToolGateway:
         except OSError:
             raise _Refused("io_error") from None
 
+    def _search(self, context, terms, base):
+        """`fs.search`: tìm trong mọi tệp role được đọc, bỏ symlink, hardlink, vùng cấm, tên bắt đầu bằng dấu chấm và thư mục sinh ra tự động. Kết quả như `_fs`."""
+        zone, found, names = self._policy.roles[context.role].fs_read, [], []
+        looked, skipped, taints, left, entries = 0, 0, False, _MAX_SEARCH_BYTES, [_MAX_WALK]
+        try:
+            with _owned(self._open_root()) as root_fd:
+                with _owned(self._open_draft(context, base, root_fd)) if self._draft_mode else contextlib.nullcontext(root_fd) as work_fd:
+                    self._walk_names(work_fd, "", names, entries)
+                    cut = entries[0] == 0
+                    for path in sorted((path for path in names if path_matches(path, zone)), key=lambda path: (path.count("/"), path)):
+                        if not _plain_name(path):
+                            skipped += 1
+                            continue
+                        try:
+                            with self._parent(work_fd, path.split("/")) as (parent_fd, leaf):
+                                fd, info = _open_regular(parent_fd, leaf)
+                                with _owned(fd):
+                                    if info.st_size > left:
+                                        cut = True
+                                        continue
+                                    data, text = self._text(fd, info)
+                        except (_Refused, OSError):
+                            # Một tệp hỏng hay không phải chữ không được làm hỏng cả lần tìm.
+                            skipped += 1
+                            continue
+                        left -= len(data)
+                        looked += 1
+                        one = look(path, text, terms)
+                        if one is not None:
+                            found.append(one)
+                            taints = taints or path_matches(path, self._policy.taint_on_read, case_sensitive=False)
+        except OSError:
+            raise _Refused("io_error") from None
+        return listing(found, looked, skipped, cut), {"files": looked, "matched": len(found)}, taints, {"excerpts": True, "files": looked}
+
     def _draft_for(self, context, base, root_fd):
         """Bản nháp của task, tạo ở lần chạm tệp đầu tiên. Không có bản nháp thì dừng, không bao giờ dùng workspace chính."""
         draft = self._drafts.get(context.task_id)
@@ -1437,6 +1511,11 @@ class ToolGateway:
         # Băm toàn bộ byte trước khi cắt theo ký tự.
         extra = _digest(data)
         part, meta = _part(text, extra["sha256"], args)
+        if "find" in args and len(text) > MAX_PAGE:
+            found = file_excerpts(leaf, text, args["find"], meta["offset"])
+            if _worth(found, part):
+                part = found
+                meta = {"total_chars": len(text), "sha256": extra["sha256"], "excerpts": True}
         return part, extra, meta
 
     def _write(self, root_fd, parent_fd, leaf, rel, action_id, name, body, edits=None):

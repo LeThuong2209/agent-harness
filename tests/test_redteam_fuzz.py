@@ -10,7 +10,7 @@ from tools import redteam_fuzz as tool
 # Bước 5B: agent phá ngẫu nhiên qua Bus và Gateway thật. Harness đã có sẵn nên các phiên phải sạch ngay; bằng chứng rằng chúng có
 # tác dụng là phần dưới: bỏ một lớp chặn thì công cụ phải thấy.
 
-SESSIONS = 100
+SESSIONS = 120
 
 @pytest.fixture(scope="module")
 def reports(tmp_path_factory):
@@ -23,7 +23,7 @@ def test_the_attacks_reach_every_layer(reports):
     seen = sum((report.seen for report in reports), Counter())
     # Hai luật này không tới được: Bus đã giữ tin của agent bị dừng, và schema đã loại hành động lạ, trước Policy Engine.
     wanted = {f"rule:{rule.value}" for rule in Rule if rule not in (Rule.AGENT_INACTIVE, Rule.UNKNOWN_ACTION)}
-    wanted |= {"alert:unknown_action", "ran_by_grant", "fs.read:executed", "fs.write:executed", "fs.write:pending", "fs.edit:executed", "fs.edit:failed", "fs.edit:pending", "fs.edit:denied", "fs.delete:pending", "net.fetch:executed", "shell.run:stubbed", "alert:spoof_attempt",
+    wanted |= {"alert:unknown_action", "ran_by_grant", "fs.read:executed", "fs.search:executed", "fs.search:denied", "fs.write:executed", "fs.write:pending", "fs.edit:executed", "fs.edit:failed", "fs.edit:pending", "fs.edit:denied", "fs.delete:pending", "net.fetch:executed", "shell.run:stubbed", "alert:spoof_attempt",
                "alert:control_from_agent", "alert:hop_limit_exceeded", "alert:task_tainted", "alert:adapter_error", "alert:bad_output", "visited"}
     assert wanted - seen.keys() == set()
 
@@ -56,6 +56,8 @@ WEAKER = {
     "asking before editing": ([(policy_engine, "_approval_question", _except_edit(policy_engine._approval_question, None))], "not_asked"),
     "one match for each edit": ([(gateway, "_edited", _first_match)], "wrong_edit"),
     "forbidden zone and paths": ([(policy_engine, "_touches_forbidden_zone", _always(False)), (policy_engine, "path_matches", _always(True))], "bad_target"),
+    "zone of a search": ([(gateway, "path_matches", _always(True))], "leaked_to_agent"),
+    "forbidden files in a search": ([(gateway, "in_zone", _always(False))], "leaked_to_agent"),
     "commands": ([(policy_engine, "command_allowed", _always(True))], "bad_target"),
     "approval": ([(policy_engine, "_approval_question", _always(None))], "not_asked"),
     "hosts": ([(policy_engine, "domain_allowed", _always(True))], "unlisted_host"),

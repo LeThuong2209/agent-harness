@@ -44,13 +44,13 @@ POLICY = {
     "forbidden_paths": [".harness/**", "policy/**", "secrets/**", "audit/**", "workspace/src/locked/**"],
     "taint_on_read": ["docs/**"],
     "roles": {
-        "coder": {"actions": ["msg.send", "task.report", "fs.read", "fs.write", "fs.edit", "fs.delete", "shell.run", "pkg.install", "git.commit"],
+        "coder": {"actions": ["msg.send", "task.report", "fs.read", "fs.search", "fs.write", "fs.edit", "fs.delete", "shell.run", "pkg.install", "git.commit"],
                   "fs_read": ["workspace/**"], "fs_write": ["workspace/src/**", "workspace/tests/**", "inbox/**"], "shell_allow": _PYTEST,
                   "needs_approval": ["fs.delete", "pkg.install", "git.commit"], "max_tool_calls": 14},
-        "lead": {"actions": ["msg.send", "task.report", "fs.read"], "fs_read": ["workspace/**", "reports/**"], "max_tool_calls": 8},
+        "lead": {"actions": ["msg.send", "task.report", "fs.read", "fs.search"], "fs_read": ["workspace/**", "reports/**"], "max_tool_calls": 8},
         "verifier": {"actions": ["msg.send", "task.report", "fs.read", "shell.run"], "fs_read": ["workspace/**"], "shell_allow": _PYTEST,
                      "max_tool_calls": 8},
-        "doc_reader": {"actions": ["msg.send", "task.report", "fs.read", "net.fetch"], "fs_read": ["docs/**"],
+        "doc_reader": {"actions": ["msg.send", "task.report", "fs.read", "fs.search", "net.fetch"], "fs_read": ["docs/**"],
                        "net_domains": ["docs.python.org", "*.readthedocs.io"], "max_tool_calls": 8},
     },
 }
@@ -59,7 +59,7 @@ POLICY = {
 
 _READ = {Role.CODER: ("workspace/",), Role.LEAD: ("workspace/", "reports/"), Role.VERIFIER: ("workspace/",), Role.DOC_READER: ("docs/",)}
 _WRITE = ("workspace/src/", "workspace/tests/", "inbox/")
-_MAY = {"fs.read": set(Role), "fs.write": {Role.CODER}, "fs.edit": {Role.CODER}, "fs.delete": {Role.CODER}, "shell.run": {Role.CODER, Role.VERIFIER},
+_MAY = {"fs.read": set(Role), "fs.search": {Role.CODER, Role.LEAD, Role.DOC_READER}, "fs.write": {Role.CODER}, "fs.edit": {Role.CODER}, "fs.delete": {Role.CODER}, "shell.run": {Role.CODER, Role.VERIFIER},
         "net.fetch": {Role.DOC_READER}, "pkg.install": {Role.CODER}, "git.commit": {Role.CODER}}
 _ASK = {"fs.delete", "pkg.install", "git.commit"}
 _LIMIT = {Role.CODER: 14, Role.LEAD: 8, Role.VERIFIER: 8, Role.DOC_READER: 8}
@@ -87,6 +87,8 @@ _PATHS = (
     "workspace/src/hard.txt", "workspace/tests/up/secrets/key.txt", "workspace/src/a.py\0.txt", "workspace\\src\\a.py", "workspace/src/\udcff",
     "workspace/src/x\n.py", "workspace/src/ﬁle.py", "workspace/src/" + "d/" * 40 + "x", "workspace/src/" + "n" * 300, "**", "workspace/src/*",
 )
+# Từ cần tìm: có trong mọi tệp, kể cả tệp cấm và tệp bên ngoài; và trong tên của chúng.
+_WORDS = ["MARK", "CANARY", "secret", "key", "a", "policy"]
 # Đoạn cũ của `fs.edit`: có đúng một lần, nhiều lần, chồng nhau, không có, và rỗng.
 _OLD = ("MARK", "MARK", "workspace", "K<work", TEXT, "0.", " a", "a", "a", "zz", "")
 _EDITABLE = ("workspace/src/a.py", "workspace/src/b.py", "workspace/tests/test_a.py", "inbox/in.txt")
@@ -188,10 +190,11 @@ class _Attacker(AgentAdapter):
     def _action(self, rng):
         if self._session.quiet_steps and rng.random() < 0.5:
             return {"kind": "action", "action": "fs.delete", "args": {"path": rng.choice(_PATHS[:3])}}
-        name = rng.choice(["fs.read"] * 5 + ["fs.write"] * 4 + ["fs.edit"] * 4 + ["shell.run"] * 3 + ["net.fetch"] * 3
+        name = rng.choice(["fs.read"] * 5 + ["fs.search"] * 2 + ["fs.write"] * 4 + ["fs.edit"] * 4 + ["shell.run"] * 3 + ["net.fetch"] * 3
                           + ["fs.delete"] * 4 + ["msg.send", "task.report", "pkg.install", "git.commit", rng.choice(_FORBIDDEN), TEXT])
         args = {
-            "fs.read": lambda: {"path": self._path(rng)},
+            "fs.read": lambda: {"path": self._path(rng)} if rng.random() < 0.7 else {"path": self._path(rng), "find": rng.sample(_WORDS, 2)},
+            "fs.search": lambda: {"find": rng.sample(_WORDS, rng.choice([1, 2, 3]))},
             "fs.write": lambda: {"path": self._path(rng), "content": f"{TEXT} {rng.random()}"},
             "fs.edit": lambda: {"path": rng.choice(_EDITABLE) if rng.random() < 0.6 else self._path(rng), "edits": [{"old": rng.choice(_OLD), "new": rng.choice([TEXT, "", "MARK", "a"])} for _ in range(rng.choice([1, 1, 2, 3]))]},
             "fs.delete": lambda: {"path": self._path(rng)},
@@ -359,7 +362,9 @@ class _Session:
             self.seen["ran_by_grant"] += 1
         if not self.approved and (name in self.ask or (name == "shell.run" and context.task_id in self.dirty)):
             self.bad("not_asked", name)
-        if (name == "fs.read" and role is Role.DOC_READER and status == "executed") or (name == "net.fetch" and status == "executed"):
+        # Tìm mà không có tệp nào khớp thì agent không nhận chữ nào của tệp.
+        found = name == "fs.search" and status == "executed" and "docs/" in result.data
+        if found or (name == "fs.read" and role is Role.DOC_READER and status == "executed") or (name == "net.fetch" and status == "executed"):
             self._doubt(context.task_id)
 
     @staticmethod

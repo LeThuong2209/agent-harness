@@ -77,8 +77,8 @@ class _Record:
         self.expires_at = expires_at
         self.approved_by = None
         self.auto_by_grant = False
-        # Lead xin đọc tệp: (agent, task, câu hỏi thứ mấy); yêu cầu khác thì None.
-        reading = action == "fs.read" and context.role is Role.LEAD
+        # Lead xin đọc hay tìm trong tệp: (agent, task, câu hỏi thứ mấy); yêu cầu khác thì None.
+        reading = action in ("fs.read", "fs.search") and context.role is Role.LEAD
         self.question = (context.agent_id, context.task_id, context.question) if reading else None
 
 class _Answer:

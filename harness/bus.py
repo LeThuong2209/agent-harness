@@ -96,6 +96,8 @@ _META_KEYS = frozenset({"offset", "total_chars", "sha256"})
 # Trang web dài: một khúc còn phần sau, hoặc chỉ vài đoạn được chọn.
 _PIECE_KEYS = _META_KEYS | {"next_offset"}
 _EXCERPT_KEYS = frozenset({"total_chars", "sha256", "excerpts"})
+# `fs.search`: số tệp đã tìm.
+_SEARCH_KEYS = frozenset({"excerpts", "files"})
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 def _is_count(value):
@@ -104,12 +106,14 @@ def _is_count(value):
 def _meta_valid(result):
     """`meta` của `fs.read` (bước H): đúng ba khóa, kiểu đúng, và `data` là phần từ `offset` đến hết tệp.
 
-    `net.fetch` còn hai dạng: có `next_offset` thì `data` dừng đúng ở đó, trước khi hết trang; có `excerpts` thì `data` là các đoạn được chọn."""
+    Đọc theo từ cần tìm thì còn hai dạng: có `next_offset` thì `data` dừng đúng ở đó, trước khi hết trang; có `excerpts` thì `data` là các đoạn được chọn."""
     meta = result.meta
     if meta is None:
         return True
-    if not isinstance(meta, dict) or set(meta) not in (_META_KEYS, _PIECE_KEYS, _EXCERPT_KEYS) or result.status is not Status.EXECUTED:
+    if not isinstance(meta, dict) or set(meta) not in (_META_KEYS, _PIECE_KEYS, _EXCERPT_KEYS, _SEARCH_KEYS) or result.status is not Status.EXECUTED:
         return False
+    if set(meta) == _SEARCH_KEYS:
+        return meta["excerpts"] is True and _is_count(meta["files"]) and isinstance(result.data, str)
     total, digest = meta["total_chars"], meta["sha256"]
     if not (_is_count(total) and isinstance(digest, str) and _HEX64.fullmatch(digest) and isinstance(result.data, str)):
         return False

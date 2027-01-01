@@ -150,7 +150,7 @@ _FETCH = "net.fetch"
 
 # Giá trị mẫu cho từng khóa của `args`; tên khóa luôn lấy từ schema của Policy Engine.
 _ARG_EXAMPLES = {
-    "path": "path/from/the/project/root", "content": "the whole new file", "edits": [{"old": "text that is in the file now", "new": "text to put in its place"}],
+    "find": ["load_config"], "path": "path/from/the/project/root", "content": "the whole new file", "edits": [{"old": "text that is in the file now", "new": "text to put in its place"}],
     "command": ["program", "argument"],
     "url": "https://host.example/page", "packages": ["name"], "message": "text",
 }
@@ -185,7 +185,8 @@ def _asking_to_read(names, asks, peers):
     coder = next((agent_id for agent_id, peer_role in sorted(peers, key=lambda p: p[0]) if peer_role is Role.CODER), None)
     refused = "tell the owner what you cannot answer without it." if coder is None else (
         f"send one message with the question and the full paths of the files to {coder}, then give the owner its answer.")
-    return ["Reading a file needs the permission of the project owner. The harness asks the owner for you: just propose fs.read, do not ask in a message. "
+    ways = "fs.read or fs.search" if "fs.search" in names else "fs.read"
+    return [f"Reading a file needs the permission of the project owner. The harness asks the owner for you: just propose {ways}, do not ask in a message. "
             "Read only to answer the owner, or to check changes that no other agent can check, never before you hand out work. Put every file you need in one "
             "reply: one permission covers all your reading until you answer the owner. If it is denied or expired, do not propose reading again; " + refused]
 
@@ -244,6 +245,10 @@ def build_system_prompt(role, actions, peers=(), reads=(), writes=(), owner=Fals
             "wrong, nothing is changed, and detail.edit of the result says which one: no_match means it is not in the file, many_matches "
             "means it occurs more than once, edits_overlap means it touches another one. The error file_changed means that the file changed just now: read it again.",
         ]
+    if "fs.write" in names or "fs.edit" in names:
+        editing.append(
+            "Give each function that you add or change one line in the code that says what it does and what it returns; tests need none."
+        )
     saving = []
     if peers and any(name in CHANGES for name in names):
         saving.append(
@@ -256,11 +261,25 @@ def build_system_prompt(role, actions, peers=(), reads=(), writes=(), owner=Fals
             "Earlier turns are shortened: the long texts of files or pages that you read or wrote are left out. If you need one again, "
             "read it again, everything you need in one reply; if not, go on without it."
         )
+    if "fs.read" in names and role is not Role.VERIFIER:
+        saving.append(
+            'For a long file add what you look for: {"path": "src/app.py", "find": ["load_config"]}, 1 to 5 names or words. You get its outline (functions, return '
+            "types, descriptions, which may be out of date) and exact copies of the parts with those words; if you need more, ask for names from the outline."
+        )
+    if "fs.search" in names:
+        saving.append(
+            "fs.search finds words in all files that you may read, with line numbers: use it when you do not know which file to read."
+        )
+    if role is Role.LEAD and any(peer_role is Role.CODER for _, peer_role in peers):
+        saving.append(
+            "When you hand out work, name in backticks the existing functions that it changes or resembles, if you already know them."
+        )
     checking = []
     if role is Role.CODER and "fs.read" in names:
         checking = [
-            'A task may come with messages from "harness" that have a path: these are files that the task names, whole and as they are now, '
-            "already read for you. Do not read them again, also when you are asked to; go straight on to the work, and read another file only if you need it.",
+            'A task may come with messages from "harness" that have a path: these are files that the task names, as they are now, already read for you. '
+            "Do not read them again, also when you are asked to; go straight on to the work, and read another file only if you need it. If one has excerpts, it is "
+            "only the outline and the parts that the task names: read more of it only if something that you must change is missing.",
         ]
     if role is Role.VERIFIER and "fs.read" in names:
         checking = [

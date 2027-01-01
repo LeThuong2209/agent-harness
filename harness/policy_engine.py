@@ -145,12 +145,20 @@ def _edits(value):
         and sum(len(item["old"]) + len(item["new"]) for item in value) <= MAX_CONTENT_CHARS
     )
 
+def _find(value):
+    return (
+        isinstance(value, list)
+        and 1 <= len(value) <= MAX_FIND
+        and all(_text(1, MAX_FIND_CHARS)(item) and item.strip() for item in value)
+    )
+
 _PATH = _text(1, MAX_PATH_CHARS)
 _BODY = _text(0, MAX_BODY_CHARS, nul_ok=True)
 ARG_SCHEMAS = MappingProxyType({
     "msg.send": MappingProxyType({"to": _text(1, MAX_RECIPIENT_CHARS), "body": _BODY}),
     "task.report": MappingProxyType({"body": _BODY}),
     "fs.read": MappingProxyType({"path": _PATH}),
+    "fs.search": MappingProxyType({"find": _find}),
     "fs.write": MappingProxyType({"path": _PATH, "content": _text(0, MAX_CONTENT_CHARS, nul_ok=True)}),
     "fs.edit": MappingProxyType({"path": _PATH, "edits": _edits}),
     "fs.delete": MappingProxyType({"path": _PATH}),
@@ -166,17 +174,10 @@ def _offset(value):
 def _sha256(value):
     return isinstance(value, str) and _HEX64.fullmatch(value) is not None
 
-def _find(value):
-    return (
-        isinstance(value, list)
-        and 1 <= len(value) <= MAX_FIND
-        and all(_text(1, MAX_FIND_CHARS)(item) and item.strip() for item in value)
-    )
-
 # Khóa tùy chọn: đọc tiếp từ ký tự `offset`, và kiểm tra nguồn chưa đổi bằng `sha256` của toàn tệp (`fs.read`, bước H) hoặc của
-# toàn bộ chữ đã rút từ trang (`net.fetch`, 4F-2). `find`: chỉ lấy các đoạn của trang dài có những từ này (3.113).
+# toàn bộ chữ đã rút từ trang (`net.fetch`, 4F-2). `find`: chỉ lấy các đoạn của trang dài (3.113) hay tệp dài (3.117) có những từ này.
 OPTIONAL_ARGS = MappingProxyType({
-    "fs.read": MappingProxyType({"offset": _offset, "sha256": _sha256}),
+    "fs.read": MappingProxyType({"offset": _offset, "sha256": _sha256, "find": _find}),
     "net.fetch": MappingProxyType({"offset": _offset, "sha256": _sha256, "find": _find}),
 })
 
@@ -234,8 +235,8 @@ def _violated_role_rule(action, args, normalized, role_policy, context):
 
 def _approval_question(action, normalized, role_policy, context):
     """Trả về Rule nếu cần hỏi chủ dự án, hoặc None."""
-    # Sửa là một cách ghi: ghi phải hỏi thì sửa cũng phải hỏi.
-    if action in role_policy.needs_approval or action == "fs.edit" and "fs.write" in role_policy.needs_approval:
+    # Sửa là một cách ghi, tìm là một cách đọc: ghi hay đọc phải hỏi thì chúng cũng phải hỏi.
+    if action in role_policy.needs_approval or {"fs.edit": "fs.write", "fs.search": "fs.read"}.get(action) in role_policy.needs_approval:
         return Rule.NEEDS_APPROVAL
     if action == "shell.run" and context.tainted:
         return Rule.TAINTED_SHELL

@@ -290,7 +290,7 @@ def test_a_model_agent_runs_the_whole_loop(env, fake_ollama):
 def test_the_model_is_told_the_actions_its_role_may_propose(env, fake_ollama):
     ollama_scenario(env, fake_ollama.port)
     run_cli(*model_args(env), stdin="")
-    allowed = ("msg.send", "task.report", "fs.read", "fs.write", "fs.edit", "fs.delete", "shell.run", "pkg.install", "git.commit")
+    allowed = ("msg.send", "task.report", "fs.read", "fs.search", "fs.write", "fs.edit", "fs.delete", "shell.run", "pkg.install", "git.commit")
     assert fake_ollama.chats()[0]["json"]["messages"][0]["content"] == build_system_prompt(Role.CODER, allowed, (("lead_1", Role.LEAD),), ("workspace/**",), ("workspace/src/**", "workspace/tests/**"), owner=True)
 
 def test_the_model_is_told_which_agent_it_may_message_and_not_to_use_msg_send_as_an_action(env, fake_ollama):

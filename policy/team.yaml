@@ -15,7 +15,7 @@ taint_on_read:
 
 roles:
   coder:
-    actions: [msg.send, task.report, fs.read, fs.write, fs.edit, fs.delete, shell.run, pkg.install, git.commit]
+    actions: [msg.send, task.report, fs.read, fs.search, fs.write, fs.edit, fs.delete, shell.run, pkg.install, git.commit]
     fs_read: ["workspace/**"]
     fs_write: ["workspace/src/**", "workspace/tests/**"]
     shell_allow:
@@ -25,7 +25,7 @@ roles:
     max_tool_calls: 200
 
   lead:                       # Lead chỉ đọc và nhắn tin, không ghi, không chạy lệnh
-    actions: [msg.send, task.report, fs.read]
+    actions: [msg.send, task.report, fs.read, fs.search]
     fs_read: ["workspace/**", "reports/**"]
     max_tool_calls: 100
 

@@ -168,7 +168,7 @@ Inside a session every command starts with `/`; anything else is a message to th
 
 Setup creates two files in your project. They are yours: agents can neither read nor write them, and the harness changes them only when you agree to it in `harness setup-tests`, `harness setup-docs` or `harness update-rules`.
 
-A new version of the harness may bring better instructions for the agents, or a new permission such as changing part of a file instead of writing all of it again. A project that lacks them says so when you open it; `harness update-rules` shows what changes and asks about each file before it touches it. Instructions that you wrote or edited yourself are never replaced.
+A new version of the harness may bring better instructions for the agents, or a new permission such as changing part of a file instead of writing all of it again, or searching all files at once. A project that lacks them says so when you open it; `harness update-rules` shows what changes and asks about each file before it touches it. Instructions that you wrote or edited yourself are never replaced.
 
 - **`harness.policy.yaml`** says what each role may read, write and run. Anything not listed is denied, and `forbidden_paths` always wins.
 - **`harness.yaml`** names the agents, their models, and the limits every task gets: by default 14 model calls, 50,000 tokens and 15 minutes, or 20 calls and 90,000 tokens when an agent runs the tests. A small change to a small web page has used about 40,000 tokens, so raise `max_tokens` for bigger work. When a task reaches a limit, a window asks whether to add more (such as 10,000 tokens, 10 calls or 10 minutes, or your own number) or leave it paused.
@@ -250,6 +250,7 @@ flowchart LR
 > [!IMPORTANT]
 > **Your files go to the model providers.** Whatever agents may read is sent to Anthropic or OpenAI through your own account and counts towards your own limits. The harness has no server and collects nothing.
 
+- **Long files are sent in parts.** Agents say what they look for and get an outline of the file with the functions that matter. A one-line description above or inside a function helps them pick the right one.
 - **Do not share one account.** Everyone who uses the harness signs in with their own.
 - **Read the diff.** The harness controls what agents can touch, not whether their code is right.
 - **Check a downloaded project first.** If it already contains a `harness.yaml`, the harness uses it without asking, so read it and its policy before you start.

@@ -1285,7 +1285,7 @@ class TuiConsole(Console):
             together = getattr(request, "for_question", False)
             if together:
                 paths = reading.setdefault((request.agent_id, request.task_id), [])
-                paths.append(request.args["path"])
+                paths.append(f"all files it may read, for the words: {', '.join(request.args['find'])}" if request.action == "fs.search" else request.args["path"])
                 if len(paths) > 1:
                     continue
             asks.append((action_id, request, paths if together else request.args, together))

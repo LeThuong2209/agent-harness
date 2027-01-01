@@ -30,8 +30,8 @@ _NEAR = 80
 # Ký tự đứng ngay sau tiền tố bốn ký tự (`  | ` hoặc `  |!`) của một dòng diff.
 _SIGNS = {"+": _GREEN, "-": _RED, "@": _CYAN}
 _SIGN_AT = 4
-_VERBS = {"fs.write": "wrote", "fs.edit": "edited", "fs.read": "read", "fs.delete": "deleted", "net.fetch": "fetched", "shell.run": "ran"}
-_TARGETS = {"net.fetch": "url", "shell.run": "command"}
+_VERBS = {"fs.write": "wrote", "fs.edit": "edited", "fs.read": "read", "fs.search": "searched for", "fs.delete": "deleted", "net.fetch": "fetched", "shell.run": "ran"}
+_TARGETS = {"fs.search": "find", "net.fetch": "url", "shell.run": "command"}
 GOODBYE_SECONDS = 0.5
 _FONT = {
     "G": (" ████ ", "██    ", "██ ███", "██  ██", " ████ "),

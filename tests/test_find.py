@@ -33,7 +33,7 @@ def test_find_takes_a_few_short_texts(run, value):
 def test_find_refuses_anything_else(run, value):
     deny(run("net.fetch", {**VALID_ARGS["net.fetch"], "find": value}), Rule.BAD_ARGS)
 
-@pytest.mark.parametrize("action", sorted(set(ARG_SCHEMAS) - {"net.fetch"}))
+@pytest.mark.parametrize("action", sorted(set(ARG_SCHEMAS) - {"net.fetch", "fs.read", "fs.search"}))
 def test_no_other_action_takes_find(run, action):
     deny(run(action, {**VALID_ARGS[action], "find": ["a"]}), Rule.BAD_ARGS)
 
@@ -165,7 +165,7 @@ def test_the_reader_is_told_to_search_and_to_keep_the_report_short():
 @pytest.mark.parametrize("role, actions", [(Role.DOC_READER, ("fs.read",)), (Role.CODER, ("fs.read", "fs.edit"))])
 def test_who_has_no_network_is_told_nothing_about_it(role, actions):
     text = prompt(actions, role)
-    assert '"find"' not in text and "1500 characters" not in text
+    assert "https" not in text and "1500 characters" not in text
 
 @pytest.mark.parametrize("role", [Role.LEAD, Role.CODER])
 def test_who_may_ask_a_reader_is_told_when_it_is_worth_it(role):

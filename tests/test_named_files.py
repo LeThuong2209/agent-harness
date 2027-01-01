@@ -112,20 +112,29 @@ def test_the_files_are_those_of_the_draft(world):
 
 # ---------- hết hoặc không ----------
 
+# Từ 3.118 tệp mã dài gửi được dàn ý; tệp không có gì để lập dàn ý thì vẫn như trước.
+@pytest.mark.parametrize("name, looked", [("src/b.txt", 0), ("src/b.py", 2)])
 @pytest.mark.parametrize("size", [MAX_NAMED_FILE_BYTES + 1, 200_000])
-def test_a_long_file_leaves_all_the_reading_to_the_coder(world, events, size):
+def test_a_long_file_leaves_all_the_reading_to_the_coder(world, events, size, name, looked):
+    bus, _, coder, root = world(f"src/a.py {name}")
+    (root / name).write_text("x" * size, encoding="utf-8")
+    bus.run()
+    assert [len(batch) for batch in coder.batches] == [1] and len(events("decided")) == looked
+
+def test_far_too_much_together_is_not_even_read(world, events):
     bus, _, coder, root = world()
-    (root / "src/b.py").write_text("x" * size, encoding="utf-8")
+    for name in ("src/a.py", "src/b.py"):
+        (root / name).write_text("x" * 600_000, encoding="utf-8")
     bus.run()
     assert [len(batch) for batch in coder.batches] == [1] and events("decided") == []
 
-def test_too_much_together_leaves_all_the_reading_to_the_coder(world, events):
+def test_too_much_together_leaves_all_the_reading_to_the_coder(world):
     names = [f"src/n{n}.py" for n in range(MAX_NAMED_BYTES // MAX_NAMED_FILE_BYTES + 1)]
     bus, _, coder, root = world(" ".join(names))
     for name in names:
         (root / name).write_text("x" * MAX_NAMED_FILE_BYTES, encoding="utf-8")
     bus.run()
-    assert [len(batch) for batch in coder.batches] == [1] and events("decided") == []
+    assert [len(batch) for batch in coder.batches] == [1]
 
 @pytest.mark.parametrize("first, second, sent", [
     ("x" * MAX_NAMED_FILE_BYTES, "x" * (MAX_NAMED_BYTES - MAX_NAMED_FILE_BYTES), 2),

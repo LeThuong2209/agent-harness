@@ -348,7 +348,7 @@ def test_yes_adds_only_this_permission(old, capsys):
     before, bytes_before = yaml.safe_load(raw(old)), raw(old)
     assert update(True) == 0
     after = yaml.safe_load(raw(old))
-    assert after["roles"]["coder"]["actions"] == ["msg.send", "fs.read", "fs.write", "fs.edit", "fs.delete"]
+    assert after["roles"]["coder"]["actions"] == ["msg.send", "fs.read", "fs.search", "fs.write", "fs.edit", "fs.delete"]
     after["roles"]["coder"]["actions"].remove("fs.edit")
     assert after == before and raw(old).decode().startswith(init.POLICY_NOTE)
     assert backups(old) == [init.POLICY_FILE] and next((old / ".harness/backup").iterdir()).read_bytes() == bytes_before
@@ -383,7 +383,7 @@ def test_rules_of_the_owner_do_not_hide_the_question(old, capsys):
 
 def test_a_role_that_cannot_write_is_not_offered_it(old):
     data = yaml.safe_load(raw(old))
-    data["roles"]["coder"].update(actions=["msg.send", "fs.read"], fs_write=[], needs_approval=[])
+    data["roles"]["coder"].update(actions=["msg.send", "fs.read", "fs.search"], fs_write=[], needs_approval=[])
     (old / init.POLICY_FILE).write_text(yaml.safe_dump(data), encoding="utf-8")
     assert update() == 0
 
