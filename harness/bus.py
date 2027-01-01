@@ -404,6 +404,8 @@ class Bus:
         self._accept(message)
         self._owner_talks.add((item.to, task_id))
         self._next_question(item.to, task_id)
+        if any((entry.agent_id, entry.task_id) == (item.to, task_id) for entry in self._waiting.values()):
+            self._gateway.question_over(item.to, task_id, self._questions[(item.to, task_id)])
         self._answered.discard(task_id)
         if self._ended.pop(task_id, None) is not None:
             self._log.append("control", {"command": "reopen_task", "task_id": task_id})

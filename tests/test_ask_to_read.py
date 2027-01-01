@@ -7,13 +7,16 @@ import yaml
 import harness.__main__ as main_module
 from harness import init, launch, setup_tests, tui
 from harness.adapter import AgentContext
-from harness.bus import HUMAN_ID
+from harness.approvals import ApprovalQueue
+from harness.bus import HUMAN_ID, BusError
 from harness.console import AgentSpec, Console, build_adapter
 from harness.llm import build_system_prompt
 from harness.mock import MockAgent
 from harness.policy import load_policy
+from harness.policy_engine import AgentStatus, Decision, EngineContext, Rule, Verdict
 from harness.project import load_project
 from harness.roles import Role
+from harness.schema import AgentAction
 from test_init import BOTH, fill, folder
 from test_launch import home
 from test_llm import FakeLlm, message
@@ -90,12 +93,13 @@ def test_a_new_question_asks_again_for_the_same_file(ask):
     drive(world, "lead_1", "and now?")
     assert waiting(world) == ["act_002"]
 
-def test_an_answer_given_after_a_new_question_covers_only_what_it_was_about(ask):
+def test_an_answer_given_after_a_new_question_comes_too_late_and_opens_nothing(ask):
     world = ask([READ_A], [READ_B])
     drive(world, "lead_1", "something else")
-    world.bus.approve("act_001", HUMAN_ID)
+    with pytest.raises(BusError) as caught:
+        world.bus.approve("act_001", HUMAN_ID)
     world.bus.run()
-    assert waiting(world) == ["act_002"]
+    assert caught.value.code == "unknown_request" and waiting(world) == ["act_002"] and outcome(world) == []
 
 def test_another_task_asks_for_itself(ask):
     world = ask([READ_A], [], [READ_B])
@@ -187,6 +191,62 @@ def test_no_answer_in_time_counts_as_a_refusal_of_that_question(make_world):
     assert waiting(world) == [] and outcome(world) == [("denied", "expired"), ("denied", "denied")]
     drive(world, "lead_1", "again")
     assert waiting(world) == ["act_002"]
+
+# ---------- chủ dự án nhắn câu mới khi yêu cầu còn chờ ----------
+
+@pytest.fixture
+def moved_on(make_world):
+    """Lead xin đọc cho câu đầu; chủ dự án không trả lời mà nhắn câu khác, Lead giao việc cho Coder."""
+    def build(first=(READ_A,), policy=None):
+        lead, heard = iter([list(first), [say("coder_1", type="task", body="do it")], [say("human", type="report", body="done")]]), []
+        def receive(message, context):
+            heard.append(message.from_)
+            return next(lead, [])
+        world = make_world(policy or lead_policy(), agents={"lead_1": (Role.LEAD, receive), "coder_1": (Role.CODER, [[say("lead_1", type="report", body="finished")]])})
+        drive(world, "lead_1", "what does a.py do?")
+        drive(world, "lead_1", "now change it")
+        return world, heard
+    return build
+
+def test_a_new_question_closes_the_old_request_and_the_work_goes_on(moved_on):
+    world, heard = moved_on((READ_A, READ_B))
+    assert waiting(world) == [] and heard == ["human", "human", "coder_1"]
+
+def test_closing_is_in_the_log(moved_on, events):
+    moved_on()
+    (entry,) = approvals(events, "question_over")
+    assert (entry["action_id"], entry["agent_id"], entry["task_id"]) == ("act_001", "lead_1", "task_1")
+
+def test_the_new_question_may_ask_again(make_world):
+    world = make_world(lead_policy(), agents={"lead_1": (Role.LEAD, [[READ_A], [READ_A]])})
+    drive(world, "lead_1", "what does a.py do?")
+    drive(world, "lead_1", "and now?")
+    assert waiting(world) == ["act_002"]
+    world.bus.approve("act_002", HUMAN_ID)
+    world.bus.run()
+    assert outcome(world) == [("executed", "old-a")]
+
+def test_a_word_to_another_agent_or_task_closes_nothing(make_world):
+    world = make_world(lead_policy(), agents={"lead_1": (Role.LEAD, [[READ_A]]), "coder_1": (Role.CODER, [])})
+    drive(world, "lead_1", "what does a.py do?")
+    drive(world, "coder_1", "hello")
+    world.bus.post_human("lead_1", "something else", "task_2")
+    world.bus.run()
+    assert waiting(world) == ["act_001"]
+
+def test_only_older_questions_of_this_agent_and_task_are_closed(log, tmp_path):
+    queue = ApprovalQueue(log, tmp_path)
+    def submit(agent, task, question):
+        context = EngineContext(agent_id=agent, role=Role.LEAD, task_id=task, status=AgentStatus.ACTIVE, tainted=False, tool_calls_used=0, question=question)
+        return queue.submit(context, AgentAction("fs.read", {"path": f"{question}.py"}), Decision(Verdict.ASK_HUMAN, Rule.NEEDS_APPROVAL)).action_id
+    ids = [submit(*key) for key in (("lead_1", "task_1", 1), ("lead_1", "task_1", 2), ("lead_2", "task_1", 1), ("lead_1", "task_2", 1))]
+    queue.question_over("lead_1", "task_1", 2)
+    assert [queue.get(name).state.value for name in ids] == ["cancelled", "pending", "pending", "pending"]
+
+def test_other_requests_keep_waiting(moved_on):
+    policy = lead_policy(actions=["msg.send", "task.report", "fs.read", "fs.write", "fs.delete"], fs_write=["workspace/**"], needs_approval=["fs.read", "fs.delete"])
+    world, _ = moved_on((act("fs.delete", path=B), READ_A), policy)
+    assert waiting(world) == ["act_001"]
 
 # ---------- những gì không đổi ----------
 

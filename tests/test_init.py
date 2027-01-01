@@ -348,8 +348,12 @@ def test_a_task_runs_and_is_applied_with_the_proposed_policy(folder):
             break
         time.sleep(0.05)
     shown = run.wait_for(lambda line: "apply task_1 " in line)
-    run.send(shown[shown.index("apply task_1 "):].split("  ")[0].strip())
-    run.wait_for(lambda line: line.startswith("ok apply"))
+    for _ in range(100):
+        run.send(shown[shown.index("apply task_1 "):].split("  ")[0].strip())
+        # Coder có thể còn đang làm dở: khi đó harness từ chối, và bản đã xem vẫn dùng được.
+        if run.wait_for(lambda line: line.startswith(("ok apply", "error"))) != "error task_busy":
+            break
+        time.sleep(0.05)
     end(run)
     assert (folder / "app" / "main.py").read_text(encoding="utf-8") == "changed" and (folder / "harness.policy.yaml").read_bytes() == before
     entries = [json.loads(line) for line in open(log, encoding="utf-8")]

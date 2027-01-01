@@ -133,38 +133,21 @@ def named(world, text, body, **more):
     bus.run()
     return coder
 
-def test_a_long_file_comes_as_the_parts_that_the_task_names(world):
-    coder = named(world, {"src/a.py": LONG}, "Add `ceil` next to `floor` in src/a.py")
-    body = json.loads(coder.batches[0][1].body)
-    assert body["path"] == "src/a.py" and body["excerpts"] is True and FLOOR.strip() in body["data"] and len(body["data"]) < len(LONG) / 2
-
-def test_a_short_file_still_comes_whole(world):
-    short = FLOOR + function("other")
-    assert files(named(world, {"src/a.py": short}, "Add `ceil` next to `floor` in src/a.py")) == {"src/a.py": short}
-
-def test_a_file_that_is_short_but_not_tiny_comes_whole_too(world):
-    short = code(FLOOR, count=25)
-    assert 4000 < len(short) < MAX_PAGE
-    assert files(named(world, {"src/a.py": short}, "Change `floor` in src/a.py")) == {"src/a.py": short}
-
-def test_a_file_that_has_the_name_everywhere_comes_whole(world):
-    text = FLOOR + "".join(function(f"x{n}", "floor(value)", 12) for n in range(30))
-    assert MAX_PAGE < len(text) < 9000
-    assert files(named(world, {"src/a.py": text}, "Change `floor` in src/a.py")) == {"src/a.py": text}
-
-def test_a_long_file_without_a_known_name_still_comes_whole(world):
-    assert len(LONG) < MAX_NAMED_FILE_BYTES
-    assert files(named(world, {"src/a.py": LONG}, "Add `ceil` in src/a.py")) == {"src/a.py": LONG}
+# Chạy thật (2027-01-02): Lead nêu tên một hàm không phải chỗ cần sửa, tệp 7.714 ký tự bị rút gọn và Coder phải gọi thêm một lần.
+@pytest.mark.parametrize("task", ["Add `ceil` next to `floor` in src/a.py", "Add `ceil` in src/a.py"])
+@pytest.mark.parametrize("text", [FLOOR + function("other"), code(FLOOR, count=25), LONG, LONG + "#" * (MAX_NAMED_FILE_BYTES - len(LONG))])
+def test_a_file_that_fits_always_comes_whole(world, text, task):
+    assert files(named(world, {"src/a.py": text}, task)) == {"src/a.py": text}
 
 def test_a_name_from_one_file_is_looked_up_in_the_others_too(world):
-    user = "import a\n" + code(function("show", "a.floor(value)"), count=70)
+    user = "import a\n" + code(function("show", "a.floor(value)"), count=300)
     found = files(named(world, {"src/a.py": FLOOR, "src/b.py": user}, "Change `floor` in src/a.py and src/b.py"))
     assert found["src/a.py"] == FLOOR and "def show(value):" in found["src/b.py"] and len(found["src/b.py"]) < len(user) / 2
 
-def test_a_huge_file_comes_as_parts_or_as_an_outline(world):
+def test_a_huge_file_comes_as_the_parts_that_the_task_names(world):
     assert len(HUGE) > MAX_NAMED_FILE_BYTES
-    parts = files(named(world, {"src/a.py": HUGE}, "Change `floor` in src/a.py"))["src/a.py"]
-    assert FLOOR.strip() in parts and len(parts) < 10_000
+    body = json.loads(named(world, {"src/a.py": HUGE}, "Change `floor` in src/a.py").batches[0][1].body)
+    assert body["path"] == "src/a.py" and body["excerpts"] is True and FLOOR.strip() in body["data"] and len(body["data"]) < 10_000
 
 def test_a_huge_file_without_a_known_name_comes_as_its_outline(world):
     body = json.loads(named(world, {"src/a.py": HUGE}, "Add `ceil` in src/a.py").batches[0][1].body)
@@ -175,10 +158,10 @@ def test_a_huge_file_without_an_outline_leaves_all_the_reading_to_the_coder(worl
     assert [len(batch) for batch in coder.batches] == [1]
 
 def test_only_what_is_sent_counts_for_the_limit_together(world):
-    text = {f"src/n{n}.py": LONG for n in range(4)}
-    assert sum(map(len, text.values())) > MAX_NAMED_BYTES
+    text = {f"src/n{n}.py": HUGE for n in range(4)}
     assert len(files(named(world, text, "Change `floor` in " + " ".join(text)))) == 4
-    assert files(named(world, text, "Change them: " + " ".join(text))) == {}
+    whole = {name: LONG for name in text}
+    assert sum(map(len, whole.values())) > MAX_NAMED_BYTES and files(named(world, whole, "Change `floor` in " + " ".join(whole))) == {}
 
 def test_the_coder_is_told_that_files_may_come_in_parts():
     text = build_system_prompt(Role.CODER, ("fs.read", "fs.edit"))
@@ -186,7 +169,7 @@ def test_the_coder_is_told_that_files_may_come_in_parts():
 
 def test_the_parts_are_not_kept_in_the_history(world, log):
     bus, _, _, root = world("Change `floor` in src/a.py")
-    (root / "src/a.py").write_text(LONG, encoding="utf-8")
+    (root / "src/a.py").write_text(HUGE, encoding="utf-8")
     adapter = FakeLlm([output_text(), output_text()], log=log, agent_id="coder_1", role=Role.CODER, actions=("fs.read", "fs.edit"))
     bus._agents["coder_1"].adapter = adapter
     bus.run()

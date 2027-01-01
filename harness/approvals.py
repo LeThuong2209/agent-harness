@@ -332,6 +332,14 @@ class ApprovalQueue:
             self._try_log("approval", {"event": "agent_killed", "agent_id": agent_id, "cancelled": cancelled, "grants": len(revoked)})
             return {"cancelled": cancelled, "grants": len(revoked)}
 
+    def question_over(self, agent_id, task_id, question):
+        """Chủ dự án đã hỏi sang câu `question`: đóng các yêu cầu đọc còn chờ của câu trước, kẻo chúng giữ agent lại. Các yêu cầu khác vẫn chờ."""
+        with self._lock:
+            for record in self._records.values():
+                if record.state is RequestState.PENDING and record.question is not None and record.question[:2] == (agent_id, task_id) and record.question[2] < question:
+                    record.state = RequestState.CANCELLED
+                    self._try_log("approval", _event("question_over", record))
+
     # ---------- nội bộ (luôn gọi khi đã giữ khóa) ----------
 
     def _open_request(self, action_id, by, now):

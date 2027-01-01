@@ -80,6 +80,9 @@ class FakeGateway:
         self.tainted.append(task_id)
         return 0
 
+    def question_over(self, agent_id, task_id, question):
+        pass
+
     def agent_killed(self, agent_id):
         self.killed.append(agent_id)
         return {"cancelled": 0, "grants": 0}

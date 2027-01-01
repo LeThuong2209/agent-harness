@@ -216,18 +216,14 @@ def _worth(found, text):
     return len(found) <= len(text) * 3 // 4
 
 def _named_part(path, result, names):
-    """Kết quả đọc một tệp, rút còn các đoạn có `names`; `None` nếu quá dài mà không rút được."""
+    """Kết quả đọc một tệp; quá dài thì rút còn dàn ý và các đoạn có `names`, `None` nếu không rút được.
+
+    Tệp vừa trần luôn gửi cả: tên trong lời giao việc không chắc là chỗ cần sửa, và một lần gọi thêm tốn hơn phần bớt được."""
     text = result.data
-    meta = {"total_chars": len(text), "sha256": result.meta["sha256"], "excerpts": True}
-    terms = [name for name in names if name in text]
-    if len(text) > MAX_PAGE and terms:
-        found = file_excerpts(path, text, terms)
-        if _worth(found, text):
-            return dataclasses.replace(result, data=found, meta=meta)
     if len(text.encode("utf-8")) <= MAX_NAMED_FILE_BYTES:
         return result
-    found = file_excerpts(path, text)
-    return dataclasses.replace(result, data=found, meta=meta) if found else None
+    found = file_excerpts(path, text, [name for name in names if name in text])
+    return dataclasses.replace(result, data=found, meta={"total_chars": len(text), "sha256": result.meta["sha256"], "excerpts": True}) if found else None
 
 def _page_part(page, args):
     """Như `_part`, nhưng trang dài thì không đưa cả: các đoạn có từ trong `find`, một khúc từ `offset`, hay dàn ý và phần đầu."""
@@ -610,7 +606,7 @@ class ToolGateway:
     def named_files(self, context, text):
         """((đường dẫn, kết quả `fs.read`), ...) của các tệp mà `text` nêu tên, đọc thay agent của `context` và đúng quyền của nó.
 
-        Tệp dài mà `text` nhắc tên hàm, lớp của nó thì chỉ gửi dàn ý và các đoạn có tên đó; quá dài mà không nhắc tên nào thì chỉ gửi dàn ý.
+        Tệp quá `MAX_NAMED_FILE_BYTES` thì chỉ gửi dàn ý và các đoạn có tên hàm, lớp mà `text` nhắc tới.
         Hết hoặc không: một tệp không rút gọn được, không đọc được hay làm task bị taint thì trả về rỗng, để agent tự đọc tất cả trong
         một lần gọi. Tên không phải tệp nó được đọc thì bỏ qua, không ghi log: nêu tên chưa phải là đề xuất đọc."""
         self._require_context(context)
@@ -1002,6 +998,10 @@ class ToolGateway:
     def task_tainted(self, task_id):
         """Task nhận dữ liệu không đáng tin: thu hồi grant. Trả về số grant bị thu hồi."""
         return self._queue.task_tainted(task_id)
+
+    def question_over(self, agent_id, task_id, question):
+        """Chủ dự án nhắn agent câu mới: đóng yêu cầu đọc tệp còn chờ của câu trước."""
+        self._queue.question_over(agent_id, task_id, question)
 
     def task_killed(self, task_id):
         return self._queue.task_killed(task_id)
