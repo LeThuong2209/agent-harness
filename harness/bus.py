@@ -93,27 +93,40 @@ def _finishes(outputs):
     return 0 < len(changes) < len(outputs) == len(changes) + kinds.count("message") and all(raw.get("action") in CHANGES for raw in changes)
 
 _META_KEYS = frozenset({"offset", "total_chars", "sha256"})
+# Trang web dài: một khúc còn phần sau, hoặc chỉ vài đoạn được chọn.
+_PIECE_KEYS = _META_KEYS | {"next_offset"}
+_EXCERPT_KEYS = frozenset({"total_chars", "sha256", "excerpts"})
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
 def _is_count(value):
     return type(value) is int and value >= 0
 
 def _meta_valid(result):
-    """`meta` của `fs.read` (bước H): đúng ba khóa, kiểu đúng, và `data` là phần từ `offset` đến hết tệp."""
+    """`meta` của `fs.read` (bước H): đúng ba khóa, kiểu đúng, và `data` là phần từ `offset` đến hết tệp.
+
+    `net.fetch` còn hai dạng: có `next_offset` thì `data` dừng đúng ở đó, trước khi hết trang; có `excerpts` thì `data` là các đoạn được chọn."""
     meta = result.meta
     if meta is None:
         return True
-    if not isinstance(meta, dict) or set(meta) != _META_KEYS or result.status is not Status.EXECUTED:
+    if not isinstance(meta, dict) or set(meta) not in (_META_KEYS, _PIECE_KEYS, _EXCERPT_KEYS) or result.status is not Status.EXECUTED:
         return False
-    offset, total, digest = meta["offset"], meta["total_chars"], meta["sha256"]
-    if not (_is_count(offset) and _is_count(total) and isinstance(digest, str) and _HEX64.fullmatch(digest)):
+    total, digest = meta["total_chars"], meta["sha256"]
+    if not (_is_count(total) and isinstance(digest, str) and _HEX64.fullmatch(digest) and isinstance(result.data, str)):
         return False
-    return isinstance(result.data, str) and offset + len(result.data) == total
+    if "excerpts" in meta:
+        return meta["excerpts"] is True
+    if not _is_count(meta["offset"]):
+        return False
+    end = meta["offset"] + len(result.data)
+    if "next_offset" in meta:
+        return _is_count(meta["next_offset"]) and meta["offset"] < end == meta["next_offset"] < total
+    return end == total
 
 def _result_body(result, path=None):
     """JSON cố định, tối đa MAX_BODY_CHARS ký tự (tính cả phần escape); cắt phần đầu của `data` nếu quá dài.
 
     Kết quả `fs.read` có `meta`: thêm `offset`, `total_chars`, `sha256` và `next_offset` (phần thực sự giao được; `None` khi hết tệp).
+    Các đoạn chọn từ một trang dài thì không có vị trí, chỉ có `excerpts`.
     `path`: tệp mà agent không tự xin đọc, nên phải nói là tệp nào.
     """
     body = {
@@ -128,8 +141,8 @@ def _result_body(result, path=None):
         body["path"] = path
     start = None
     if result.meta is not None:
-        start = result.meta["offset"]
-        body.update(offset=start, total_chars=result.meta["total_chars"], sha256=result.meta["sha256"], next_offset=None)
+        start = result.meta.get("offset")
+        body.update(result.meta if start is None else {"next_offset": None, **result.meta})
     text = _dump(body)
     if len(text) <= MAX_BODY_CHARS or not isinstance(result.data, str):
         return text

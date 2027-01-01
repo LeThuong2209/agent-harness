@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HOST = "docs.python.org"
 PATH = "/3/library/json.html"
 WORDS = ("JSON encoder and decoder", "json.dumps")
-MAX_PARTS = 4
+MAX_PARTS = 6
 
 class Checker:
     def __init__(self):
@@ -39,8 +39,8 @@ class Checker:
         print(f"{'ok  ' if passed else 'FAIL'} {name}" + (f" ({detail})" if detail else ""), flush=True)
 
 def _read_all(gateway, context, checker):
-    """Đọc nối như agent: chỉ dùng những gì có trong tin kết quả của Bus. Trả về (chữ ghép lại, sha256)."""
-    text, args = "", {"url": f"https://{HOST}{PATH}"}
+    """Đọc nối từ đầu đến hết trang: chỉ dùng những gì có trong tin kết quả của Bus. Trả về (chữ ghép lại, sha256)."""
+    text, args = "", {"url": f"https://{HOST}{PATH}", "offset": 0}
     for number in range(1, MAX_PARTS + 1):
         started = time.monotonic()
         result = gateway.execute(context, AgentAction("net.fetch", dict(args)))

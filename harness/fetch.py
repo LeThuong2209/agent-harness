@@ -17,6 +17,7 @@ from html.parser import HTMLParser
 from os import strerror
 from urllib.parse import quote, urlsplit
 from harness.normalize import HTTPS_PORT, MAX_REDIRECTS, NormalizeError, parse_fetch_url, redirect_url
+from harness.pages import MAX_HEADINGS, markdown_headings
 
 FETCH_TIMEOUT = 20.0
 MAX_FETCH_BYTES = 1_048_576
@@ -24,8 +25,8 @@ USER_AGENT = "Mozilla/5.0 (compatible; doc-reader)"
 _POLL = 0.05
 _OK = 200
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
-_HTML = "text/html"
-_TYPES = frozenset({_HTML, "text/plain", "text/markdown", "application/json"})
+_HTML, _JSON = "text/html", "application/json"
+_TYPES = frozenset({_HTML, "text/plain", "text/markdown", _JSON})
 _CHARSETS = {
     "utf-8": "utf-8-sig", "utf8": "utf-8-sig", "ascii": "ascii", "us-ascii": "ascii",
     "iso-8859-1": "latin-1", "latin-1": "latin-1", "latin1": "latin-1",
@@ -37,6 +38,7 @@ _BLOCKS = frozenset({
 })
 _CELLS = frozenset({"td", "th"})
 _RAW = frozenset({"script", "style"})
+_LEVELS = {f"h{level}": level for level in range(1, 7)}
 
 class FetchError(ValueError):
     """`connected`: đã nối được tới một máy chủ ở bất kỳ chặng nào. `address`: địa chỉ đã nối của host hiện tại, nếu có."""
@@ -50,7 +52,7 @@ class FetchError(ValueError):
 
 @dataclass(frozen=True)
 class Page:
-    """`length` và `sha256` tính trên byte gốc máy chủ gửi, không phải trên `text` đã rút."""
+    """`length` và `sha256` tính trên byte gốc máy chủ gửi, không phải trên `text` đã rút. `headings`: (vị trí trong `text`, cấp)."""
     text: str
     host: str
     status: int
@@ -58,6 +60,7 @@ class Page:
     address: str
     length: int
     sha256: str
+    headings: tuple = ()
 
 # ---------- HTML thành chữ ----------
 
@@ -65,6 +68,9 @@ class _TextParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.out = []
+        self.headings = []
+        self._size = 0
+        self._level = None
         self._break = False
         self._space = False
         self._pre = 0
@@ -85,6 +91,7 @@ class _TextParser(HTMLParser):
         elif not self._templates:
             if tag == "pre":
                 self._pre += 1
+            self._level = _LEVELS.get(tag, self._level)
             self._separate(tag)
 
     def handle_endtag(self, tag):
@@ -96,6 +103,9 @@ class _TextParser(HTMLParser):
         elif not self._templates:
             if tag == "pre":
                 self._pre = max(0, self._pre - 1)
+            if tag in _LEVELS:
+                # Tiêu đề rỗng: chữ đứng sau nó không phải tiêu đề.
+                self._level = None
             self._separate(tag)
 
     def handle_data(self, data):
@@ -121,18 +131,29 @@ class _TextParser(HTMLParser):
         if self.out:
             if self._break:
                 if not self.out[-1].endswith("\n"):
-                    self.out.append("\n")
+                    self._put("\n")
             elif self._space:
-                self.out.append(" ")
+                self._put(" ")
         self._break = self._space = False
-        self.out.append(text)
+        if self._level is not None:
+            if len(self.headings) < MAX_HEADINGS:
+                self.headings.append((self._size, self._level))
+            self._level = None
+        self._put(text)
 
-def html_text(source):
-    """Chữ nhìn thấy được của trang: mỗi khối một dòng, `pre` giữ nguyên; bỏ script, style, template và chú thích."""
+    def _put(self, text):
+        self.out.append(text)
+        self._size += len(text)
+
+def read_html(source):
+    """(chữ nhìn thấy được của trang, các tiêu đề): mỗi khối một dòng, `pre` giữ nguyên; bỏ script, style, template và chú thích."""
     parser = _TextParser()
     parser.feed(source)
     parser.close()
-    return "".join(parser.out)
+    return "".join(parser.out), tuple(parser.headings)
+
+def html_text(source):
+    return read_html(source)[0]
 
 # ---------- kết nối ----------
 
@@ -312,8 +333,9 @@ def _answer(trip, conn, host, target):
         text = raw.decode(codec)
     except UnicodeDecodeError:
         raise trip.error("bad_encoding") from None
-    return Page(text=html_text(text) if type_ == _HTML else text, host=host, status=trip.status, redirects=trip.redirects,
-                address=trip.address, length=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    text, headings = read_html(text) if type_ == _HTML else (text, () if type_ == _JSON else markdown_headings(text))
+    return Page(text=text, host=host, status=trip.status, redirects=trip.redirects, address=trip.address, length=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(), headings=headings)
 
 def _visit(trip, context, host, target, addresses):
     sock = _secure(trip, context, _connect(trip, addresses), host)

@@ -137,7 +137,7 @@ def test_a_long_page_is_read_in_parts_that_fit_together(world):
             parts.append(json.loads(message.body))
             if parts[-1]["next_offset"] is None:
                 return []
-        extra = {"offset": parts[-1]["next_offset"], "sha256": parts[-1]["sha256"]} if parts else {}
+        extra = {"offset": parts[-1]["next_offset"], "sha256": parts[-1]["sha256"]} if parts else {"offset": 0}
         world.site.serve(reply(text.encode()))
         return [open_(PAGE, **extra)]
     world.start(doc_1=reader)
@@ -149,7 +149,7 @@ def test_a_page_that_changes_between_parts_is_not_glued_together(world):
     world.site.serve(reply(b"b" * 30_000))
     def reader(message, context):
         if message.body == "start":
-            return [open_(PAGE)]
+            return [open_(PAGE, offset=0)]
         body = json.loads(message.body)
         return [open_(PAGE, offset=body["next_offset"], sha256=body["sha256"])] if body["status"] == "executed" else []
     doc = world.start(doc_1=reader)["doc_1"]

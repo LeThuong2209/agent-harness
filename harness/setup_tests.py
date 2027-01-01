@@ -424,8 +424,14 @@ def require_same(seen):
         if not same:
             raise ScenarioError("config_changed", f"{path.name} changed in the meantime, so nothing was written; run the command again")
 
-def _write(folder, project, texts, seen):
-    """Thay các tệp rồi nạp lại như lúc mở dự án; có gì không ổn thì trả mọi tệp về như cũ. `seen`: nội dung lúc đọc để hỏi chủ dự án."""
+def _check_sandbox(project, policy):
+    load_sandbox(project.policy, project.folder, policy.forbidden_paths)
+
+def write_checked(project, texts, seen, check=None):
+    """Thay các tệp rồi nạp lại như lúc mở dự án; có gì không ổn thì trả mọi tệp về như cũ. `seen`: nội dung lúc đọc để hỏi chủ dự án.
+
+    `check(project, policy)`: kiểm thêm sau khi nạp lại."""
+    folder = project.folder
     old = {path: seen[path] for path in texts}
     require_same(seen)
     for path, raw in old.items():
@@ -434,9 +440,10 @@ def _write(folder, project, texts, seen):
     try:
         for path, text in texts.items():
             replace_file(path, text)
-        policy = load_policy(project.policy)
-        check_exposure(policy, load_project(folder))
-        load_sandbox(project.policy, folder, policy.forbidden_paths)
+        policy = load_policy(project.policy, shared=shares_policy(project))
+        check_exposure(policy, load_project(folder, project.allowed))
+        if check is not None:
+            check(project, policy)
     except BaseException:
         for path, raw in old.items():
             if raw is None:
@@ -449,8 +456,9 @@ def _write(folder, project, texts, seen):
 
 @dataclass(frozen=True)
 class Session:
-    """`sandbox`: bật chạy lệnh thật; `without`: các agent không gọi tới trong phiên này; `notes`: lời báo cho chủ dự án."""
+    """`sandbox`: bật chạy lệnh thật; `network`: bật mạng cho `net.fetch`; `without`: các agent không gọi tới trong phiên này; `notes`: lời báo cho chủ dự án."""
     sandbox: bool = False
+    network: bool = False
     without: tuple = ()
     notes: tuple = ()
 
@@ -520,7 +528,7 @@ def run(folder, ask):
             texts[project.policy] = init._dump(init.POLICY_NOTE, change.policy)
         if change.project is not None:
             texts[folder / FILE] = init._dump(init.PROJECT_NOTE, change.project)
-        _write(folder, project, texts, seen)
+        write_checked(project, texts, seen, _check_sandbox)
     except (PolicyError, SandboxError) as exc:
         raise ScenarioError(exc.code, exc.detail) from None
     print("tests are on: verifier_1 runs them in tasks started from now on; run this command again when the packages change")

@@ -26,6 +26,8 @@ MAX_CONTENT_CHARS = 1_000_000
 MAX_EDITS = 50
 MAX_MESSAGE_CHARS = 2000
 MAX_PACKAGES = 50
+MAX_FIND = 5
+MAX_FIND_CHARS = 80
 MAX_RECIPIENT_CHARS = 128
 # Chỉ nhận `tên` hoặc `tên==phiên bản`: danh sách trắng chặt hơn danh sách đen
 # (loại luôn `--index-url`, đường dẫn, URL, extras, ký tự điều khiển shell).
@@ -162,11 +164,18 @@ def _offset(value):
 def _sha256(value):
     return isinstance(value, str) and _HEX64.fullmatch(value) is not None
 
+def _find(value):
+    return (
+        isinstance(value, list)
+        and 1 <= len(value) <= MAX_FIND
+        and all(_text(1, MAX_FIND_CHARS)(item) and item.strip() for item in value)
+    )
+
 # Khóa tùy chọn: đọc tiếp từ ký tự `offset`, và kiểm tra nguồn chưa đổi bằng `sha256` của toàn tệp (`fs.read`, bước H) hoặc của
-# toàn bộ chữ đã rút từ trang (`net.fetch`, 4F-2).
+# toàn bộ chữ đã rút từ trang (`net.fetch`, 4F-2). `find`: chỉ lấy các đoạn của trang dài có những từ này (3.113).
 OPTIONAL_ARGS = MappingProxyType({
     "fs.read": MappingProxyType({"offset": _offset, "sha256": _sha256}),
-    "net.fetch": MappingProxyType({"offset": _offset, "sha256": _sha256}),
+    "net.fetch": MappingProxyType({"offset": _offset, "sha256": _sha256, "find": _find}),
 })
 
 def _args_problem(action, args):

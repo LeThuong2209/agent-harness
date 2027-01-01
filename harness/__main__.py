@@ -534,7 +534,7 @@ def _usage():
 def _work(argv, allowed=None, prepare=None):
     """`allowed`: câu trả lời của chủ dự án cho ổ đĩa không giữ quyền tệp (`harness.launch`).
 
-    `prepare(project, options)`: quyết định có chạy test thật trong phiên này không (`harness.setup_tests.for_session`)."""
+    `prepare(project, options)`: quyết định có chạy test thật và có mạng trong phiên này không (`harness.update_rules.for_session`)."""
     parsed = _parse_work(argv)
     if parsed is None:
         return _usage()
@@ -550,6 +550,8 @@ def _work(argv, allowed=None, prepare=None):
             options[_NOTES] = found.notes
             if found.sandbox:
                 options[_SANDBOX] = True
+            if found.network:
+                options[_NET] = True
     except (ScenarioError, PolicyError) as exc:
         print(exc, file=sys.stderr)
         return 2

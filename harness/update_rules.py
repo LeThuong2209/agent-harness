@@ -9,7 +9,7 @@ import difflib
 import hashlib
 import os
 import re
-from harness import init, setup_tests
+from harness import init, setup_docs, setup_tests
 from harness.console import ScenarioError, load_yaml
 from harness.policy import PolicyError, load_policy
 from harness.project import FILE, load_project, shares_policy
@@ -38,8 +38,8 @@ def _without_edit(project):
     return sorted(name.value for name, role in roles.items() if {"fs.read", "fs.write"} <= role.actions and "fs.edit" not in role.actions)
 
 def for_session(project, options):
-    """Như `setup_tests.for_session`, thêm lời nhắc khi lời hướng dẫn là bản cũ hoặc policy chưa có `fs.edit`."""
-    session = setup_tests.for_session(project, options)
+    """Như `setup_tests.for_session` và `setup_docs.for_session`, thêm lời nhắc khi lời hướng dẫn là bản cũ hoặc policy chưa có `fs.edit`."""
+    session = setup_docs.for_session(project, options, setup_tests.for_session(project, options))
     notes = [_NOTE] if _known(project.rules) and project.rules != _current(project).strip() else []
     if _without_edit(project):
         notes.append(_EDIT_NOTE)

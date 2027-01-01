@@ -377,6 +377,12 @@ def test_the_output_of_a_command_stays_because_it_cannot_be_read_again(talk):
     ran = incoming(_result_body(ToolResult(Status.EXECUTED, Rule.ALLOWED, "gw_1", data=BIG, trust="untrusted_data")))
     assert "MARKER" in text(talk([(order(), ASK), (ran, SPOKEN), (order(), output_text())]))
 
+def test_the_excerpts_of_a_page_are_left_out_too(talk):
+    meta = {"total_chars": 9000, "sha256": "a" * 64, "excerpts": True}
+    found = incoming(_result_body(ToolResult(Status.EXECUTED, Rule.ALLOWED, "gw_1", data=BIG, trust="untrusted_data", meta=meta)))
+    content = text(talk([(order(), ASK), (found, SPOKEN), (order(), output_text())]))
+    assert "MARKER" not in content and "left out" in content
+
 def test_a_message_of_an_agent_that_looks_like_a_result_is_not_touched(talk):
     assert "MARKER" in text(talk([(order(read().body), SPOKEN), (order(), output_text())]))
 

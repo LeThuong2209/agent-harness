@@ -154,6 +154,8 @@ Inside a session every command starts with `/`; anything else is a message to th
 | --- | --- |
 | `harness` | Open the project, or set it up the first time |
 | `harness init` | Only create the configuration |
+| `harness setup-tests` | Let an agent run your tests, in Docker |
+| `harness setup-docs` | Let an agent look things up in documentation |
 | `harness --task-file request.md` | Start with a longer request from a file |
 | `harness --resume <task>` | Pick up a draft you left without applying |
 | `harness --no-tui` | Plain text instead of the split screen |
@@ -163,7 +165,7 @@ Inside a session every command starts with `/`; anything else is a message to th
 
 ## Configuration
 
-Setup creates two files in your project. They are yours: agents can neither read nor write them, and the harness changes them only when you agree to it in `harness setup-tests` or `harness update-rules`.
+Setup creates two files in your project. They are yours: agents can neither read nor write them, and the harness changes them only when you agree to it in `harness setup-tests`, `harness setup-docs` or `harness update-rules`.
 
 A new version of the harness may bring better instructions for the agents, or a new permission such as changing part of a file instead of writing all of it again. A project that lacks them says so when you open it; `harness update-rules` shows what changes and asks about each file before it touches it. Instructions that you wrote or edited yourself are never replaced.
 
@@ -171,6 +173,24 @@ A new version of the harness may bring better instructions for the agents, or a 
 - **`harness.yaml`** names the agents, their models, and the limits every task gets: by default 14 model calls, 50,000 tokens and 15 minutes, or 20 calls and 90,000 tokens when an agent runs the tests. A small change to a small web page has used about 40,000 tokens, so raise `max_tokens` for bigger work. When a task reaches a limit, a window asks whether to add more (such as 10,000 tokens, 10 calls or 10 minutes, or your own number) or leave it paused.
 
 Logs, drafts and backups live in `.harness/`, which git ignores on its own.
+
+### Letting an agent look things up
+
+An agent can read documentation on the web instead of relying on what its model remembers. Type this once in your project:
+
+```bash
+harness setup-docs
+```
+
+It shows what it adds, asks you, and adds one agent, `doc_1`. The lead asks it when a fact is missing, or you ask it yourself: `@doc_1 what does the indent argument of json.dumps accept?`
+
+- It opens pages of `docs.python.org`, `developer.mozilla.org` and `nodejs.org`. Any other site waits for your approval, with the whole address shown.
+- It cannot read or change your files, and it runs nothing, so a hostile page finds nothing to take.
+- It reads only the parts of a page that match what it looks for, which keeps the token cost low even for very long pages.
+- It has no search engine: it must know the address of a page, or you give it one.
+- After it has read a page, every command in that conversation, such as running the tests, needs your approval. `/new` starts a fresh conversation without that.
+
+If you let the policy allow more than this, such as another site, the network stays off until you start with `harness --net`.
 
 ### Letting agents run your tests
 

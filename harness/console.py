@@ -28,6 +28,7 @@ from harness.ollama import DEFAULT_PORT, OllamaAdapter
 from harness.claude_cli import ClaudeCliAdapter
 from harness.codex_cli import CodexCliAdapter
 from harness.policy import _StrictLoader
+from harness.policy_engine import MAX_FIND, MAX_FIND_CHARS
 from harness.roles import Role
 from harness.schema import MAX_BODY_CHARS, MessageType
 from harness.review import exact, is_escaped, is_test, quoted, render
@@ -41,8 +42,8 @@ _NEW = "new"
 _CHAT = "chat"
 _LONG = (_NEW, _CHAT)
 # Đủ chỗ cho một URL dài nhất mà mọi ký tự đều bị escape (10 ký tự mỗi chữ), cùng các khóa còn lại
-# (`offset` là số nguyên dài tới 4.300 chữ số, giới hạn của Python).
-_MAX_SHOW_FETCH = 10 * MAX_URL_CHARS + 5_000
+# (`offset` là số nguyên dài tới 4.300 chữ số, giới hạn của Python; `find` cũng có thể toàn ký tự bị escape).
+_MAX_SHOW_FETCH = 10 * (MAX_URL_CHARS + MAX_FIND * MAX_FIND_CHARS) + 5_000
 MAX_SCENARIO_BYTES = 1_000_000
 _IDENT = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _COUNT = re.compile(r"[0-9]+")

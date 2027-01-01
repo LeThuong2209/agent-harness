@@ -5,7 +5,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from harness import init, setup_tests, trust, update_rules
+from harness import init, setup_docs, setup_tests, trust, update_rules
 from harness.__main__ import USAGE, _parse_work, _work
 from harness.__main__ import main as run_command
 from harness.console import ScenarioError
@@ -19,6 +19,7 @@ HELP = (
     "usage: harness [the options of work]   open the project of this folder; the first time, propose a configuration\n"
     "       harness init [--yes]            only create harness.yaml and harness.policy.yaml in this folder\n"
     "       harness setup-tests [--yes]     let an agent run the tests of this project, in Docker\n"
+    "       harness setup-docs [--yes]      let an agent look things up in documentation on the web\n"
     "       harness update-rules [--yes]    bring the instructions and permissions of the agents up to this version\n"
     "       harness <command> ...           any command below, for example: harness verify .harness/audit/work.log\n\n"
 ) + USAGE.replace("python -m harness", "harness")
@@ -153,14 +154,15 @@ def _set_up_tests(yes, ask):
     prepare_state(folder)
     return setup_tests.run(folder, _asker("setup-tests", yes, ask))
 
-def _update_rules(yes, ask, choose):
+def _change(command, run, yes, ask, choose):
+    """Chạy một lệnh sửa cấu hình, kể cả trên ổ đĩa không giữ quyền tệp nếu chủ dự án đồng ý."""
     folder = _here()
-    asker = _asker("update-rules", yes, ask)
+    asker = _asker(command, yes, ask)
     ready, allowed = _allow_shared(folder, choose)
     if not ready:
         return 1
     prepare_state(folder)
-    return update_rules.run(folder, asker, allowed)
+    return run(folder, asker, allowed)
 
 def _open(argv, ask, choose):
     if _parse_work([".", *argv]) is None:
@@ -191,7 +193,9 @@ def main(argv, ask=None, choose=None):
         if argv in (["setup-tests"], ["setup-tests", _YES]):
             return _set_up_tests(_YES in argv, ask)
         if argv in (["update-rules"], ["update-rules", _YES]):
-            return _update_rules(_YES in argv, ask, choose)
+            return _change("update-rules", update_rules.run, _YES in argv, ask, choose)
+        if argv in (["setup-docs"], ["setup-docs", _YES]):
+            return _change("setup-docs", setup_docs.run, _YES in argv, ask, choose)
         if not argv or argv[0].startswith("-"):
             return _open(argv, ask, choose)
     except ScenarioError as exc:

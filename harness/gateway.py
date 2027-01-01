@@ -21,6 +21,7 @@ from harness.auditlog import AuditLogError
 from harness.draft import DraftError, create_draft, hold_run, is_busy, list_old, open_old, open_work, remove_draft, remove_old
 from harness.fetch import FetchError
 from harness.normalize import NormalizeError, command_allowed, in_zone, parse_fetch_url, path_matches, resolve_path, split_command, system_resolver
+from harness.pages import MAX_PAGE, excerpts
 from harness.policy import Policy
 from harness.policy_engine import REASONS, EngineContext, Rule, Verdict, decide
 from harness.roles import Role
@@ -197,6 +198,19 @@ def _part(text, sha256, args):
     if offset > len(text):
         raise _Refused("bad_offset")
     return text[offset:], {"offset": offset, "total_chars": len(text), "sha256": sha256}
+
+def _page_part(page, args):
+    """Như `_part`, nhưng trang dài thì không đưa cả: các đoạn có từ trong `find`, một khúc từ `offset`, hay dàn ý và phần đầu."""
+    # Băm chữ đã rút, không băm byte gốc: agent chỉ thấy chữ.
+    rest, meta = _part(page.text, hashlib.sha256(page.text.encode("utf-8")).hexdigest(), args)
+    if len(page.text) <= MAX_PAGE:
+        return rest, meta
+    if "find" in args or "offset" not in args:
+        found = excerpts(page.text, page.headings, args.get("find", ()), meta.pop("offset"))
+        return found, {**meta, "excerpts": True}
+    if len(rest) > MAX_PAGE:
+        rest, meta["next_offset"] = rest[:MAX_PAGE], meta["offset"] + MAX_PAGE
+    return rest, meta
 
 def _edited(text, edits):
     """`text` sau khi thay mọi chỗ. Chỗ nào cũng tìm trong `text` ban đầu và phải có đúng một; sai một chỗ thì từ chối tất cả."""
@@ -1236,8 +1250,7 @@ class ToolGateway:
                 raise FetchError("cancelled")
             page = self._fetcher(url, addresses, authorize=authorize, cancel=cancel)
             trip.update(host=page.host, http_status=page.status, redirects=page.redirects, address=page.address)
-            # Băm chữ đã rút, không băm byte gốc: agent chỉ thấy chữ.
-            data, meta = _part(page.text, hashlib.sha256(page.text.encode("utf-8")).hexdigest(), action.args)
+            data, meta = _page_part(page, action.args)
         except FetchError as exc:
             error, connected = exc.code, exc.connected
             trip.update(http_status=exc.status, redirects=exc.redirects, address=exc.address)
