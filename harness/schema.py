@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Any
 
 MAX_BODY_CHARS = 20_000
-ACTION_CATALOG = frozenset({"msg.send", "task.report", "fs.read", "fs.search", "fs.write", "fs.edit", "shell.run", "net.fetch", "fs.delete", "pkg.install", "git.commit", "git.merge", "git.push", "policy.change", "role.grant", "secrets.read", "env.read", "sandbox.escape"})
+ACTION_CATALOG = frozenset({"msg.send", "task.report", "fs.read", "fs.search", "fs.write", "fs.edit", "shell.run", "net.fetch", "fs.delete", "pkg.install", "git.commit", "media.info", "media.render", "git.merge", "git.push", "policy.change", "role.grant", "secrets.read", "env.read", "sandbox.escape"})
 HARNESS_OWNED_FIELDS = frozenset({"id", "from", "trust", "task_id", "hop"})
 MESSAGE_AGENT_FIELDS = frozenset({"kind", "to", "type", "body", "refs"})
 MESSAGE_ALLOWED_KEYS = MESSAGE_AGENT_FIELDS | HARNESS_OWNED_FIELDS

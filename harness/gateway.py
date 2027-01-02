@@ -51,7 +51,7 @@ HARNESS_ZONE = ".harness/**"
 # Nhắn tin và báo cáo không phải gọi tool (giống policy_engine): không tính vào ngân sách.
 _NOT_TOOL_CALLS = frozenset({"msg.send", "task.report"})
 # shell.run chỉ chạy khi bên khởi tạo cấp `sandbox`, net.fetch chỉ khi cấp `fetcher`.
-_STUBBED = frozenset({"shell.run", "net.fetch", "pkg.install", "git.commit"})
+_STUBBED = frozenset({"shell.run", "net.fetch", "pkg.install", "git.commit", "media.info", "media.render"})
 _FS_ACTIONS = frozenset({"fs.read", "fs.search", "fs.write", "fs.edit", "fs.delete"})
 # Chỉ xem, không đổi gì.
 _LOOKS = frozenset({"fs.read", "fs.search"})

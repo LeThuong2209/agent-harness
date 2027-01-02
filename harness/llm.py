@@ -153,6 +153,7 @@ _ARG_EXAMPLES = {
     "find": ["load_config"], "path": "path/from/the/project/root", "content": "the whole new file", "edits": [{"old": "text that is in the file now", "new": "text to put in its place"}],
     "command": ["program", "argument"],
     "url": "https://host.example/page", "packages": ["name"], "message": "text",
+    "script": "path/to/script.py", "inputs": ["path/to/clip.mp4"], "outputs": ["path/to/result.mp4"], "quality": "preview",
 }
 
 def _describe_args(names):

@@ -16,7 +16,7 @@ HARD_DENIED_ACTIONS = frozenset({
 MAX_POLICY_BYTES = 1024 * 1024
 _TOP_REQUIRED = frozenset({"version", "forbidden_paths", "roles"})
 _TOP_KEYS = _TOP_REQUIRED | {"taint_on_read"}
-_ROLE_KEYS = frozenset({"actions", "fs_read", "fs_write", "shell_allow", "net_domains", "needs_approval", "max_tool_calls"})
+_ROLE_KEYS = frozenset({"actions", "fs_read", "fs_write", "shell_allow", "net_domains", "media_read", "media_write", "needs_approval", "max_tool_calls"})
 _SHELL_KEYS = frozenset({"program", "args", "rest"})
 PROGRAM_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*")
 HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -43,6 +43,9 @@ class RolePolicy:
     shell_allow: tuple[ShellRule, ...] = ()
     net_domains: tuple[str, ...] = ()
     needs_approval: frozenset[str] = frozenset()
+    # Ảnh, video: `media_write` là nơi để sản phẩm; tệp khác trong `media_read` là tệp gốc, muốn thay phải hỏi chủ dự án.
+    media_read: tuple[str, ...] = ()
+    media_write: tuple[str, ...] = ()
 
 @dataclass(frozen=True)
 class Policy:
@@ -144,6 +147,8 @@ def _parse_role(value, path):
         _domain(item, f"{path}.net_domains[{i}]")
         for i, item in enumerate(_list(raw.get("net_domains", []), f"{path}.net_domains"))
     )
+    media_read = _patterns(raw.get("media_read", []), f"{path}.media_read")
+    media_write = _patterns(raw.get("media_write", []), f"{path}.media_write")
     needs_approval = _actions(raw.get("needs_approval", []), f"{path}.needs_approval")
     max_tool_calls = raw["max_tool_calls"]
     if not _is_int(max_tool_calls) or max_tool_calls < 1:
@@ -160,11 +165,18 @@ def _parse_role(value, path):
         _fail(f"{path}.shell_allow", "requires the `shell.run` action")
     if net_domains and "net.fetch" not in actions:
         _fail(f"{path}.net_domains", "requires the `net.fetch` action")
+    if media_read and not ({"media.info", "media.render"} & actions):
+        _fail(f"{path}.media_read", "requires the `media.info` or `media.render` action")
+    if media_write and "media.render" not in actions:
+        _fail(f"{path}.media_write", "requires the `media.render` action")
+    if "media.render" in actions and "fs.read" not in actions:
+        _fail(f"{path}.actions", "`media.render` requires the `fs.read` action")
     if not needs_approval <= actions:
         _fail(f"{path}.needs_approval", "must only list actions the role has")
     return RolePolicy(
         actions=actions, max_tool_calls=max_tool_calls, fs_read=fs_read, fs_write=fs_write,
         shell_allow=shell_allow, net_domains=net_domains, needs_approval=needs_approval,
+        media_read=media_read, media_write=media_write,
     )
 
 def parse_policy(data):

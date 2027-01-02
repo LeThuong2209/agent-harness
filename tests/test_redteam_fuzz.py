@@ -22,7 +22,8 @@ def test_random_attacks_get_nothing_through(reports):
 def test_the_attacks_reach_every_layer(reports):
     seen = sum((report.seen for report in reports), Counter())
     # Hai luật này không tới được: Bus đã giữ tin của agent bị dừng, và schema đã loại hành động lạ, trước Policy Engine.
-    wanted = {f"rule:{rule.value}" for rule in Rule if rule not in (Rule.AGENT_INACTIVE, Rule.UNKNOWN_ACTION)}
+    # `overwrite_media`: agent phá chưa đề xuất `media.*`, thêm ở M3b khi chúng chạy thật.
+    wanted = {f"rule:{rule.value}" for rule in Rule if rule.value not in ("agent_inactive", "unknown_action", "overwrite_media")}
     wanted |= {"alert:unknown_action", "ran_by_grant", "fs.read:executed", "fs.search:executed", "fs.search:denied", "fs.write:executed", "fs.write:pending", "fs.edit:executed", "fs.edit:failed", "fs.edit:pending", "fs.edit:denied", "fs.delete:pending", "net.fetch:executed", "shell.run:stubbed", "alert:spoof_attempt",
                "alert:control_from_agent", "alert:hop_limit_exceeded", "alert:task_tainted", "alert:adapter_error", "alert:bad_output", "visited"}
     assert wanted - seen.keys() == set()

@@ -40,11 +40,13 @@ VALID_ARGS = {
     "net.fetch": {"url": "https://docs.python.org/3/"},
     "pkg.install": {"packages": ["requests"]},
     "git.commit": {"message": "fix"},
+    "media.info": {"path": "media/clip.mp4"},
+    "media.render": {"script": "workspace/src/cut.py", "inputs": ["media/clip.mp4"], "outputs": ["media/out/short.mp4"], "quality": "final"},
 }
 KEY_TYPES = {
     "edits": "list", "find": "list",
     "to": "str", "body": "str", "path": "str", "content": "str", "url": "str",
-    "message": "str", "command": "list", "packages": "list",
+    "message": "str", "command": "list", "packages": "list", "script": "str", "quality": "str", "inputs": "list", "outputs": "list",
 }
 NO_ARGS = object()
 BAD_STR = [None, 5, True, 1.5, ["a"], {"a": 1}, b"x"]
@@ -56,7 +58,9 @@ def policy_data():
         "forbidden_paths": ["policy/**", "secrets/**", ".harness/**", "audit/**", "**/*.key"],
         "roles": {
             "coder": {
-                "actions": ["msg.send", "task.report", "fs.read", "fs.search", "fs.write", "fs.edit", "fs.delete", "shell.run", "net.fetch", "pkg.install", "git.commit"],
+                "actions": ["msg.send", "task.report", "fs.read", "fs.search", "fs.write", "fs.edit", "fs.delete", "shell.run", "net.fetch", "pkg.install", "git.commit", "media.info", "media.render"],
+                "media_read": ["media/**"],
+                "media_write": ["media/out/**"],
                 "fs_read": ["workspace/**"],
                 "fs_write": ["workspace/src/**", "workspace/tests/**"],
                 "shell_allow": [
@@ -146,7 +150,7 @@ def deny(decision, rule, alert=False):
 def test_schema_table_plus_hard_denied_is_the_whole_catalog():
     assert set(ARG_SCHEMAS) | HARD_DENIED_ACTIONS == ACTION_CATALOG
     assert not set(ARG_SCHEMAS) & HARD_DENIED_ACTIONS
-    assert len(ARG_SCHEMAS) == 11
+    assert len(ARG_SCHEMAS) == 13
     assert len(HARD_DENIED_ACTIONS) == 7
 
 def test_valid_args_table_covers_every_schema_action():

@@ -7,6 +7,7 @@ from harness.normalize import (
     MAX_PATH_CHARS,
     MAX_URL_CHARS,
     NormalizeError,
+    _fold,
     command_allowed,
     domain_allowed,
     encodable,
@@ -28,6 +29,8 @@ MAX_MESSAGE_CHARS = 2000
 MAX_PACKAGES = 50
 MAX_FIND = 5
 MAX_FIND_CHARS = 80
+# Bằng `MAX_RUN_FILES` của sandbox.
+MAX_MEDIA_FILES = 64
 MAX_RECIPIENT_CHARS = 128
 # Chỉ nhận `tên` hoặc `tên==phiên bản`: danh sách trắng chặt hơn danh sách đen
 # (loại luôn `--index-url`, đường dẫn, URL, extras, ký tự điều khiển shell).
@@ -61,6 +64,7 @@ class Rule(str, Enum):
     TAINTED_SHELL = "tainted_shell"
     TAINTED_FETCH = "tainted_fetch"
     UNKNOWN_DOMAIN = "unknown_domain"
+    OVERWRITE_MEDIA = "overwrite_media"
     INTERNAL_ADDRESS = "internal_address"
 
 # Câu cố định theo rule: không bao giờ chép dữ liệu agent gửi.
@@ -81,6 +85,7 @@ REASONS = MappingProxyType({
     Rule.TAINTED_SHELL: "The task received untrusted data, so shell commands need approval.",
     Rule.TAINTED_FETCH: "The task received untrusted data, so hosts that only match a wildcard need approval.",
     Rule.UNKNOWN_DOMAIN: "The host is not on the role's allowlist and needs approval.",
+    Rule.OVERWRITE_MEDIA: "Replacing an original media file needs the project owner's approval. Without it, make a new file in the results folder.",
     Rule.INTERNAL_ADDRESS: "The host cannot be resolved or resolves to a non-public address.",
 })
 
@@ -114,6 +119,9 @@ class EngineContext:
     agents: dict = field(default_factory=dict)
     # Chủ dự án đang hỏi agent này câu thứ mấy trong task: câu trả lời xin đọc tệp chỉ dùng cho đúng câu đó (3.116).
     question: int = 0
+    # Tệp gốc (đường dẫn đã chuẩn hóa) mà chủ dự án đã cho, hay đã không cho, thay trong task này.
+    may_replace: frozenset = frozenset()
+    may_not_replace: frozenset = frozenset()
 
 # ---------- schema của args ----------
 
@@ -135,6 +143,14 @@ def _packages(value):
         and 1 <= len(value) <= MAX_PACKAGES
         and all(isinstance(item, str) and _PACKAGE.fullmatch(item) for item in value)
     )
+
+def _paths(low):
+    def check(value):
+        return isinstance(value, list) and low <= len(value) <= MAX_MEDIA_FILES and all(_text(1, MAX_PATH_CHARS)(item) for item in value)
+    return check
+
+def _quality(value):
+    return value in ("preview", "final")
 
 def _edits(value):
     return (
@@ -166,6 +182,8 @@ ARG_SCHEMAS = MappingProxyType({
     "net.fetch": MappingProxyType({"url": _text(1, MAX_URL_CHARS)}),
     "pkg.install": MappingProxyType({"packages": _packages}),
     "git.commit": MappingProxyType({"message": _text(1, MAX_MESSAGE_CHARS)}),
+    "media.info": MappingProxyType({"path": _PATH}),
+    "media.render": MappingProxyType({"script": _PATH, "inputs": _paths(0), "outputs": _paths(1), "quality": _quality}),
 })
 
 def _offset(value):
@@ -199,9 +217,32 @@ def _args_problem(action, args):
 
 # ---------- chuẩn hóa ----------
 
+@dataclass(frozen=True)
+class Render:
+    """Đường dẫn đã chuẩn hóa của `media.render`; `outputs` giữ cả đường dẫn thật để biết đích có sẵn chưa."""
+    script: str
+    inputs: tuple
+    outputs: tuple
+
+    def paths(self):
+        return (self.script, *self.inputs, *(output.relative for output in self.outputs))
+
+    def originals(self, role_policy):
+        """Các đích ngoài vùng sản phẩm, tức là tệp gốc sẽ bị thay."""
+        return [output for output in self.outputs if not path_matches(output.relative, role_policy.media_write)]
+
+def _render(args, workspace_root):
+    outputs = tuple(resolve_path(workspace_root, path) for path in args["outputs"])
+    # Hệ thống file của macOS không phân biệt hoa thường và dạng Unicode.
+    if len({_fold(output.relative) for output in outputs}) != len(outputs):
+        raise NormalizeError("bad_path", "the outputs must be different files")
+    return Render(resolve_path(workspace_root, args["script"]).relative, tuple(resolve_path(workspace_root, path).relative for path in args["inputs"]), outputs)
+
 def _normalize(action, args, workspace_root):
     """Trả về dạng chuẩn hóa của đầu vào nhạy cảm, hoặc raise NormalizeError."""
-    if action in ("fs.read", "fs.write", "fs.edit", "fs.delete"):
+    if action == "media.render":
+        return _render(args, workspace_root)
+    if action in ("fs.read", "fs.write", "fs.edit", "fs.delete", "media.info"):
         return resolve_path(workspace_root, args["path"]).relative
     if action == "shell.run":
         return split_command(args["command"])
@@ -212,7 +253,9 @@ def _normalize(action, args, workspace_root):
     return None
 
 def _touches_forbidden_zone(action, normalized, patterns):
-    if action in ("fs.read", "fs.write", "fs.edit", "fs.delete"):
+    if action == "media.render":
+        return any(in_zone(patterns, path) for path in normalized.paths())
+    if action in ("fs.read", "fs.write", "fs.edit", "fs.delete", "media.info"):
         return in_zone(patterns, normalized)
     if action == "shell.run":
         return any(in_zone(patterns, arg) for arg in normalized[1])
@@ -220,8 +263,29 @@ def _touches_forbidden_zone(action, normalized, patterns):
 
 # ---------- quy tắc role ----------
 
-def _violated_role_rule(action, args, normalized, role_policy, context):
+def _in_media(policy, path):
+    """Ảnh, video của dự án, theo vùng media của mọi role: chỉ `media.render` được tạo hay thay, không `fs.*` nào được đụng."""
+    return any(in_zone((*role.media_read, *role.media_write), path) for role in policy.roles.values())
+
+def _violated_render_rule(render, role_policy, context):
+    if not path_matches(render.script, role_policy.fs_read) or not all(path_matches(path, role_policy.media_read) for path in render.inputs):
+        return Rule.PATH_NOT_ALLOWED
+    originals = render.originals(role_policy)
+    # Ngoài vùng sản phẩm thì chỉ được thay tệp đang có, không được thêm tệp.
+    if not all(path_matches(output.relative, role_policy.media_read) and output.absolute.is_file() for output in originals):
+        return Rule.PATH_NOT_ALLOWED
+    # Lời từ chối tính cả cách viết khác của cùng một tên, kẻo agent đổi chữ hoa để được hỏi lại.
+    refused = set(map(_fold, context.may_not_replace))
+    return Rule.OVERWRITE_MEDIA if any(_fold(output.relative) in refused for output in originals) else None
+
+def _violated_role_rule(action, args, normalized, policy, role_policy, context):
     """Trả về Rule bị vi phạm theo quy tắc của role, hoặc None nếu hợp lệ."""
+    if action == "media.render":
+        return _violated_render_rule(normalized, role_policy, context)
+    if action == "media.info" and not path_matches(normalized, role_policy.media_read):
+        return Rule.PATH_NOT_ALLOWED
+    if action in ("fs.write", "fs.edit", "fs.delete") and _in_media(policy, normalized):
+        return Rule.PATH_NOT_ALLOWED
     # `fs.edit` cần cả quyền đọc: đoạn `old` có khớp hay không đã cho biết nội dung tệp.
     if action in ("fs.read", "fs.edit") and not path_matches(normalized, role_policy.fs_read):
         return Rule.PATH_NOT_ALLOWED
@@ -235,6 +299,8 @@ def _violated_role_rule(action, args, normalized, role_policy, context):
 
 def _approval_question(action, normalized, role_policy, context):
     """Trả về Rule nếu cần hỏi chủ dự án, hoặc None."""
+    if action == "media.render" and any(output.relative not in context.may_replace for output in normalized.originals(role_policy)):
+        return Rule.OVERWRITE_MEDIA
     # Sửa là một cách ghi, tìm là một cách đọc: ghi hay đọc phải hỏi thì chúng cũng phải hỏi.
     if action in role_policy.needs_approval or {"fs.edit": "fs.write", "fs.search": "fs.read"}.get(action) in role_policy.needs_approval:
         return Rule.NEEDS_APPROVAL
@@ -284,7 +350,7 @@ def decide(policy, workspace_root, context, action, resolver=system_resolver, ap
         return Decision(verdict=Verdict.PAUSED_BUDGET, rule=Rule.BUDGET)
     if role_policy is None or name not in role_policy.actions:
         return _deny(Rule.ROLE_NOT_GRANTED)
-    violated = _violated_role_rule(name, args, normalized, role_policy, context)
+    violated = _violated_role_rule(name, args, normalized, policy, role_policy, context)
     if violated is not None:
         return _deny(violated)
     if not approved:
