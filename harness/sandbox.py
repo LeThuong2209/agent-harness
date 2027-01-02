@@ -2,7 +2,7 @@
 
 Mỗi lần chạy: `create` (tên ngẫu nhiên đã ghi vào sổ trước), `start -a`, `inspect` (mã thoát thật), `rm -f`, rồi
 `inspect` để xác nhận container đã mất. Docker thiếu hoặc daemon tắt thì dừng (`sandbox_unavailable`), không bao giờ
-chạy trực tiếp trên máy. Một khóa tệp trong `state_dir` bảo đảm chỉ một lần chạy tại một thời điểm và `recover()`
+chạy trực tiếp trên máy. Dựng ảnh, video (M2) thêm tệp vào `/in` chỉ đọc, và hai chỗ ghi được `/out`, `/scratch` có trần dung lượng. Một khóa tệp trong `state_dir` bảo đảm chỉ một lần chạy tại một thời điểm và `recover()`
 không đụng vào lần chạy đang sống. Lỗi chỉ mang mã và câu cố định: không chép gì Docker in ra, không chép đối số.
 """
 
@@ -15,12 +15,14 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from harness.snapshot import _free_space
 
 MAX_SANDBOX_MEMORY_BYTES = 256 * 1024 * 1024
 MAX_SANDBOX_PIDS = 64
@@ -29,7 +31,16 @@ SANDBOX_OUTPUT_BYTES = 65536
 SANDBOX_TMPFS_BYTES = 32 * 1024 * 1024
 SANDBOX_NOFILE = 256
 SANDBOX_ADMIN_TIMEOUT = 10
+MEDIA_MEMORY_BYTES = 2 * 1024 ** 3
+MEDIA_PIDS = 256
+MEDIA_TIMEOUT = 1800
+MEDIA_CPUS = 8
+MAX_RUN_FILES = 64
+_SPARE_CPUS = 2
 _MAX_SECONDS = 86400
+# Số mục và độ sâu tối đa trong `/out` và `/scratch`: việc đo dung lượng chạy liên tục nên phải nhanh.
+_MAX_ENTRIES = 1000
+_MAX_DEPTH = 16
 _LATE_CREATE_WAIT = 1.0
 _PATH = "/usr/local/bin:/usr/bin:/bin"
 _CLI_PATH = "/usr/bin:/bin"
@@ -38,6 +49,7 @@ _IMAGE = re.compile(r"(?:[a-z0-9][a-z0-9._/:-]*@)?sha256:[0-9a-f]{64}")
 _PROGRAM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 _PROGRAM_PATH = re.compile(r"/[A-Za-z0-9_./+-]*")
 _INPUT_PATH = re.compile(r"/[A-Za-z0-9_./+-]*")
+_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 _DOCKER_HOST = re.compile(r"unix://(/[A-Za-z0-9_./+-]*)")
@@ -55,11 +67,28 @@ class SandboxError(ValueError):
         self.truncated = truncated
 
 @dataclass(frozen=True)
+class Output:
+    """Nơi nhận tệp mà chương trình làm ra. `folder` phải trống; harness tạo `files` và `scratch` trong đó."""
+    folder: object
+    names: tuple
+    max_file_bytes: int
+    max_total_bytes: int
+    min_free_bytes: int
+    free_bytes: object = None
+
+@dataclass(frozen=True)
+class OutputFile:
+    name: str
+    size: int
+    path: Path
+
+@dataclass(frozen=True)
 class SandboxResult:
     exit_code: int
     output: str
     oom_killed: bool
     duration: float
+    files: tuple = ()
 
 @dataclass(frozen=True)
 class PendingEntries:
@@ -151,16 +180,120 @@ def _check_env(env):
             _fail("bad_config", "an environment value is not valid")
     return dict(env)
 
-def _check_input_dir(input_dir):
+def _check_path(value, name):
     try:
-        path = os.fspath(input_dir)
+        path = os.fspath(value)
     except TypeError:
-        _fail("bad_config", "input_dir is not a path")
+        _fail("bad_config", f"{name} is not a path")
     if not isinstance(path, str) or not _INPUT_PATH.fullmatch(path) or ".." in path.split("/"):
-        _fail("bad_config", "input_dir is not an allowed absolute path")
-    if os.path.islink(path) or not os.path.isdir(path):
-        _fail("bad_config", "input_dir is not a real directory")
+        _fail("bad_config", f"{name} is not an allowed absolute path")
     return path
+
+def _check_folder(value, name):
+    path = _check_path(value, name)
+    if os.path.islink(path) or not os.path.isdir(path):
+        _fail("bad_config", f"{name} is not a real directory")
+    return path
+
+def _is_file_name(name):
+    return isinstance(name, str) and _FILE_NAME.fullmatch(name) is not None
+
+def _check_inputs(inputs):
+    """[(tên trong `/in`, đường dẫn trên máy), ...] theo thứ tự tên."""
+    if inputs is None:
+        return []
+    if not isinstance(inputs, dict) or len(inputs) > MAX_RUN_FILES or not all(map(_is_file_name, inputs)):
+        _fail("bad_config", "inputs must map a few plain names to files")
+    found = []
+    for name, value in sorted(inputs.items()):
+        path = _check_path(value, "an input")
+        if os.path.islink(path) or not os.path.isfile(path):
+            _fail("bad_config", "an input is not a real file")
+        found.append((name, path))
+    return found
+
+def _check_output(output):
+    """Thư mục của `output` sau khi kiểm mọi trường; chưa ghi gì."""
+    if not isinstance(output, Output):
+        _fail("bad_config", "output must be an Output")
+    names = output.names
+    if not isinstance(names, (tuple, list)) or not 1 <= len(names) <= MAX_RUN_FILES or not all(map(_is_file_name, names)):
+        _fail("bad_config", "output names must be a few plain names")
+    # Hệ thống file của macOS không phân biệt hoa thường.
+    if len({name.casefold() for name in names}) != len(names):
+        _fail("bad_config", "output names must be different")
+    if not all(map(_is_int, (output.max_file_bytes, output.max_total_bytes, output.min_free_bytes))):
+        _fail("bad_config", "output limits must be integers >= 1")
+    folder = _check_folder(output.folder, "the result folder")
+    if os.listdir(folder):
+        _fail("bad_config", "the result folder is not empty")
+    return folder
+
+def media_limits(host_cpus, docker_cpus):
+    """Trần của `DockerSandbox` khi dựng ảnh, video; chừa CPU cho máy và không vượt số CPU mà Docker có."""
+    return {"memory_bytes": MEDIA_MEMORY_BYTES, "cpus": max(1, min(MEDIA_CPUS, host_cpus - _SPARE_CPUS, docker_cpus)),
+            "pids": MEDIA_PIDS, "timeout": MEDIA_TIMEOUT, "tmpfs_bytes": 2 * SANDBOX_TMPFS_BYTES, "nofile": 4 * SANDBOX_NOFILE}
+
+def _sizes(folder, depth=0):
+    """Kích thước của mọi mục trong `folder`, không theo symlink. Mục vừa bị gỡ thì bỏ qua; quá sâu thì coi như vô hạn."""
+    if depth > _MAX_DEPTH:
+        yield math.inf
+        return
+    with contextlib.suppress(FileNotFoundError, NotADirectoryError), os.scandir(folder) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                yield 0
+                yield from _sizes(entry.path, depth + 1)
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                yield entry.stat(follow_symlinks=False).st_size
+
+_OVER = {"too_large": "the files are over the size limit", "no_space": "not enough free disk space", "bad_output": "the files cannot be read"}
+
+def _problem(output, folder):
+    """Mã lỗi nếu những gì đã ghi vượt trần hoặc đĩa sắp đầy, không thì None."""
+    # Tệp đã xóa mà còn mở vẫn chiếm đĩa nhưng không thấy được, nên phải xem cả chỗ trống thật.
+    if _free_space(folder, output.free_bytes) < output.min_free_bytes:
+        return "no_space"
+    total = count = 0
+    try:
+        for top in ("files", "scratch"):
+            for size in _sizes(os.path.join(folder, top)):
+                total, count = total + size, count + 1
+                if total > output.max_total_bytes or count > _MAX_ENTRIES or top == "files" and size > output.max_file_bytes:
+                    return "too_large"
+    except OSError:
+        return "bad_output"
+    return None
+
+def _collect(output, folder):
+    """Các tệp đã khai báo, chỉ khi `files` có đúng chúng và đều là tệp thường, một liên kết, không rỗng."""
+    problem = _problem(output, folder)
+    if problem is not None:
+        _fail(problem, _OVER[problem])
+    place = os.path.join(folder, "files")
+    if sorted(os.listdir(place)) != sorted(output.names):
+        _fail("bad_output", "the program did not make exactly the declared files")
+    made = []
+    for name in sorted(output.names):
+        path = os.path.join(place, name)
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size == 0:
+            _fail("bad_output", "a result is not a regular file with content")
+        made.append(OutputFile(name, info.st_size, Path(path)))
+    return tuple(made)
+
+def _remove(folder, *names):
+    for name in names:
+        top = os.path.join(folder, name)
+        for place, folders, _ in os.walk(top):
+            for child in folders:
+                path = os.path.join(place, child)
+                # Chương trình có thể đã khóa thư mục của nó; `chmod` theo symlink nên phải bỏ symlink ra.
+                if not os.path.islink(path):
+                    with contextlib.suppress(OSError):
+                        os.chmod(path, 0o700)
+        shutil.rmtree(top, ignore_errors=True)
 
 class DockerSandbox:
     def __init__(self, image, programs, state_dir, *, docker="/usr/local/bin/docker",
@@ -355,12 +488,15 @@ class DockerSandbox:
 
     # ---------- chạy ----------
 
-    def run(self, program, args, input_dir, *, cancel=None):
+    def run(self, program, args, input_dir, *, cancel=None, inputs=None, output=None):
+        """`inputs` là {tên trong `/in`: tệp trên máy}; có `output` thì hết RAM là lỗi, và `files` của kết quả là các tệp đã khai báo."""
         if not isinstance(program, str) or program not in self._programs:
             _fail("unknown_program", "the program is not in the table")
         if not isinstance(args, (list, tuple)) or not all(isinstance(a, str) and "\x00" not in a for a in args):
             _fail("bad_config", "args must be a list of strings")
-        source = _check_input_dir(input_dir)
+        source = _check_folder(input_dir, "input_dir")
+        mounts = [f"--mount=type=bind,src={path},dst=/in/{name},readonly,bind-recursive=disabled" for name, path in _check_inputs(inputs)]
+        folder = None if output is None else _check_output(output)
         if cancel is not None and not isinstance(cancel, threading.Event):
             _fail("bad_config", "cancel must be a threading.Event")
         if cancel is not None and cancel.is_set():
@@ -374,9 +510,39 @@ class DockerSandbox:
             if waiting.same:
                 _fail("cleanup_pending", "a container from an earlier run is not confirmed removed")
             self.check_backend()
-            return self._execute(self._programs[program], list(args), source, cancel)
+            if folder is None:
+                return self._execute(self._programs[program], list(args), source, cancel, mounts)
+            return self._produce(self._programs[program], list(args), source, cancel, mounts, output, folder)
 
-    def _create_args(self, name, source, program_path, args):
+    def _produce(self, program_path, args, source, cancel, mounts, output, folder):
+        """Một lần chạy có tệp ra. Lần nào không đạt cũng bỏ hết tệp, trừ khi container có thể còn đang ghi."""
+        if _free_space(folder, output.free_bytes) < output.min_free_bytes:
+            _fail("no_space", _OVER["no_space"])
+        try:
+            for name, place in (("files", "/out"), ("scratch", "/scratch")):
+                path = os.path.join(folder, name)
+                os.mkdir(path)
+                # Người dùng trong container (65534) phải ghi được; `mkdir` còn bị umask bớt quyền.
+                os.chmod(path, 0o777)
+                mounts.append(f"--mount=type=bind,src={path},dst={place},bind-recursive=disabled")
+            result = self._execute(program_path, args, source, cancel, mounts, lambda: _problem(output, folder))
+            if result.oom_killed:
+                raise SandboxError("out_of_memory", "the program ran out of memory", output=result.output)
+            if result.exit_code != 0:
+                _remove(folder, "files", "scratch")
+                return result
+            try:
+                made = _collect(output, folder)
+            except SandboxError as exc:
+                raise SandboxError(exc.code, exc.detail, output=result.output) from None
+            _remove(folder, "scratch")
+            return replace(result, files=made)
+        except BaseException as exc:
+            if getattr(exc, "code", None) != "cleanup_pending":
+                _remove(folder, "files", "scratch")
+            raise
+
+    def _create_args(self, name, source, program_path, args, mounts=()):
         env = [f"{key}={value}" for key, value in sorted(self._env.items())]
         return [
             "create", f"--name={name}", "--label=harness-sandbox=1", f"--label=harness-run={self.run_id}", "--pull=never",
@@ -385,11 +551,11 @@ class DockerSandbox:
             f"--memory={self._memory}", f"--memory-swap={self._memory}", f"--cpus={self._cpus}", f"--pids-limit={self._pids}",
             "--ulimit=core=0:0", f"--ulimit=nofile={self._nofile}:{self._nofile}",
             f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={self._tmpfs},mode=1777",
-            f"--mount=type=bind,src={source},dst=/work,readonly,bind-recursive=disabled",
+            f"--mount=type=bind,src={source},dst=/work,readonly,bind-recursive=disabled", *mounts,
             "--workdir=/work", "--entrypoint=/usr/bin/env", self._image, "-i", f"PATH={_PATH}", *env, program_path, *args,
         ]
 
-    def _execute(self, program_path, args, source, cancel):
+    def _execute(self, program_path, args, source, cancel, mounts, problem=None):
         started = time.monotonic()
         deadline = started + self._timeout
         name = "harness-sbx-" + secrets.token_hex(8)
@@ -398,7 +564,7 @@ class DockerSandbox:
         result = None
         try:
             try:
-                result = self._attempt(name, program_path, args, source, cancel, deadline, started)
+                result = self._attempt(name, self._create_args(name, source, program_path, args, mounts), cancel, deadline, started, problem)
             except _Stop as stop:
                 failure = stop
         finally:
@@ -410,13 +576,13 @@ class DockerSandbox:
             raise SandboxError(failure.code, failure.detail, output=_clean(failure.output), truncated=failure.truncated)
         return result
 
-    def _attempt(self, name, program_path, args, source, cancel, deadline, started):
-        self._create(name, self._create_args(name, source, program_path, args), cancel, deadline)
+    def _attempt(self, name, create_args, cancel, deadline, started, problem):
+        self._create(name, create_args, cancel, deadline)
         if cancel is not None and cancel.is_set():
             raise _Stop("cancelled", "the run was cancelled", abnormal=True)
         if time.monotonic() >= deadline:
             raise _Stop("timeout", "the run took too long", abnormal=True)
-        output, truncated = self._start(name, cancel, deadline)
+        output, truncated = self._start(name, cancel, deadline, problem)
         code, oom = self._outcome(name)
         return SandboxResult(code, _clean(output), oom, time.monotonic() - started)
 
@@ -450,11 +616,12 @@ class DockerSandbox:
             _kill_group(proc)
             shutil.rmtree(config, ignore_errors=True)
 
-    def _start(self, name, cancel, deadline):
+    def _start(self, name, cancel, deadline, problem):
         proc, config = self._spawn(["start", "-a", name], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if proc is None:
             raise _Stop("start_failed", "docker could not be started")
         buffer = bytearray()
+        found = []
         flags = {"overflow": False}
         guard = threading.Lock()
 
@@ -473,11 +640,19 @@ class DockerSandbox:
                     if len(chunk) > room:
                         flags["overflow"] = True
 
+        def over():
+            if flags["overflow"]:
+                return True
+            code = None if problem is None else problem()
+            if code is not None:
+                found.append(code)
+            return code is not None
+
         readers = [threading.Thread(target=pump, args=(stream,), daemon=True) for stream in (proc.stdout, proc.stderr)]
         for reader in readers:
             reader.start()
         try:
-            state = self._watch(proc, cancel, deadline, extra=lambda: flags["overflow"])
+            state = self._watch(proc, cancel, deadline, extra=over)
         finally:
             if proc.poll() is None:
                 _kill_group(proc)
@@ -486,6 +661,8 @@ class DockerSandbox:
             shutil.rmtree(config, ignore_errors=True)
         with guard:
             output, overflow = bytes(buffer), flags["overflow"]
+        if found:
+            raise _Stop(found[0], _OVER[found[0]], abnormal=True, output=output)
         if state == "extra" or (state == "done" and overflow):
             raise _Stop("output_limit", "the output is over the limit", abnormal=True, output=output, truncated=True)
         if state == "timeout":

@@ -109,7 +109,8 @@ elif cmd == "create":
         subprocess.Popen([sys.executable, "-c", code, here, name, json.dumps(labels), str(cfg["create_late_register"])],
                          start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(30)
-    containers[name] = {"started": False, "killed": False, "labels": labels}
+    mounts = [dict(part.split("=", 1) for part in token[len("--mount="):].split(",") if "=" in part) for token in argv if token.startswith("--mount=")]
+    containers[name] = {"started": False, "killed": False, "labels": labels, "mounts": {mount["dst"]: mount["src"] for mount in mounts}}
     save_state(state)
     print(cfg.get("create_output", hashlib.sha256(name.encode()).hexdigest()))
     if cfg.get("create_exit_after"):
@@ -124,6 +125,9 @@ elif cmd == "start":
         fail("MARKER docker could not start the container", 125)
     containers[name]["started"] = True
     save_state(state)
+    if cfg.get("script"):
+        # Việc mà chương trình trong container làm: `mounts` là nơi thật trên máy của từng đích mount.
+        exec(cfg["script"], {"mounts": containers[name]["mounts"], "killed": lambda: killed(name), "os": os, "time": time})
     out = base64.b64decode(cfg.get("stdout_b64", ""))
     err = base64.b64decode(cfg.get("stderr_b64", ""))
     if mode == "ok":
