@@ -37,6 +37,9 @@ _CODE = frozenset((
 ).split())
 _DOC_FOLDERS = ("doc", "docs", "documentation")
 _DOCS = (".md", ".rst")
+# Chưa có lúc tạo cấu hình thì chỉ Lead được đọc khi chúng xuất hiện, để trả lời dự án làm gì (3.121).
+# Chỉ tệp chữ: cho cả `docs/**` thì một tệp quá cỡ bỏ vào đó sau này làm mọi bản nháp của dự án bị từ chối.
+_LATER = (("README.md", "README.md"), *(("docs", f"docs/**/*{suffix}") for suffix in _DOCS))
 # Tệp ở gốc điều khiển cách dự án được dựng hay chạy test: agent đọc được, không sửa được.
 _SETTINGS = (
     "*.config.*", "setup.py", "setup.cfg", "conftest.py", "noxfile.py", "gulpfile.*", "gruntfile.*", "pyproject.toml", "requirements*.txt", "pytest.ini",
@@ -110,6 +113,7 @@ class Proposal:
     folder: Path
     write: tuple
     read: tuple
+    later: tuple
     hidden: tuple
     unseen: tuple
     missing: tuple
@@ -263,6 +267,8 @@ def propose(folder, programs):
     places = sorted(set(places))
     write = [f"{name}/**" for name in places] + write
     read = [f"{name}/**" for name in folders if name not in places] + read
+    # Có sẵn thì đã xét ở trên; đã có mà bị loại thì không cấp lại.
+    later = [pattern for name, pattern in _LATER if not os.path.lexists(folder / name)]
     hidden = tuple(sorted(pattern for seen in folders.values() for pattern in seen.hidden))
     language = _language(read, write, folders.values())
     command = None
@@ -271,8 +277,8 @@ def propose(folder, programs):
         command = pytest_command(tests + [name for name in write if _suffix(name) == ".py" and is_test(name)])
     elif language == "node":
         command = npm_command()
-    return Proposal(folder, tuple(write), tuple(read), hidden, tuple(unseen), tuple(name for name in PROGRAMS if name not in programs),
-                    _policy(write, read, hidden, command), _project(programs, language), language)
+    return Proposal(folder, tuple(write), tuple(read), tuple(later), hidden, tuple(unseen), tuple(name for name in PROGRAMS if name not in programs),
+                    _policy(write, read, later, hidden, command), _project(programs, language), language)
 
 def npm_command():
     # Đúng lệnh này, không thêm đối số nào: `npm` còn cài gói và chạy chương trình khác được.
@@ -281,10 +287,10 @@ def npm_command():
 def pytest_command(tests):
     return {"program": "pytest", "rest": ["-q", "-x", "-v", *tests]}
 
-def _policy(write, read, hidden, command):
+def _policy(write, read, later, hidden, command):
     coder = {"actions": ["msg.send", "fs.read", "fs.search", "fs.write", "fs.edit", "fs.delete"], "fs_read": [*write, *read], "fs_write": [*write],
              "needs_approval": ["fs.delete"], "max_tool_calls": 200}
-    lead = {"actions": ["msg.send", "task.report", "fs.read", "fs.search"], "fs_read": [*write, *read], "max_tool_calls": 100}
+    lead = {"actions": ["msg.send", "task.report", "fs.read", "fs.search"], "fs_read": [*write, *read, *later], "max_tool_calls": 100}
     roles = {"coder": coder, "lead": lead}
     if command is not None:
         roles["verifier"] = {"actions": ["msg.send", "fs.read", "shell.run"], "fs_read": [*write, *read],
@@ -320,6 +326,7 @@ def describe(plan):
         f"No {FILE} here yet. Proposed configuration for {_literal(str(plan.folder))}:", "",
         *_listed("Agents may read and change (in a draft; you apply it):", plan.write),
         *_listed("Agents may only read:", plan.read),
+        *_listed("Only lead_1 may read, once you create them:", plan.later),
         *_listed("Left out, a draft cannot hold them:", plan.hidden),
         *_listed("Not visible to agents:", plan.unseen),
         "Never visible: .env files, keys, credentials, .git, .github and this configuration.",

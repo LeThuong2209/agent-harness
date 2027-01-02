@@ -69,7 +69,7 @@ def test_an_empty_project_gets_a_place_for_code_and_tests(folder):
     assert writes(policy, "src/a.py") and writes(policy, "tests/test_a.py") and not can(policy, "a.py")
 
 def test_the_lead_reads_the_same_files_and_writes_nothing(folder):
-    fill(folder, "src/a.py", "README.md")
+    fill(folder, "src/a.py", "README.md", "docs/guide.md")
     policy = made(folder)[1]
     assert policy.roles[Role.LEAD].fs_read == policy.roles[Role.CODER].fs_read and policy.roles[Role.LEAD].fs_write == ()
 
@@ -80,6 +80,51 @@ def test_private_files_are_out_of_reach(folder, path):
     fill(folder, "src/a.py")
     policy = made(folder)[1]
     assert path_matches(path, policy.forbidden_paths, case_sensitive=False)
+
+# ---------- README và docs chưa có lúc tạo cấu hình (3.121) ----------
+
+LATER = ("README.md", "docs/plan.md", "docs/deep/plan.rst")
+
+@pytest.mark.parametrize("names", [[], ["src/a.py", "tests/test_a.py"], ["index.html"]])
+def test_only_the_lead_may_read_the_readme_and_docs_that_come_later(folder, names):
+    fill(folder, *names)
+    policy = made(folder)[1]
+    assert all(can(policy, path, Role.LEAD) for path in LATER)
+    assert not any(can(policy, path, role) for path in LATER for role in policy.roles if role is not Role.LEAD)
+    assert policy.roles[Role.LEAD].fs_write == ()
+
+def test_each_of_them_counts_for_itself(folder):
+    fill(folder, "src/a.py", "README.md")
+    assert init.propose(folder, BOTH).later == ("docs/**/*.md", "docs/**/*.rst")
+    fill(folder, "docs/guide.md")
+    assert init.propose(folder, BOTH).later == ()
+
+def test_private_files_in_later_docs_stay_out_of_reach(folder):
+    policy = made(folder)[1]
+    assert not any(can(policy, path, Role.LEAD) for path in ("docs/.env", "docs/key.pem", "docs/secrets/a.md", "docs/a.pdf", "notes.txt", "other/README.md"))
+
+def test_a_file_too_big_for_a_draft_does_no_harm_in_later_docs(folder):
+    fill(folder, "src/a.py")
+    policy = made(folder)[1]
+    fill(folder, "docs/plan.md")
+    big(folder / "docs" / "manual.pdf", snapshot.MAX_SNAPSHOT_FILE_BYTES + 1)
+    assert scan(folder, policy, Role.LEAD) == ["docs/plan.md", "src/a.py"]
+
+def test_what_is_there_but_was_left_out_is_not_given_back(folder):
+    fill(folder, "src/a.py", "notes.txt")
+    os.symlink(folder / "notes.txt", folder / "README.md")
+    os.symlink(folder / "gone", folder / "docs")
+    plan = init.propose(folder, BOTH)
+    assert plan.later == () and plan.policy["roles"]["lead"]["fs_read"] == plan.policy["roles"]["coder"]["fs_read"]
+
+def test_the_proposal_says_what_only_the_lead_may_read(folder):
+    title = "Only lead_1 may read, once you create them:"
+    fill(folder, "src/a.py")
+    lines = init.describe(init.propose(folder, BOTH)).splitlines()
+    at = lines.index(title)
+    assert lines[at + 1:at + 4] == ["  README.md", "  docs/**/*.md", "  docs/**/*.rst"]
+    fill(folder, "README.md", "docs/guide.md")
+    assert title not in init.describe(init.propose(folder, BOTH))
 
 # ---------- agent chạy test (3.90) ----------
 
@@ -147,12 +192,12 @@ def big(path, size):
     with open(path, "wb") as handle:
         handle.truncate(size)
 
-def scan(folder, policy):
+def scan(folder, policy, role=Role.CODER):
     """Đúng bước quét của bản nháp: ném lỗi nếu còn thứ nó không nhận."""
     out = []
     fd = os.open(folder, os.O_RDONLY)
     try:
-        snapshot._scan(fd, "", policy.forbidden_paths, None, out, 0, snapshot.MAX_SNAPSHOT_FILE_BYTES, policy.roles[Role.CODER].fs_read)
+        snapshot._scan(fd, "", policy.forbidden_paths, None, out, 0, snapshot.MAX_SNAPSHOT_FILE_BYTES, policy.roles[role].fs_read)
     finally:
         os.close(fd)
     return [name for name, _ in out]

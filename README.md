@@ -92,6 +92,10 @@ Agents may read and change (in a draft; you apply it):
   tests/**
 Agents may only read:
   package.json
+Only lead_1 may read, once you create them:
+  README.md
+  docs/**/*.md
+  docs/**/*.rst
 Not visible to agents:
   node_modules/
   public/
